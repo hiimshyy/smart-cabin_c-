@@ -1,0 +1,889 @@
+#!/usr/bin/env python3
+"""Lightweight Google-Photos-style People Clustering & Labeling Web UI (POC).
+
+Opens traffic.db and residents.db strictly read-only; all experimental clusters,
+labels, and must_link/cannot_link feedback live in a separate people_labels.db.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hmac
+import json
+import mimetypes
+import os
+import re
+import sys
+import threading
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, unquote, urlparse
+
+# Support direct execution (`python3 tools/people_ui/server.py`) and package import.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tools.people_ui.benchmark import (
+        benchmark_to_csv,
+        benchmark_to_markdown,
+        compute_far_frr_benchmark,
+    )
+    from tools.people_ui.clustering import (
+        compute_merge_suggestions,
+        compute_resident_suggestions,
+        ensure_image_metrics,
+        format_floor_label,
+        load_active_residents,
+        load_active_visitors,
+        run_clustering,
+    )
+    from tools.people_ui.resident_store import (
+        delete_resident_cabin_embedding,
+        list_residents_with_cabin_embeddings,
+        promote_visitors_to_resident,
+    )
+    from tools.people_ui.store import PeopleStore
+else:
+    from .benchmark import (
+        benchmark_to_csv,
+        benchmark_to_markdown,
+        compute_far_frr_benchmark,
+    )
+    from .clustering import (
+        compute_merge_suggestions,
+        compute_resident_suggestions,
+        ensure_image_metrics,
+        format_floor_label,
+        load_active_residents,
+        load_active_visitors,
+        run_clustering,
+    )
+    from .resident_store import (
+        delete_resident_cabin_embedding,
+        list_residents_with_cabin_embeddings,
+        promote_visitors_to_resident,
+    )
+    from .store import PeopleStore
+
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def to_face_url(face_image: Optional[str], faces_dir: Path) -> Optional[str]:
+    """Convert an absolute or relative face_image DB path into a safe /faces/... URL."""
+    if not face_image:
+        return None
+    raw = Path(face_image)
+    root = faces_dir.resolve()
+    try:
+        candidate = raw.resolve() if raw.is_absolute() else (root / raw).resolve()
+        rel = candidate.relative_to(root)
+        return "/faces/" + rel.as_posix()
+    except (ValueError, OSError):
+        return None
+
+
+class PeopleAppContext:
+    def __init__(
+        self,
+        traffic_db: Path,
+        resident_db: Path,
+        labels_db: Path,
+        faces_dir: Path,
+        cabin_faces_dir: Optional[Path] = None,
+        auth_user: str = "admin",
+        auth_password: str = "",
+        initial_threshold: float = 0.48,
+    ):
+        self.traffic_db = Path(traffic_db)
+        self.resident_db = Path(resident_db)
+        self.labels_db = Path(labels_db)
+        self.faces_dir = Path(faces_dir).resolve()
+        self.cabin_faces_dir = (
+            Path(cabin_faces_dir).resolve()
+            if cabin_faces_dir is not None
+            else (self.resident_db.resolve().parent / "resident_cabin_faces")
+        )
+        self.auth_user = auth_user
+        self.auth_password = auth_password
+        self.store = PeopleStore(self.labels_db)
+        self.lock = threading.Lock()
+        consolidated = self.store.consolidate_duplicate_resident_people()
+        meta = self.store.get_cluster_meta()
+        if (meta is None or consolidated) and self.traffic_db.exists():
+            run_clustering(
+                self.traffic_db,
+                self.store,
+                threshold=float(meta["threshold"]) if meta else initial_threshold,
+                min_quality=float(meta["min_quality"]) if meta else 0.0,
+                min_sharpness=float(meta.get("min_sharpness", 0.0)) if meta else 0.0,
+                since_date=str(meta.get("since_date", "") or "") if meta else "",
+            )
+
+    def check_auth(self, header: Optional[str]) -> bool:
+        if not self.auth_password:
+            return True
+        if not header or not header.startswith("Basic "):
+            return False
+        try:
+            decoded = base64.b64decode(header[6:].strip()).decode("utf-8")
+            user, pwd = decoded.split(":", 1)
+        except Exception:
+            return False
+        return hmac.compare_digest(user, self.auth_user) and hmac.compare_digest(
+            pwd, self.auth_password
+        )
+
+    def _resident_lookup(self) -> Dict[int, Dict[str, Any]]:
+        residents, _, _ = load_active_residents(self.resident_db)
+        return {int(r["id"]): r for r in residents}
+
+    def decorate_cluster(
+        self, c: Dict[str, Any], res_map: Dict[int, Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        out = dict(c)
+        out["cover_url"] = to_face_url(out.get("cover_image"), self.faces_dir)
+        out["top_floor_out_label"] = format_floor_label(out.get("top_floor_out"))
+        out["top_floor_in_label"] = format_floor_label(out.get("top_floor_in"))
+        rid = out.get("linked_resident_id")
+        if rid is not None and int(rid) in res_map:
+            r = res_map[int(rid)]
+            out["linked_resident_name"] = r["name"]
+            out["linked_resident_floors"] = (
+                f"{r['home_floor_label']}/{r['secondary_floor_label']}"
+            )
+        else:
+            out["linked_resident_name"] = None
+            out["linked_resident_floors"] = None
+        return out
+
+    def get_cluster_detail(self, cluster_id: int) -> Optional[Dict[str, Any]]:
+        c = self.store.get_cluster(cluster_id)
+        if not c:
+            return None
+        res_map = self._resident_lookup()
+        out = self.decorate_cluster(c, res_map)
+        visitors = load_active_visitors(self.traffic_db)
+        photos: List[Dict[str, Any]] = []
+        floor_out_counts: Dict[str, int] = {}
+        floor_in_counts: Dict[str, int] = {}
+
+        raw_paths: List[str] = []
+        for m in c["members"]:
+            vid = int(m["visitor_id"])
+            sim_cov = float(m["sim_to_cover"])
+            vinfo = visitors.get(vid)
+            if not vinfo:
+                continue
+            v_trips = vinfo["trips"]
+            if v_trips:
+                for t in v_trips:
+                    fo = t.get("floor_out")
+                    fi = t.get("floor_in")
+                    if fo is not None and int(fo) >= 0:
+                        lbl = format_floor_label(int(fo))
+                        floor_out_counts[lbl] = floor_out_counts.get(lbl, 0) + 1
+                    if fi is not None and int(fi) >= 0:
+                        lbl = format_floor_label(int(fi))
+                        floor_in_counts[lbl] = floor_in_counts.get(lbl, 0) + 1
+                    fp = t.get("face_image")
+                    if fp:
+                        raw_paths.append(fp)
+                    url = to_face_url(fp, self.faces_dir)
+                    photos.append(
+                        {
+                            "visitor_id": vid,
+                            "trip_key": t["trip_key"],
+                            "entered_at_ms": t["entered_at_ms"],
+                            "floor_in": fi,
+                            "floor_in_label": format_floor_label(fi),
+                            "floor_out": fo,
+                            "floor_out_label": format_floor_label(fo),
+                            "sim_to_cover": sim_cov,
+                            "quality": round(float(vinfo["cover_quality"]), 3),
+                            "image_url": url,
+                            "_raw_path": fp,
+                        }
+                    )
+            else:
+                fp = vinfo["cover_image"]
+                if fp:
+                    raw_paths.append(fp)
+                photos.append(
+                    {
+                        "visitor_id": vid,
+                        "trip_key": None,
+                        "entered_at_ms": vinfo["last_seen_ms"],
+                        "floor_in": None,
+                        "floor_in_label": "-",
+                        "floor_out": None,
+                        "floor_out_label": "-",
+                        "sim_to_cover": sim_cov,
+                        "quality": round(float(vinfo["cover_quality"]), 3),
+                        "image_url": to_face_url(fp, self.faces_dir),
+                        "_raw_path": fp,
+                    }
+                )
+
+        img_metrics = ensure_image_metrics(raw_paths, store=self.store)
+        for p in photos:
+            fp = p.pop("_raw_path", None)
+            m = img_metrics.get(fp) if fp else None
+            p["image_width"] = m["width"] if m else None
+            p["image_height"] = m["height"] if m else None
+            p["sharpness"] = m["sharpness"] if m else None
+
+        photos.sort(key=lambda x: (x["entered_at_ms"] or 0), reverse=True)
+        out["photos"] = photos
+        out["floor_out_counts"] = sorted(
+            floor_out_counts.items(), key=lambda kv: (-kv[1], kv[0])
+        )
+        out["floor_in_counts"] = sorted(
+            floor_in_counts.items(), key=lambda kv: (-kv[1], kv[0])
+        )
+        return out
+
+
+def make_handler(ctx: PeopleAppContext):
+    class PeopleRequestHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            # Never log PII (names, image paths, queries). Log only method/route/status.
+            pass
+
+        def _send_bytes(
+            self,
+            status: int,
+            body: bytes,
+            content_type: str,
+            extra_headers: Optional[Dict[str, str]] = None,
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            has_cache = bool(
+                extra_headers
+                and any(k.lower() == "cache-control" for k in extra_headers)
+            )
+            if not has_cache:
+                self.send_header("Cache-Control", "no-store")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(self, status: int, payload: Any) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(status, raw, "application/json; charset=utf-8")
+
+        def _read_json(self) -> Dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length > 2 * 1024 * 1024:
+                raise ValueError("payload_too_large")
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            data = json.loads(raw.decode("utf-8") or "{}")
+            if not isinstance(data, dict):
+                raise ValueError("json_object_expected")
+            return data
+
+        def _require_auth(self) -> bool:
+            if ctx.check_auth(self.headers.get("Authorization")):
+                return True
+            self._send_bytes(
+                HTTPStatus.UNAUTHORIZED,
+                b'{"error":"unauthorized"}',
+                "application/json; charset=utf-8",
+                {"WWW-Authenticate": 'Basic realm="Smart Cabin People UI"'},
+            )
+            return False
+
+        def _serve_file_under(self, root: Path, rel: str, cache: bool = False) -> None:
+            clean_rel = unquote(rel).lstrip("/")
+            if not clean_rel or ".." in Path(clean_rel).parts:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden"})
+                return
+            root_resolved = root.resolve()
+            try:
+                target = (root_resolved / clean_rel).resolve()
+                target.relative_to(root_resolved)
+            except (ValueError, OSError):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden"})
+                return
+            if not target.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+                return
+            ctype, _ = mimetypes.guess_type(str(target))
+            body = target.read_bytes()
+            headers = {"Cache-Control": "private, max-age=3600"} if cache else {}
+            self._send_bytes(
+                HTTPStatus.OK, body, ctype or "application/octet-stream", headers
+            )
+
+        def do_GET(self) -> None:
+            if not self._require_auth():
+                return
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+
+            if path == "/" or path == "/index.html":
+                self._serve_file_under(STATIC_DIR, "index.html")
+                return
+            if path.startswith("/static/"):
+                self._serve_file_under(STATIC_DIR, path[len("/static/") :])
+                return
+            if path.startswith("/faces/"):
+                self._serve_file_under(ctx.faces_dir, path[len("/faces/") :], cache=True)
+                return
+            if path.startswith("/cabin-faces/"):
+                self._serve_file_under(
+                    ctx.cabin_faces_dir, path[len("/cabin-faces/") :], cache=True
+                )
+                return
+
+            try:
+                if path == "/api/summary":
+                    with ctx.lock:
+                        meta = ctx.store.get_cluster_meta()
+                        stats = ctx.store.get_stats()
+                        res_map = ctx._resident_lookup()
+                    stats["residents_count"] = len(res_map)
+                    self._send_json(HTTPStatus.OK, {"meta": meta, "stats": stats})
+                    return
+
+                if path == "/api/clusters":
+                    min_trips = int(qs.get("min_trips", ["1"])[0])
+                    filter_mode = qs.get("filter", ["visible"])[0]
+                    query = qs.get("q", [""])[0]
+                    limit = min(500, max(1, int(qs.get("limit", ["120"])[0])))
+                    offset = max(0, int(qs.get("offset", ["0"])[0]))
+                    with ctx.lock:
+                        rows, total = ctx.store.list_clusters(
+                            min_trips=min_trips,
+                            filter_mode=filter_mode,
+                            query=query,
+                            limit=limit,
+                            offset=offset,
+                        )
+                        res_map = ctx._resident_lookup()
+                    items = [ctx.decorate_cluster(r, res_map) for r in rows]
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"items": items, "total": total, "limit": limit, "offset": offset},
+                    )
+                    return
+
+                m_detail = re.fullmatch(r"/api/clusters/(\d+)", path)
+                if m_detail:
+                    cid = int(m_detail.group(1))
+                    with ctx.lock:
+                        detail = ctx.get_cluster_detail(cid)
+                    if not detail:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "cluster_not_found"})
+                        return
+                    self._send_json(HTTPStatus.OK, detail)
+                    return
+
+                if path == "/api/suggestions":
+                    limit = min(100, max(1, int(qs.get("limit", ["40"])[0])))
+                    res_min_sim = float(qs.get("res_min_sim", ["0.25"])[0])
+                    with ctx.lock:
+                        visitors = load_active_visitors(ctx.traffic_db)
+                        merges = compute_merge_suggestions(
+                            ctx.traffic_db, ctx.store, limit=limit, visitors=visitors
+                        )
+                        res_sug = compute_resident_suggestions(
+                            ctx.traffic_db,
+                            ctx.resident_db,
+                            ctx.store,
+                            min_sim=res_min_sim,
+                            limit=limit,
+                            visitors=visitors,
+                        )
+                    for item in merges:
+                        for side in ("cluster_a", "cluster_b"):
+                            s = item[side]
+                            s["cover_url"] = to_face_url(s.get("cover_image"), ctx.faces_dir)
+                            s["sample_urls"] = [
+                                u
+                                for u in (
+                                    to_face_url(p, ctx.faces_dir)
+                                    for p in s.get("sample_images", [])
+                                )
+                                if u
+                            ]
+                            s["top_floor_out_label"] = format_floor_label(s.get("top_floor_out"))
+                    for item in res_sug:
+                        item["cluster"]["cover_url"] = to_face_url(
+                            item["cluster"].get("cover_image"), ctx.faces_dir
+                        )
+                        item["cluster"]["top_floor_out_label"] = format_floor_label(
+                            item["cluster"].get("top_floor_out")
+                        )
+                    self._send_json(
+                        HTTPStatus.OK, {"merges": merges, "residents": res_sug}
+                    )
+                    return
+
+                if path == "/api/residents":
+                    residents, _, _ = load_active_residents(ctx.resident_db)
+                    self._send_json(HTTPStatus.OK, {"items": residents})
+                    return
+
+                if path == "/api/residents/detail":
+                    with ctx.lock:
+                        items = list_residents_with_cabin_embeddings(
+                            ctx.resident_db, ctx.cabin_faces_dir
+                        )
+                    self._send_json(HTTPStatus.OK, {"items": items})
+                    return
+
+                if path == "/api/benchmark":
+                    verified_only = qs.get("verified_only", ["0"])[0] in ("1", "true", "yes")
+                    with ctx.lock:
+                        report = compute_far_frr_benchmark(
+                            ctx.traffic_db, ctx.store, verified_only=verified_only
+                        )
+                    report["markdown"] = benchmark_to_markdown(report)
+                    self._send_json(HTTPStatus.OK, report)
+                    return
+
+                if path == "/api/benchmark/export":
+                    fmt = qs.get("format", ["md"])[0].lower()
+                    verified_only = qs.get("verified_only", ["0"])[0] in ("1", "true", "yes")
+                    with ctx.lock:
+                        report = compute_far_frr_benchmark(
+                            ctx.traffic_db, ctx.store, verified_only=verified_only
+                        )
+                    if fmt == "csv":
+                        body = benchmark_to_csv(report).encode("utf-8")
+                        self._send_bytes(
+                            HTTPStatus.OK,
+                            body,
+                            "text/csv; charset=utf-8",
+                            {"Content-Disposition": 'attachment; filename="far_frr_benchmark.csv"'},
+                        )
+                    else:
+                        body = benchmark_to_markdown(report).encode("utf-8")
+                        self._send_bytes(
+                            HTTPStatus.OK,
+                            body,
+                            "text/markdown; charset=utf-8",
+                            {"Content-Disposition": 'attachment; filename="far_frr_benchmark.md"'},
+                        )
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+        def do_POST(self) -> None:
+            if not self._require_auth():
+                return
+            path = urlparse(self.path).path
+            try:
+                body = self._read_json()
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            try:
+                if path == "/api/recluster":
+                    meta = ctx.store.get_cluster_meta() or {}
+                    threshold = float(body.get("threshold", meta.get("threshold", 0.48)))
+                    min_quality = float(body.get("min_quality", meta.get("min_quality", 0.0)))
+                    min_sharpness = float(
+                        body.get("min_sharpness", meta.get("min_sharpness", 0.0))
+                    )
+                    since_date = str(body.get("since_date", meta.get("since_date", "")) or "")
+                    with ctx.lock:
+                        result = run_clustering(
+                            ctx.traffic_db,
+                            ctx.store,
+                            threshold=threshold,
+                            min_quality=min_quality,
+                            min_sharpness=min_sharpness,
+                            since_date=since_date,
+                        )
+                    self._send_json(HTTPStatus.OK, result)
+                    return
+
+                m_label = re.fullmatch(r"/api/clusters/(\d+)/label", path)
+                if m_label:
+                    cid = int(m_label.group(1))
+                    with ctx.lock:
+                        c = ctx.store.get_cluster(cid)
+                        if not c:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"error": "cluster_not_found"})
+                            return
+                        raw_res = body.get("linked_resident_id")
+                        clear_res = raw_res in ("", None, -1) and "linked_resident_id" in body
+                        linked_res = (
+                            int(raw_res)
+                            if (raw_res not in ("", None, -1))
+                            else None
+                        )
+                        existing_res_person = (
+                            ctx.store.find_person_by_resident_id(linked_res)
+                            if linked_res is not None
+                            else None
+                        )
+                        target_pid = (
+                            int(existing_res_person["id"])
+                            if existing_res_person is not None
+                            else c["person_id"]
+                        )
+                        existing_vids = (
+                            ctx.store.get_visitors_for_person(target_pid)
+                            if existing_res_person is not None
+                            else []
+                        )
+                        pid = ctx.store.create_or_update_person(
+                            person_id=target_pid,
+                            display_name=body.get("display_name"),
+                            note=body.get("note"),
+                            hidden=body.get("hidden"),
+                            linked_resident_id=linked_res,
+                            clear_resident_link=clear_res,
+                            verified=body.get("verified"),
+                        )
+                        member_vids = [int(m["visitor_id"]) for m in c["members"]]
+                        ctx.store.assign_visitors_to_person(member_vids, pid)
+                        ctx.store.set_cluster_person(cid, pid)
+                        merged = False
+                        if existing_vids and set(member_vids) - set(existing_vids):
+                            ctx.store.clear_cannot_links_between(existing_vids, member_vids)
+                            anchor = existing_vids[0]
+                            ctx.store.add_constraints(
+                                [(anchor, v) for v in member_vids], "must_link"
+                            )
+                            merged = True
+                        if ctx.store.consolidate_duplicate_resident_people():
+                            merged = True
+                        if merged:
+                            meta = ctx.store.get_cluster_meta() or {}
+                            run_clustering(
+                                ctx.traffic_db,
+                                ctx.store,
+                                threshold=float(meta.get("threshold", 0.48)),
+                                min_quality=float(meta.get("min_quality", 0.0)),
+                                min_sharpness=float(meta.get("min_sharpness", 0.0)),
+                                since_date=str(meta.get("since_date", "") or ""),
+                            )
+                            detail = {"ok": True, "merged": True, "person_id": pid}
+                        else:
+                            detail = ctx.get_cluster_detail(cid)
+                    self._send_json(HTTPStatus.OK, detail)
+                    return
+
+                m_split = re.fullmatch(r"/api/clusters/(\d+)/split", path)
+                if m_split:
+                    cid = int(m_split.group(1))
+                    split_vids = {int(v) for v in body.get("visitor_ids", [])}
+                    if not split_vids:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "visitor_ids_required"})
+                        return
+                    with ctx.lock:
+                        c = ctx.store.get_cluster(cid)
+                        if not c:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"error": "cluster_not_found"})
+                            return
+                        all_vids = {int(m["visitor_id"]) for m in c["members"]}
+                        keep_vids = all_vids - split_vids
+                        valid_split = all_vids & split_vids
+                        if not valid_split or not keep_vids:
+                            self._send_json(
+                                HTTPStatus.BAD_REQUEST,
+                                {"error": "split_must_leave_at_least_one_member"},
+                            )
+                            return
+                        cannot_pairs = [(a, b) for a in valid_split for b in keep_vids]
+                        ctx.store.add_constraints(cannot_pairs, "cannot_link")
+                        # Assign split visitors to a fresh unlabeled person so overrides separate cleanly.
+                        new_pid = ctx.store.create_or_update_person(None, display_name="")
+                        ctx.store.assign_visitors_to_person(valid_split, new_pid)
+                        meta = ctx.store.get_cluster_meta() or {}
+                        res = run_clustering(
+                            ctx.traffic_db,
+                            ctx.store,
+                            threshold=float(meta.get("threshold", 0.48)),
+                            min_quality=float(meta.get("min_quality", 0.0)),
+                            min_sharpness=float(meta.get("min_sharpness", 0.0)),
+                            since_date=str(meta.get("since_date", "") or ""),
+                        )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "recluster": res})
+                    return
+
+                if path == "/api/clusters/merge":
+                    cid_a = int(body.get("cluster_a", -1))
+                    cid_b = int(body.get("cluster_b", -1))
+                    if cid_a <= 0 or cid_b <= 0 or cid_a == cid_b:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_cluster_ids"})
+                        return
+                    with ctx.lock:
+                        ca = ctx.store.get_cluster(cid_a)
+                        cb = ctx.store.get_cluster(cid_b)
+                        if not ca or not cb:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"error": "cluster_not_found"})
+                            return
+                        vids_a = [int(m["visitor_id"]) for m in ca["members"]]
+                        vids_b = [int(m["visitor_id"]) for m in cb["members"]]
+                        # Link anchor of A with anchor of B (and all cross pairs for small clusters).
+                        ctx.store.clear_cannot_links_between(vids_a, vids_b)
+                        pairs = [(ca["cover_visitor_id"], cb["cover_visitor_id"])]
+                        for va in vids_a[:10]:
+                            for vb in vids_b[:10]:
+                                pairs.append((va, vb))
+                        ctx.store.add_constraints(pairs, "must_link")
+
+                        # Preserve whichever person label is richer.
+                        target_pid = ca["person_id"] or cb["person_id"]
+                        if ca["person_id"] and cb["person_id"] and ca["person_id"] != cb["person_id"]:
+                            if not ca["display_name"] and cb["display_name"]:
+                                target_pid = cb["person_id"]
+                        if target_pid is not None:
+                            ctx.store.assign_visitors_to_person(vids_a + vids_b, target_pid)
+
+                        meta = ctx.store.get_cluster_meta() or {}
+                        res = run_clustering(
+                            ctx.traffic_db,
+                            ctx.store,
+                            threshold=float(meta.get("threshold", 0.48)),
+                            min_quality=float(meta.get("min_quality", 0.0)),
+                            min_sharpness=float(meta.get("min_sharpness", 0.0)),
+                            since_date=str(meta.get("since_date", "") or ""),
+                        )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "recluster": res})
+                    return
+
+                if path == "/api/clusters/not-same":
+                    cid_a = int(body.get("cluster_a", -1))
+                    cid_b = int(body.get("cluster_b", -1))
+                    if cid_a <= 0 or cid_b <= 0 or cid_a == cid_b:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_cluster_ids"})
+                        return
+                    with ctx.lock:
+                        ca = ctx.store.get_cluster(cid_a)
+                        cb = ctx.store.get_cluster(cid_b)
+                        if not ca or not cb:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"error": "cluster_not_found"})
+                            return
+                        vids_a = [int(m["visitor_id"]) for m in ca["members"]]
+                        vids_b = [int(m["visitor_id"]) for m in cb["members"]]
+                        pairs = [(va, vb) for va in vids_a for vb in vids_b]
+                        ctx.store.add_constraints(pairs, "cannot_link")
+                    self._send_json(HTTPStatus.OK, {"ok": True})
+                    return
+
+                if path == "/api/suggestions/link-resident":
+                    cid = int(body.get("cluster_id", -1))
+                    rid = int(body.get("resident_id", -1))
+                    with ctx.lock:
+                        c = ctx.store.get_cluster(cid)
+                        res_map = ctx._resident_lookup()
+                        if not c or rid not in res_map:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+                            return
+                        res_info = res_map[rid]
+                        existing_res_person = ctx.store.find_person_by_resident_id(rid)
+                        target_pid = (
+                            int(existing_res_person["id"])
+                            if existing_res_person is not None
+                            else c["person_id"]
+                        )
+                        existing_vids = (
+                            ctx.store.get_visitors_for_person(target_pid)
+                            if existing_res_person is not None
+                            else []
+                        )
+                        pid = ctx.store.create_or_update_person(
+                            person_id=target_pid,
+                            display_name=(
+                                (existing_res_person["display_name"] if existing_res_person else "")
+                                or c["display_name"]
+                                or res_info["name"]
+                            ),
+                            linked_resident_id=rid,
+                            verified=True,
+                        )
+                        member_vids = [int(m["visitor_id"]) for m in c["members"]]
+                        ctx.store.assign_visitors_to_person(member_vids, pid)
+                        ctx.store.set_cluster_person(cid, pid)
+                        merged = False
+                        if existing_vids and set(member_vids) - set(existing_vids):
+                            ctx.store.clear_cannot_links_between(existing_vids, member_vids)
+                            anchor = existing_vids[0]
+                            ctx.store.add_constraints(
+                                [(anchor, v) for v in member_vids], "must_link"
+                            )
+                            merged = True
+                        if ctx.store.consolidate_duplicate_resident_people():
+                            merged = True
+                        if merged:
+                            meta = ctx.store.get_cluster_meta() or {}
+                            run_clustering(
+                                ctx.traffic_db,
+                                ctx.store,
+                                threshold=float(meta.get("threshold", 0.48)),
+                                min_quality=float(meta.get("min_quality", 0.0)),
+                                min_sharpness=float(meta.get("min_sharpness", 0.0)),
+                                since_date=str(meta.get("since_date", "") or ""),
+                            )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "person_id": pid, "merged": merged})
+                    return
+
+                if path == "/api/suggestions/dismiss-resident":
+                    cid = int(body.get("cluster_id", -1))
+                    rid = int(body.get("resident_id", -1))
+                    with ctx.lock:
+                        c = ctx.store.get_cluster(cid)
+                        if not c:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"error": "cluster_not_found"})
+                            return
+                        ctx.store.dismiss_resident_matches(
+                            [int(m["visitor_id"]) for m in c["members"]], rid
+                        )
+                    self._send_json(HTTPStatus.OK, {"ok": True})
+                    return
+
+                m_promote = re.fullmatch(r"/api/clusters/(\d+)/promote-to-resident", path)
+                if m_promote:
+                    cid = int(m_promote.group(1))
+                    with ctx.lock:
+                        c = ctx.store.get_cluster(cid)
+                        if not c:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"error": "cluster_not_found"})
+                            return
+                        raw_rid = body.get("resident_id", c.get("linked_resident_id"))
+                        if raw_rid in (None, "", -1):
+                            self._send_json(
+                                HTTPStatus.BAD_REQUEST, {"error": "resident_id_required"}
+                            )
+                            return
+                        rid = int(raw_rid)
+                        req_vids = body.get("visitor_ids") or []
+                        all_vids = [int(m["visitor_id"]) for m in c["members"]]
+                        if req_vids:
+                            valid_set = set(all_vids)
+                            target_vids = [int(v) for v in req_vids if int(v) in valid_set]
+                        else:
+                            target_vids = all_vids
+                        if not target_vids:
+                            self._send_json(
+                                HTTPStatus.BAD_REQUEST, {"error": "no_valid_visitors"}
+                            )
+                            return
+                        max_add = min(10, max(1, int(body.get("max_add", 3))))
+                        try:
+                            res = promote_visitors_to_resident(
+                                resident_db_path=ctx.resident_db,
+                                traffic_db_path=ctx.traffic_db,
+                                cabin_faces_dir=ctx.cabin_faces_dir,
+                                resident_id=rid,
+                                visitor_ids=target_vids,
+                                max_add=max_add,
+                            )
+                        except KeyError:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"error": "resident_not_found"})
+                            return
+                        except ValueError as ve:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(ve)})
+                            return
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                m_del_emb = re.fullmatch(r"/api/residents/(\d+)/embeddings/(\d+)/delete", path)
+                if m_del_emb:
+                    rid = int(m_del_emb.group(1))
+                    eid = int(m_del_emb.group(2))
+                    with ctx.lock:
+                        deleted = delete_resident_cabin_embedding(
+                            ctx.resident_db, ctx.cabin_faces_dir, rid, eid
+                        )
+                    if not deleted:
+                        self._send_json(
+                            HTTPStatus.NOT_FOUND,
+                            {"error": "cabin_embedding_not_found_or_protected"},
+                        )
+                        return
+                    self._send_json(HTTPStatus.OK, {"ok": True, "deleted_id": eid})
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    return PeopleRequestHandler
+
+
+def create_server(
+    host: str,
+    port: int,
+    ctx: PeopleAppContext,
+) -> ThreadingHTTPServer:
+    srv = ThreadingHTTPServer((host, port), make_handler(ctx))
+    srv.daemon_threads = True
+    return srv
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Smart Cabin People Clustering & Labeling UI (Read-only POC)"
+    )
+    parser.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=8090, help="HTTP port (default: 8090)")
+    parser.add_argument("--traffic-db", default="db/traffic.db", help="Path to traffic.db (read-only)")
+    parser.add_argument("--resident-db", default="db/residents.db", help="Path to residents.db (read-only)")
+    parser.add_argument("--labels-db", default="db/people_labels.db", help="Path to POC labels DB")
+    parser.add_argument("--faces-dir", default="db/traffic_faces", help="Root dir of face JPEGs")
+    parser.add_argument("--threshold", type=float, default=0.48, help="Initial cosine threshold")
+    parser.add_argument(
+        "--allow-no-auth",
+        action="store_true",
+        help="Allow running without PEOPLE_UI_PASSWORD (not recommended on non-loopback)",
+    )
+    args = parser.parse_args(argv)
+
+    auth_user = os.environ.get("PEOPLE_UI_USER", "admin")
+    auth_password = os.environ.get("PEOPLE_UI_PASSWORD", "")
+    is_loopback = args.host in ("127.0.0.1", "localhost", "::1")
+    if not is_loopback and not auth_password and not args.allow_no_auth:
+        print(
+            "[people-ui] ERROR: PEOPLE_UI_PASSWORD is required when binding non-loopback.\n"
+            "  Run: PEOPLE_UI_PASSWORD='your-password' python3 tools/people_ui/server.py",
+            file=sys.stderr,
+        )
+        return 2
+
+    ctx = PeopleAppContext(
+        traffic_db=Path(args.traffic_db),
+        resident_db=Path(args.resident_db),
+        labels_db=Path(args.labels_db),
+        faces_dir=Path(args.faces_dir),
+        auth_user=auth_user,
+        auth_password=auth_password,
+        initial_threshold=args.threshold,
+    )
+    server = create_server(args.host, args.port, ctx)
+    meta = ctx.store.get_cluster_meta() or {}
+    print(
+        f"[people-ui] listening on http://{args.host}:{args.port} "
+        f"(auth={'basic' if auth_password else 'off'}, "
+        f"visitors={meta.get('visitor_count', 0)}, clusters={meta.get('cluster_count', 0)})",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[people-ui] stopping...", flush=True)
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

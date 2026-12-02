@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>People — Smart Cabin Face Clustering (POC)</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <div>
+        <h1>People · Smart Cabin</h1>
+        <p class="subtitle">Bản thử nghiệm gom cụm &amp; định danh kiểu Google Photos (Read-only DB)</p>
+      </div>
+    </div>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="people">Mọi người <span id="badge-people" class="badge">0</span></button>
+      <button class="tab" data-tab="review">Duyệt gợi ý <span id="badge-review" class="badge">0</span></button>
+      <button class="tab" data-tab="residents">Cư dân <span id="badge-residents" class="badge">0</span></button>
+      <button class="tab" data-tab="benchmark">Benchmark FAR/FRR</button>
+    </nav>
+
+    <div class="cluster-controls">
+      <label class="slider-group" title="Ngưỡng cosine gom cụm (cao = chặt hơn, ít gộp nhầm; thấp = gộp nhiều hơn)">
+        <span>Ngưỡng: <strong id="thr-val">0.48</strong></span>
+        <input id="thr-slider" type="range" min="0.30" max="0.70" step="0.02" value="0.48" />
+      </label>
+      <label class="mini-field" title="Chỉ gom cụm các ảnh có độ nét (Laplacian variance) đạt ngưỡng">
+        <span>Độ nét ≥</span>
+        <select id="min-sharpness" class="select select-sm">
+          <option value="0">Tất cả (0)</option>
+          <option value="150">Khá nét (150)</option>
+          <option value="300">Nét (300)</option>
+          <option value="500">Rất nét (500)</option>
+        </select>
+      </label>
+      <label class="mini-field" title="Lọc theo điểm chất lượng lưu trong traffic.db">
+        <span>Quality ≥</span>
+        <select id="min-quality" class="select select-sm">
+          <option value="0">Tất cả (0)</option>
+          <option value="0.65">0.65</option>
+          <option value="0.75">0.75</option>
+        </select>
+      </label>
+      <label class="mini-field" title="Chỉ gom cụm các visitor xuất hiện từ ngày này trở đi (tách riêng dữ liệu mới 256×256)">
+        <span>Từ ngày</span>
+        <input id="since-date" class="input input-sm" type="date" />
+      </label>
+      <button id="btn-recluster" class="btn btn-primary">Gom cụm lại</button>
+    </div>
+  </header>
+
+  <section id="summary-bar" class="summary-bar"></section>
+
+  <main class="container">
+    <!-- TAB 1: PEOPLE GRID -->
+    <section id="view-people" class="view active">
+      <div class="toolbar">
+        <input id="search-input" class="input" type="search" placeholder="Tìm theo tên nhãn hoặc #ID cụm..." />
+        <select id="filter-mode" class="select">
+          <option value="visible">Tất cả (trừ đã ẩn)</option>
+          <option value="named">Đã đặt tên / gắn cư dân</option>
+          <option value="verified">Đã xác nhận (verified)</option>
+          <option value="unnamed">Chưa đặt tên</option>
+          <option value="hidden">Đã ẩn</option>
+        </select>
+        <select id="min-trips" class="select">
+          <option value="1">Mọi lượt đi (≥ 1)</option>
+          <option value="2" selected>Đi thường xuyên (≥ 2 lượt)</option>
+          <option value="5">Rất thường xuyên (≥ 5 lượt)</option>
+          <option value="10">≥ 10 lượt</option>
+        </select>
+        <div class="toolbar-spacer"></div>
+        <span id="grid-count" class="muted"></span>
+      </div>
+
+      <div id="people-grid" class="people-grid"></div>
+      <div id="grid-pagination" class="pagination"></div>
+    </section>
+
+    <!-- TAB 2: REVIEW QUEUE -->
+    <section id="view-review" class="view">
+      <div class="review-section">
+        <div class="section-head">
+          <div>
+            <h2>Cùng 1 người hay khác người?</h2>
+            <p class="muted">Các cặp cụm ở vùng biên cần bạn xác nhận. Phím tắt: <kbd>Y</kbd> Cùng người · <kbd>N</kbd> Khác người · <kbd>S</kbd> Bỏ qua</p>
+          </div>
+          <button id="btn-reload-suggestions" class="btn btn-ghost">Làm mới gợi ý</button>
+        </div>
+        <div id="merge-queue" class="merge-queue"></div>
+      </div>
+
+      <div class="review-section">
+        <div class="section-head">
+          <div>
+            <h2>Gợi ý khớp với cư dân đã đăng ký (residents.db)</h2>
+            <p class="muted">Các cụm khách vãng lai có vector giống cư dân sẵn có — bấm gắn nhãn thử trong DB POC.</p>
+          </div>
+        </div>
+        <div id="resident-queue" class="resident-queue"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: RESIDENTS (residents.db) -->
+    <section id="view-residents" class="view">
+      <div class="section-head" style="margin-bottom:14px">
+        <div>
+          <h2>Cư dân đã đăng ký (residents.db) &amp; Mẫu góc cabin</h2>
+          <p class="muted">Hiển thị số mẫu ảnh gốc (<code>id_photo</code>, được khóa bảo vệ) và các mẫu góc cabin (<code>source='cabin'</code>) đã tự học hoặc bạn thêm tay. Mọi thay đổi được <code>face_recog_app</code> tự nạp lại sau ~5 giây.</p>
+        </div>
+        <button id="btn-reload-residents" class="btn btn-ghost">Làm mới</button>
+      </div>
+      <div id="residents-list" class="residents-list"></div>
+    </section>
+
+    <!-- TAB 4: BENCHMARK FAR/FRR -->
+    <section id="view-benchmark" class="view">
+      <div class="toolbar">
+        <label class="checkbox-label">
+          <input id="bench-verified-only" type="checkbox" />
+          <span>Chỉ tính trên các cụm đã đánh dấu <strong>Đã xác nhận (verified)</strong></span>
+        </label>
+        <div class="toolbar-spacer"></div>
+        <button id="btn-run-bench" class="btn btn-primary">Tính lại FAR/FRR</button>
+        <button id="btn-copy-md" class="btn btn-ghost">Copy Markdown</button>
+        <button id="btn-dl-csv" class="btn btn-ghost">Tải CSV</button>
+      </div>
+      <div id="benchmark-content" class="benchmark-card"></div>
+    </section>
+  </main>
+
+  <!-- CLUSTER DETAIL MODAL -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <div class="modal-title-wrap">
+          <img id="detail-cover" class="detail-avatar" alt="" />
+          <div>
+            <h2 id="detail-title">Cụm #</h2>
+            <p id="detail-meta" class="muted"></p>
+          </div>
+        </div>
+        <button id="modal-close" class="btn-icon" aria-label="Đóng">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <form id="label-form" class="label-form">
+          <div class="form-row">
+            <label>
+              <span>Tên nhãn (để định danh &amp; đo FAR/FRR)</span>
+              <input id="f-name" class="input" type="text" placeholder="Ví dụ: Anh Nam (Tầng 6)" />
+            </label>
+            <label>
+              <span>Liên kết cư dân hiện có (residents.db — chỉ lưu trong POC)</span>
+              <select id="f-resident" class="select"></select>
+            </label>
+          </div>
+          <div class="form-row">
+            <label>
+              <span>Ghi chú</span>
+              <input id="f-note" class="input" type="text" placeholder="Ghi chú tùy chọn..." />
+            </label>
+            <div class="form-checks">
+              <label class="checkbox-label">
+                <input id="f-verified" type="checkbox" />
+                <span>Đã xác nhận đúng người (verified)</span>
+              </label>
+              <label class="checkbox-label">
+                <input id="f-hidden" type="checkbox" />
+                <span>Ẩn khỏi danh sách chính</span>
+              </label>
+            </div>
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">Lưu nhãn</button>
+            <button type="button" id="btn-promote-resident" class="btn btn-ok" disabled title="Lưu ảnh góc cabin từ cụm này vào residents.db (source='cabin')">
+              Lưu thêm vào residents.db
+            </button>
+            <span id="detail-floor-hint" class="pill"></span>
+            <div class="toolbar-spacer"></div>
+            <button type="button" id="btn-split-selected" class="btn btn-danger" disabled>
+              Tách ảnh đã chọn (Split)
+            </button>
+          </div>
+        </form>
+
+        <div class="photos-head">
+          <h3>Toàn bộ ảnh khuôn mặt &amp; chuyến đi trong cụm</h3>
+          <span class="muted">Tick chọn ảnh bị gom nhầm để tách thành cụm riêng (tự ghi <code>cannot_link</code>)</span>
+        </div>
+        <div id="detail-photos" class="detail-photos"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
