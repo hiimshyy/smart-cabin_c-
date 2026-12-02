@@ -72,6 +72,10 @@
       const qv = Number(m.min_quality);
       $("#min-quality").value = qv > 0 ? qv.toFixed(2) : "0";
     }
+    if (m.min_det_score !== undefined) {
+      const dv = Number(m.min_det_score);
+      $("#min-det-score").value = dv > 0 ? dv.toFixed(2) : "0";
+    }
     if (m.since_date !== undefined) {
       $("#since-date").value = m.since_date || "";
     }
@@ -244,7 +248,8 @@
           : `<div style="height:112px;display:flex;align-items:center;justify-content:center;color:#777">No img</div>`;
         const dimTxt = p.image_width && p.image_height ? `${p.image_width}×${p.image_height}` : "";
         const sharpTxt = p.sharpness != null ? `nét ${Math.round(p.sharpness)}` : "";
-        const metaExtra = [dimTxt, sharpTxt].filter(Boolean).join(" · ");
+        const detTxt = p.det_score != null ? `det ${Number(p.det_score).toFixed(2)}` : "";
+        const metaExtra = [dimTxt, sharpTxt, detTxt].filter(Boolean).join(" · ");
         return `
           <div class="photo-tile" data-vid="${p.visitor_id}">
             <input type="checkbox" class="photo-check" data-vid="${p.visitor_id}" />
@@ -581,6 +586,7 @@
       const thr = Number($("#thr-slider").value);
       const minSharp = Number($("#min-sharpness").value || 0);
       const minQual = Number($("#min-quality").value || 0);
+      const minDet = Number($("#min-det-score").value || 0);
       const sinceDate = $("#since-date").value || "";
       const res = await api("/api/recluster", {
         method: "POST",
@@ -588,6 +594,7 @@
           threshold: thr,
           min_sharpness: minSharp,
           min_quality: minQual,
+          min_det_score: minDet,
           since_date: sinceDate,
         }),
       });

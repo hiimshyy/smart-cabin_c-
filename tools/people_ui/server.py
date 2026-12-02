@@ -120,6 +120,7 @@ class PeopleAppContext:
                 min_quality=float(meta["min_quality"]) if meta else 0.0,
                 min_sharpness=float(meta.get("min_sharpness", 0.0)) if meta else 0.0,
                 since_date=str(meta.get("since_date", "") or "") if meta else "",
+                min_det_score=float(meta.get("min_det_score", 0.0)) if meta else 0.0,
             )
 
     def check_auth(self, header: Optional[str]) -> bool:
@@ -203,6 +204,12 @@ class PeopleAppContext:
                             "floor_out_label": format_floor_label(fo),
                             "sim_to_cover": sim_cov,
                             "quality": round(float(vinfo["cover_quality"]), 3),
+                            "det_score": (
+                                round(float(t["face_det_score"]), 3)
+                                if t.get("face_det_score") is not None
+                                else None
+                            ),
+                            "face_px": int(t["face_px"]) if t.get("face_px") else None,
                             "image_url": url,
                             "_raw_path": fp,
                         }
@@ -499,6 +506,9 @@ def make_handler(ctx: PeopleAppContext):
                     min_sharpness = float(
                         body.get("min_sharpness", meta.get("min_sharpness", 0.0))
                     )
+                    min_det_score = float(
+                        body.get("min_det_score", meta.get("min_det_score", 0.0))
+                    )
                     since_date = str(body.get("since_date", meta.get("since_date", "")) or "")
                     with ctx.lock:
                         result = run_clustering(
@@ -508,6 +518,7 @@ def make_handler(ctx: PeopleAppContext):
                             min_quality=min_quality,
                             min_sharpness=min_sharpness,
                             since_date=since_date,
+                            min_det_score=min_det_score,
                         )
                     self._send_json(HTTPStatus.OK, result)
                     return
@@ -573,6 +584,7 @@ def make_handler(ctx: PeopleAppContext):
                                 min_quality=float(meta.get("min_quality", 0.0)),
                                 min_sharpness=float(meta.get("min_sharpness", 0.0)),
                                 since_date=str(meta.get("since_date", "") or ""),
+                                min_det_score=float(meta.get("min_det_score", 0.0)),
                             )
                             detail = {"ok": True, "merged": True, "person_id": pid}
                         else:
@@ -614,6 +626,7 @@ def make_handler(ctx: PeopleAppContext):
                             min_quality=float(meta.get("min_quality", 0.0)),
                             min_sharpness=float(meta.get("min_sharpness", 0.0)),
                             since_date=str(meta.get("since_date", "") or ""),
+                            min_det_score=float(meta.get("min_det_score", 0.0)),
                         )
                     self._send_json(HTTPStatus.OK, {"ok": True, "recluster": res})
                     return
@@ -656,6 +669,7 @@ def make_handler(ctx: PeopleAppContext):
                             min_quality=float(meta.get("min_quality", 0.0)),
                             min_sharpness=float(meta.get("min_sharpness", 0.0)),
                             since_date=str(meta.get("since_date", "") or ""),
+                            min_det_score=float(meta.get("min_det_score", 0.0)),
                         )
                     self._send_json(HTTPStatus.OK, {"ok": True, "recluster": res})
                     return
@@ -732,6 +746,7 @@ def make_handler(ctx: PeopleAppContext):
                                 min_quality=float(meta.get("min_quality", 0.0)),
                                 min_sharpness=float(meta.get("min_sharpness", 0.0)),
                                 since_date=str(meta.get("since_date", "") or ""),
+                                min_det_score=float(meta.get("min_det_score", 0.0)),
                             )
                     self._send_json(HTTPStatus.OK, {"ok": True, "person_id": pid, "merged": merged})
                     return

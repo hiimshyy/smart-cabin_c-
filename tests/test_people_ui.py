@@ -62,7 +62,10 @@ CREATE TABLE passenger_trips (
     identity_sim          REAL,
     suggested_resident_id INTEGER,
     suggested_resident_sim REAL,
-    face_image            TEXT
+    face_image            TEXT,
+    face_det_score        REAL,
+    face_sharpness        REAL,
+    face_px               INTEGER
 );
 """
 
@@ -151,7 +154,9 @@ def _create_synthetic_env(tmp_dir: Path) -> dict[str, Path]:
         conn.executescript(TRAFFIC_SCHEMA)
         ts = 1700000000000  # 2023-11-14T22:13:20Z
         for vid, vec, qual, trips, fin, fout in visitor_specs:
-            img_path = day_dir / f"v{vid}.jpg"
+            # Save visitor 3 & 4 as lossless PNG to verify mixed .png/.jpg support.
+            ext = ".png" if vid in (3, 4) else ".jpg"
+            img_path = day_dir / f"v{vid}{ext}"
             # Give visitor 6 a blurry/flat image and all others a sharp checkerboard image.
             arr = np.full((112, 112, 3), 120, dtype=np.uint8)
             if vid != 6:
@@ -161,9 +166,13 @@ def _create_synthetic_env(tmp_dir: Path) -> dict[str, Path]:
                             arr[y : y + 8, x : x + 8] = 235
                         else:
                             arr[y : y + 8, x : x + 8] = 25
-            Image.fromarray(arr).save(img_path, format="JPEG", quality=92)
+            if ext == ".png":
+                Image.fromarray(arr).save(img_path, format="PNG")
+            else:
+                Image.fromarray(arr).save(img_path, format="JPEG", quality=92)
             # Put visitors 5..7 on a newer date (2026-12-01+) to test since_date filtering.
             base_ts = 1796083200000 if vid >= 5 else ts
+            det_score = 0.88 if vid in (1, 2, 3, 4) else 0.72
             conn.execute(
                 "INSERT INTO visitors (id, first_seen_ms, last_seen_ms, trip_count, status) "
                 "VALUES (?, ?, ?, ?, 'active');",
@@ -178,7 +187,8 @@ def _create_synthetic_env(tmp_dir: Path) -> dict[str, Path]:
                 conn.execute(
                     "INSERT INTO passenger_trips "
                     "(trip_key, visitor_id, entered_at_ms, exited_at_ms, floor_in, floor_out, "
-                    " identity_sim, face_image) VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
+                    " identity_sim, face_image, face_det_score, face_sharpness, face_px) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
                     (
                         f"t-{vid}-{k}",
                         vid,
@@ -188,6 +198,9 @@ def _create_synthetic_env(tmp_dir: Path) -> dict[str, Path]:
                         fout,
                         0.8,
                         str(img_path.resolve()),
+                        det_score,
+                        350.0 if vid != 6 else 5.0,
+                        120,
                     ),
                 )
 
@@ -256,6 +269,14 @@ class TestPeopleClusteringAndBenchmark(unittest.TestCase):
         self.assertEqual(res_d["visitor_count"], 3)
         groups_d = sorted(sorted(v) for v in self.store.get_all_cluster_members().values())
         self.assertEqual(groups_d, [[5, 6], [7]])
+
+        # With min_det_score=0.80, only high-confidence visitors 1..4 remain.
+        res_det = run_clustering(
+            self.paths["traffic_db"], self.store, threshold=0.48, min_det_score=0.80
+        )
+        self.assertEqual(res_det["visitor_count"], 4)
+        groups_det = sorted(sorted(v) for v in self.store.get_all_cluster_members().values())
+        self.assertEqual(groups_det, [[1, 2], [3, 4]])
 
     def test_must_link_and_cannot_link_hard_constraints(self) -> None:
         # Force merge v1 and v7 (cos=0.42 < 0.48), and force split v3 and v4 (cos=0.86 > 0.48).
@@ -605,10 +626,11 @@ class TestPeopleHttpApi(unittest.TestCase):
         self.assertEqual(res_detail["cabin_count"], 2)
         first_cabin = res_detail["cabin_embeddings"][0]
         self.assertTrue(first_cabin["image_url"].startswith("/cabin-faces/10/emb_"))
+        self.assertTrue(first_cabin["image_url"].endswith(".png"))
 
         code, img_bytes, _ = self._req(first_cabin["image_url"])
         self.assertEqual(code, 200)
-        self.assertTrue(img_bytes.startswith(b"\xff\xd8\xff"))
+        self.assertTrue(img_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
 
         # Path traversal on /cabin-faces/ is rejected.
         code, _, _ = self._req("/cabin-faces/../traffic.db")

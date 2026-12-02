@@ -154,11 +154,19 @@ def load_active_visitors(
             visitors[vid]["embeddings"].append(vec)
             visitors[vid]["qualities"].append(q)
 
+        trip_cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(passenger_trips);").fetchall()
+        }
+        sel_det = "face_det_score" if "face_det_score" in trip_cols else "NULL AS face_det_score"
+        sel_shp = "face_sharpness" if "face_sharpness" in trip_cols else "NULL AS face_sharpness"
+        sel_fpx = "face_px" if "face_px" in trip_cols else "NULL AS face_px"
+
         for row in conn.execute(
-            """
+            f"""
             SELECT trip_key, visitor_id, entered_at_ms, exited_at_ms,
                    floor_in, floor_out, identity_sim,
-                   suggested_resident_id, suggested_resident_sim, face_image
+                   suggested_resident_id, suggested_resident_sim, face_image,
+                   {sel_det}, {sel_shp}, {sel_fpx}
             FROM passenger_trips
             WHERE visitor_id IS NOT NULL
             ORDER BY entered_at_ms DESC;
@@ -171,6 +179,11 @@ def load_active_visitors(
             visitors[vid]["trips"].append(trip)
             if trip.get("face_image") and not visitors[vid]["cover_image"]:
                 visitors[vid]["cover_image"] = trip["face_image"]
+            dscore = trip.get("face_det_score")
+            if dscore is not None:
+                cur_max = visitors[vid].get("max_det_score")
+                if cur_max is None or float(dscore) > cur_max:
+                    visitors[vid]["max_det_score"] = float(dscore)
 
     # Build normalized representative vector per visitor and filter empty/low-quality.
     valid: Dict[int, Dict[str, Any]] = {}
@@ -376,6 +389,7 @@ def run_clustering(
     min_quality: float = 0.0,
     min_sharpness: float = 0.0,
     since_date: str = "",
+    min_det_score: float = 0.0,
     dim: int = 512,
 ) -> Dict[str, Any]:
     """Run hierarchical average-linkage clustering and persist snapshot into store."""
@@ -383,6 +397,7 @@ def run_clustering(
     threshold = max(0.20, min(0.90, float(threshold)))
     min_quality = max(0.0, min(1.0, float(min_quality)))
     min_sharpness = max(0.0, float(min_sharpness))
+    min_det_score = max(0.0, min(1.0, float(min_det_score)))
     since_clean = (since_date or "").strip()
     since_ms = parse_since_date_ms(since_clean)
 
@@ -390,6 +405,12 @@ def run_clustering(
     if since_ms is not None:
         visitors = {
             vid: info for vid, info in visitors.items() if info["last_seen_ms"] >= since_ms
+        }
+    if min_det_score > 0.0 and visitors:
+        visitors = {
+            vid: info
+            for vid, info in visitors.items()
+            if (info.get("max_det_score") is not None and info["max_det_score"] >= min_det_score)
         }
     if min_sharpness > 0.0 and visitors:
         cover_paths = [info["cover_image"] for info in visitors.values() if info.get("cover_image")]
@@ -419,6 +440,7 @@ def run_clustering(
             [],
             min_sharpness=min_sharpness,
             since_date=since_clean,
+            min_det_score=min_det_score,
         )
         return {
             "visitor_count": 0,
@@ -426,6 +448,7 @@ def run_clustering(
             "threshold": threshold,
             "min_quality": min_quality,
             "min_sharpness": min_sharpness,
+            "min_det_score": min_det_score,
             "since_date": since_clean,
             "duration_ms": round(duration_ms, 1),
         }
@@ -578,6 +601,7 @@ def run_clustering(
         members=saved_members,
         min_sharpness=min_sharpness,
         since_date=since_clean,
+        min_det_score=min_det_score,
     )
     return {
         "visitor_count": n,
@@ -585,6 +609,7 @@ def run_clustering(
         "threshold": threshold,
         "min_quality": min_quality,
         "min_sharpness": min_sharpness,
+        "min_det_score": min_det_score,
         "since_date": since_clean,
         "duration_ms": round(duration_ms, 1),
     }

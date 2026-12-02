@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS cluster_meta (
     threshold     REAL    NOT NULL,
     min_quality   REAL    NOT NULL,
     min_sharpness REAL    NOT NULL DEFAULT 0.0,
+    min_det_score REAL    NOT NULL DEFAULT 0.0,
     since_date    TEXT    NOT NULL DEFAULT '',
     method        TEXT    NOT NULL,
     visitor_count INTEGER NOT NULL,
@@ -122,6 +123,10 @@ class PeopleStore:
             if "min_sharpness" not in cols:
                 conn.execute(
                     "ALTER TABLE cluster_meta ADD COLUMN min_sharpness REAL NOT NULL DEFAULT 0.0;"
+                )
+            if "min_det_score" not in cols:
+                conn.execute(
+                    "ALTER TABLE cluster_meta ADD COLUMN min_det_score REAL NOT NULL DEFAULT 0.0;"
                 )
             if "since_date" not in cols:
                 conn.execute(
@@ -355,6 +360,7 @@ class PeopleStore:
         members: List[Tuple[int, int, float]],
         min_sharpness: float = 0.0,
         since_date: str = "",
+        min_det_score: float = 0.0,
     ) -> None:
         ts = now_ms()
         with self._connect() as conn:
@@ -363,13 +369,14 @@ class PeopleStore:
             conn.execute(
                 """
                 INSERT INTO cluster_meta
-                    (id, threshold, min_quality, min_sharpness, since_date, method,
+                    (id, threshold, min_quality, min_sharpness, min_det_score, since_date, method,
                      visitor_count, cluster_count, duration_ms, created_at_ms)
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     threshold     = excluded.threshold,
                     min_quality   = excluded.min_quality,
                     min_sharpness = excluded.min_sharpness,
+                    min_det_score = excluded.min_det_score,
                     since_date    = excluded.since_date,
                     method        = excluded.method,
                     visitor_count = excluded.visitor_count,
@@ -381,6 +388,7 @@ class PeopleStore:
                     float(threshold),
                     float(min_quality),
                     float(min_sharpness),
+                    float(min_det_score),
                     str(since_date or ""),
                     method,
                     int(visitor_count),

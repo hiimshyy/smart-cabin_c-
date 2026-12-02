@@ -32,8 +32,19 @@ def _connect_rw(resident_db_path: str | Path) -> sqlite3.Connection:
     return conn
 
 
-def _cabin_face_path(cabin_faces_dir: Path, resident_id: int, emb_id: int) -> Path:
-    return cabin_faces_dir / str(int(resident_id)) / f"emb_{int(emb_id)}.jpg"
+def _cabin_face_path(
+    cabin_faces_dir: Path, resident_id: int, emb_id: int, ext: str = ".png"
+) -> Path:
+    clean_ext = ext if ext in (".png", ".jpg") else ".png"
+    return cabin_faces_dir / str(int(resident_id)) / f"emb_{int(emb_id)}{clean_ext}"
+
+
+def _find_cabin_face_url(cabin_faces_dir: Path, resident_id: int, emb_id: int) -> Optional[str]:
+    for ext in (".png", ".jpg"):
+        p = _cabin_face_path(cabin_faces_dir, resident_id, emb_id, ext)
+        if p.is_file():
+            return f"/cabin-faces/{int(resident_id)}/emb_{int(emb_id)}{ext}"
+    return None
 
 
 def list_residents_with_cabin_embeddings(
@@ -93,10 +104,7 @@ def list_residents_with_cabin_embeddings(
             elif src == "cabin":
                 entry["cabin_count"] += 1
                 eid = int(row["id"])
-                img_file = _cabin_face_path(root_dir, rid, eid)
-                img_url = (
-                    f"/cabin-faces/{rid}/emb_{eid}.jpg" if img_file.is_file() else None
-                )
+                img_url = _find_cabin_face_url(root_dir, rid, eid)
                 entry["cabin_embeddings"].append(
                     {
                         "id": eid,
@@ -211,8 +219,10 @@ def promote_visitors_to_resident(
         except OSError:
             pass
         for eid, src_img in pending_copies:
-            dst = _cabin_face_path(root_dir, rid, eid)
-            tmp = dst.with_suffix(".jpg.tmp")
+            src_ext = Path(src_img).suffix.lower()
+            ext = ".png" if src_ext == ".png" else ".jpg"
+            dst = _cabin_face_path(root_dir, rid, eid, ext)
+            tmp = dst.with_suffix(ext + ".tmp")
             try:
                 shutil.copy2(src_img, tmp)
                 os.chmod(tmp, 0o600)
@@ -252,9 +262,11 @@ def delete_resident_cabin_embedding(
         deleted = cur.rowcount > 0
 
     if deleted:
-        img_file = _cabin_face_path(Path(cabin_faces_dir).resolve(), rid, eid)
-        try:
-            img_file.unlink(missing_ok=True)
-        except OSError:
-            pass
+        root_dir = Path(cabin_faces_dir).resolve()
+        for ext in (".png", ".jpg"):
+            img_file = _cabin_face_path(root_dir, rid, eid, ext)
+            try:
+                img_file.unlink(missing_ok=True)
+            except OSError:
+                pass
     return deleted
