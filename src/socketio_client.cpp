@@ -541,14 +541,28 @@ bool parse_socketio_command_ack(const std::string& message, SocketIoCommandResul
     const std::string json = message.substr(object_begin, object_end - object_begin + 1);
     std::string       request_id;
     bool              success = false;
-    if (!json_string_field(json, "requestId", request_id) ||
-        !json_bool_field(json, "success", success))
-        return false;
+    if (!json_string_field(json, "requestId", request_id)) return false;
+    bool has_result = json_bool_field(json, "success", success) ||
+                      json_bool_field(json, "status", success);
+    if (!has_result) {
+        std::string status_str;
+        if (json_string_field(json, "status", status_str) &&
+            (status_str == "true" || status_str == "false")) {
+            success    = (status_str == "true");
+            has_result = true;
+        }
+    }
+    if (!has_result) return false;
     out               = SocketIoCommandResult{};
     out.socket_ack_id = ack_id;
     out.request_id    = request_id;
     json_string_field(json, "code", out.code);
-    json_string_field(json, "message", out.message);
+    if (!json_string_field(json, "message", out.message)) {
+        json_string_field(json, "mess", out.message);
+    }
+    if (out.code.empty()) {
+        out.code = success ? "OK" : "ERROR";
+    }
     out.state = success ? (out.code == "ALREADY_SELECTED" ? SocketIoCommandState::AckedDuplicate
                                                           : SocketIoCommandState::AckedSuccess)
                         : SocketIoCommandState::AckedError;
@@ -730,6 +744,12 @@ void SocketIoClient::worker_loop() {
                         }
                         int ack_id = -1;
                         if (socketio_ack_id(msg, ack_id) && in_flight && ack_id == in_flight_ack) {
+                            std::string raw_preview = msg.substr(0, 256);
+                            for (char& ch : raw_preview) {
+                                if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
+                            }
+                            if (msg.size() > 256) raw_preview += "...";
+                            LOG_INFO("socketio", "RX %s", raw_preview.c_str());
                             SocketIoCommandResult result;
                             if (!parse_socketio_command_ack(msg, result) ||
                                 result.request_id != in_flight_command.request_id) {

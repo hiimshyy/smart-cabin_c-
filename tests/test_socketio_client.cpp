@@ -105,6 +105,23 @@ int main() {
             ack) &&
             ack.state == SocketIoCommandState::AckedError,
         "negative ACK is an error");
+    CHECK(parse_socketio_command_ack(
+              "430[{\"status\":true,\"mess\":\"Write successfully; readback successfully\","
+              "\"action\":\"write\",\"requestId\":\"ai-core:2:2:1\","
+              "\"data\":{\"sn\":\"2026010900100098\",\"readback\":{\"8193\":2}}}]",
+              ack) &&
+              ack.request_id == "ai-core:2:2:1" &&
+              ack.state == SocketIoCommandState::AckedSuccess && ack.code == "OK" &&
+              ack.message == "Write successfully; readback successfully",
+          "IoT gateway status=true/mess ACK parses as AckedSuccess");
+    CHECK(parse_socketio_command_ack(
+              "434[{\"status\":false,\"mess\":\"Modbus write timeout\","
+              "\"requestId\":\"ai-core:2:2:2\"}]",
+              ack) &&
+              ack.request_id == "ai-core:2:2:2" &&
+              ack.state == SocketIoCommandState::AckedError && ack.code == "ERROR" &&
+              ack.message == "Modbus write timeout",
+          "IoT gateway status=false/mess ACK parses as AckedError");
     CHECK(!parse_socketio_command_ack("433[]", ack), "ACK without contract payload is rejected");
     SocketIoConfig reg_cfg;
     CHECK(!reg_cfg.subscribe_registers && !reg_cfg.subscribe_door,
