@@ -62,14 +62,21 @@ int main() {
     cv::Mat       blurry_img;
     cv::GaussianBlur(sharp_img, blurry_img, cv::Size(25, 25), 10.0);
 
-    // 1. Sharp frontal face >= 100px is accepted with high quality.
+    // 1. Sharp frontal face >= 140px with high det.score is accepted with calibrated quality >= 0.75.
     {
         const Detection d  = make_frontal_det(200.0f, 120.0f, 140.0f, 0.92f);
         const auto      fq = evaluate_face_quality(sharp_img, d);
         CHECK(fq.accepted, "sharp 140px frontal face is accepted");
-        CHECK(fq.quality > 0.70f, "sharp 140px frontal face scores > 0.70");
+        CHECK(fq.quality >= 0.75f, "sharp 140px frontal face scores >= 0.75");
         CHECK(fq.sharpness > 200.0f, "sharp face has high Laplacian variance");
         CHECK(fq.yaw_ratio < 0.05f && fq.roll_ratio < 0.05f, "frontal pose has near-zero yaw/roll");
+    }
+
+    // 1b. Low SCRFD det.score (< 0.70) is rejected by min_det_score gate.
+    {
+        const Detection d  = make_frontal_det(200.0f, 120.0f, 140.0f, 0.65f);
+        const auto      fq = evaluate_face_quality(sharp_img, d);
+        CHECK(!fq.accepted, "det.score=0.65 is rejected by min_det_score=0.70 gate");
     }
 
     // 2. Heavily blurred face of the exact same size/pose is rejected.
@@ -77,14 +84,14 @@ int main() {
         const Detection d  = make_frontal_det(200.0f, 120.0f, 140.0f, 0.92f);
         const auto      fq = evaluate_face_quality(blurry_img, d);
         CHECK(!fq.accepted, "heavily blurred face is rejected");
-        CHECK(fq.sharpness < 60.0f, "blurred face sharpness falls below gate");
+        CHECK(fq.sharpness < 100.0f, "blurred face sharpness falls below gate");
     }
 
-    // 3. Small face (< 60px) is rejected.
+    // 3. Small face (< 80px) is rejected.
     {
-        const Detection d  = make_frontal_det(200.0f, 120.0f, 45.0f, 0.95f);
+        const Detection d  = make_frontal_det(200.0f, 120.0f, 70.0f, 0.95f);
         const auto      fq = evaluate_face_quality(sharp_img, d);
-        CHECK(!fq.accepted, "45px face is rejected by min_face_px gate");
+        CHECK(!fq.accepted, "70px face is rejected by min_face_px=80 gate");
     }
 
     // 4. Severe profile (yaw > 0.35) is rejected.
@@ -111,24 +118,25 @@ int main() {
         CHECK(!fq.accepted && fq.pitch_ratio > 0.85f, "extreme downward pitch is rejected");
     }
 
-    // 7. Portrait crop: downscales cleanly when > 256px, never upscales when <= 256px.
+    // 7. Portrait crop: native 1:1 pixels up to 512px (scale=2.0), never upscales.
     {
-        const Detection large_det = make_frontal_det(150.0f, 100.0f, 220.0f);
-        const cv::Mat   crop_lg   = extract_portrait_crop(sharp_img, large_det, 256, 1.85f);
+        const cv::Mat   hd_img    = make_sharp_frame(1280, 960);
+        const Detection large_det = make_frontal_det(400.0f, 250.0f, 320.0f);
+        const cv::Mat   crop_lg   = extract_portrait_crop(hd_img, large_det, 512, 2.0f);
         CHECK(!crop_lg.empty(), "large portrait crop is non-empty");
-        CHECK(std::max(crop_lg.cols, crop_lg.rows) == 256,
-              "large portrait crop is capped at 256px");
+        CHECK(std::max(crop_lg.cols, crop_lg.rows) == 512,
+              "large portrait crop is capped at 512px");
 
-        const Detection med_det = make_frontal_det(250.0f, 180.0f, 90.0f);
-        const cv::Mat   crop_md = extract_portrait_crop(sharp_img, med_det, 256, 1.85f);
+        const Detection med_det = make_frontal_det(400.0f, 250.0f, 160.0f);
+        const cv::Mat   crop_md = extract_portrait_crop(hd_img, med_det, 512, 2.0f);
         CHECK(!crop_md.empty(), "medium portrait crop is non-empty");
-        CHECK(crop_md.cols <= 180 && crop_md.rows <= 180,
-              "medium portrait crop is NOT artificially upscaled");
+        CHECK(crop_md.cols == 320 && crop_md.rows == 320,
+              "160px face with 2.0x padding keeps exact 320x320 native 1:1 pixels");
 
         // Face right at the top-left border must clamp cleanly without crashing.
         const Detection edge_det = make_frontal_det(0.0f, 0.0f, 80.0f);
-        const cv::Mat   crop_ed  = extract_portrait_crop(sharp_img, edge_det, 256, 1.85f);
-        CHECK(!crop_ed.empty() && crop_ed.cols <= 256 && crop_ed.rows <= 256,
+        const cv::Mat   crop_ed  = extract_portrait_crop(sharp_img, edge_det, 512, 2.0f);
+        CHECK(!crop_ed.empty() && crop_ed.cols <= 512 && crop_ed.rows <= 512,
               "border face portrait crop clamps safely within image bounds");
     }
 

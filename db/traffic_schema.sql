@@ -73,7 +73,10 @@ CREATE TABLE IF NOT EXISTS passenger_trips (
     car_call_key            TEXT,
     confidence              TEXT NOT NULL CHECK (confidence IN ('high','low')),
     flags                   INTEGER NOT NULL DEFAULT 0,
-    face_image              TEXT
+    face_image              TEXT,
+    face_det_score          REAL,
+    face_sharpness          REAL,
+    face_px                 INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS car_calls (

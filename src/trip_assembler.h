@@ -17,9 +17,12 @@
 struct FaceSample {
     std::vector<float>        embedding; // 512-float L2-normalized
     float                     quality           = 0.0f;
+    float                     det_score         = -1.0f;
+    float                     sharpness         = -1.0f;
+    int                       face_px           = 0;
     std::int64_t              best_resident_id  = -1;
     float                     best_resident_sim = -1.0f;
-    std::vector<std::uint8_t> crop_bgr_112; // BGR crop buffer (crop_w x crop_h x 3, up to 256x256)
+    std::vector<std::uint8_t> crop_bgr_112; // BGR crop buffer (crop_w x crop_h x 3, up to 512x512)
     int                       crop_w       = 0;
     int                       crop_h       = 0;
     double                    timestamp_ms = 0.0;
@@ -56,8 +59,11 @@ struct PassengerTripRecord {
     std::string             hall_call_key;
     std::string             car_call_key;
     std::string             confidence = "high";
-    std::uint32_t           flags      = 0;
+    std::uint32_t           flags          = 0;
     std::string             face_image;
+    float                   face_det_score = -1.0f;
+    float                   face_sharpness = -1.0f;
+    int                     face_px        = 0;
     std::vector<FaceSample> face_samples;
 };
 

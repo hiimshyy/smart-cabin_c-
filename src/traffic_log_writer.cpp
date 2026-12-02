@@ -326,7 +326,20 @@ void TrafficLogWriter::refresh_disk_guard(double steady_now, bool force) {
     }
 }
 
-std::string TrafficLogWriter::maybe_save_face_jpeg(const PassengerTripRecord& trip) {
+std::string TrafficLogWriter::maybe_save_face_jpeg(PassengerTripRecord& trip) {
+    // Always record best face quality metadata on the trip (even when image saving is off).
+    const FaceSample* best_meta = nullptr;
+    for (const auto& s : trip.face_samples) {
+        if (!best_meta || s.quality > best_meta->quality) {
+            best_meta = &s;
+        }
+    }
+    if (best_meta) {
+        if (best_meta->det_score >= 0.0f) trip.face_det_score = best_meta->det_score;
+        if (best_meta->sharpness >= 0.0f) trip.face_sharpness = best_meta->sharpness;
+        if (best_meta->face_px > 0) trip.face_px = best_meta->face_px;
+    }
+
     if (config_.save_faces == TrafficSaveFaces::Off || !allow_face_saves_ ||
         config_.face_dir.empty()) {
         return {};
@@ -344,6 +357,10 @@ std::string TrafficLogWriter::maybe_save_face_jpeg(const PassengerTripRecord& tr
     }
     if (!best) return {};
 
+    if (best->det_score >= 0.0f) trip.face_det_score = best->det_score;
+    if (best->sharpness >= 0.0f) trip.face_sharpness = best->sharpness;
+    if (best->face_px > 0) trip.face_px = best->face_px;
+
     const std::size_t expected_bytes =
         static_cast<std::size_t>(best->crop_w) * static_cast<std::size_t>(best->crop_h) * 3u;
     if (best->crop_bgr_112.size() != expected_bytes) return {};
@@ -355,10 +372,11 @@ std::string TrafficLogWriter::maybe_save_face_jpeg(const PassengerTripRecord& tr
     const std::string sub_dir = config_.face_dir + "/" + format_utc_date(wall_ms);
     if (!ensure_dir_recursive(sub_dir)) return {};
 
-    const std::string out_path = sub_dir + "/" + trip.trip_key + ".jpg";
+    // Save lossless PNG (level 3 = fast on ARM, 100% bit-exact) for future model training.
+    const std::string out_path = sub_dir + "/" + trip.trip_key + ".png";
     cv::Mat           img(best->crop_h, best->crop_w, CV_8UC3,
                           const_cast<std::uint8_t*>(best->crop_bgr_112.data()));
-    std::vector<int>  params = {cv::IMWRITE_JPEG_QUALITY, 92};
+    std::vector<int>  params = {cv::IMWRITE_PNG_COMPRESSION, 3};
     if (!cv::imwrite(out_path, img, params)) return {};
     ::chmod(out_path.c_str(), 0600);
     face_images_saved_.fetch_add(1);

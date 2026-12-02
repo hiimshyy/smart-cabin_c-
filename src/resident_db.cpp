@@ -861,8 +861,15 @@ void ResidentDB::flush_jobs(std::vector<WriteJob>& jobs) {
         for (const auto& p : pending_portraits) {
             const std::string sub = p.dir + "/" + std::to_string(p.resident_id);
             if (!ensure_dir_recursive_0700(sub)) continue;
-            const std::string out_path = sub + "/emb_" + std::to_string(p.emb_id) + ".jpg";
-            write_bytes_atomic_0600(out_path, p.jpeg_bytes);
+            const bool is_png = p.jpeg_bytes.size() >= 4 && p.jpeg_bytes[0] == 0x89 &&
+                                p.jpeg_bytes[1] == 0x50 && p.jpeg_bytes[2] == 0x4E &&
+                                p.jpeg_bytes[3] == 0x47;
+            const std::string base     = sub + "/emb_" + std::to_string(p.emb_id);
+            const std::string out_path = base + (is_png ? ".png" : ".jpg");
+            const std::string alt_path = base + (is_png ? ".jpg" : ".png");
+            if (write_bytes_atomic_0600(out_path, p.jpeg_bytes)) {
+                std::remove(alt_path.c_str());
+            }
         }
     }
 }

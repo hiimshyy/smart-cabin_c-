@@ -219,6 +219,23 @@ bool TrafficDB::open(const std::string& db_path, const std::string& schema_sql_p
         }
     }
 
+    // Idempotent forward-migration for face capture metadata columns on passenger_trips.
+    static const char* kTripMetaAlters[] = {
+        "ALTER TABLE passenger_trips ADD COLUMN face_det_score REAL;",
+        "ALTER TABLE passenger_trips ADD COLUMN face_sharpness REAL;",
+        "ALTER TABLE passenger_trips ADD COLUMN face_px INTEGER;",
+    };
+    for (const char* stmt : kTripMetaAlters) {
+        std::string alter_err;
+        if (!exec_sql(db_, stmt, &alter_err) &&
+            alter_err.find("duplicate column name") == std::string::npos) {
+            LOG_ERROR("traffic-db", "migration failed: %s", alter_err.c_str());
+            sqlite3_close(db_);
+            db_ = nullptr;
+            return false;
+        }
+    }
+
     if (db_path != ":memory:" && db_path.rfind("file:", 0) != 0) {
         ::chmod(db_path.c_str(), 0600);
         const std::string wal = db_path + "-wal";
@@ -389,8 +406,9 @@ bool TrafficDB::insert_batch(const TrafficWriteBatch& batch, std::string* error_
             "identity_kind, resident_id, visitor_id, identity_sim, suggested_resident_id, "
             "suggested_resident_sim, called_floor, call_state, call_register_confirmed, "
             "car_calls_mask, rides, boarded_stop_key, alighted_stop_key, hall_call_key, "
-            "car_call_key, confidence, flags, face_image) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);";
+            "car_call_key, confidence, flags, face_image, face_det_score, face_sharpness, "
+            "face_px) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);";
         if (sqlite3_prepare_v2(db_, sql, -1, st.put(), nullptr) != SQLITE_OK) {
             return fail_tx(sqlite3_errmsg(db_));
         }
@@ -422,6 +440,9 @@ bool TrafficDB::insert_batch(const TrafficWriteBatch& batch, std::string* error_
             sqlite3_bind_text(st.get(), 22, conf.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_int64(st.get(), 23, static_cast<sqlite3_int64>(t.flags));
             bind_opt_text(st.get(), 24, t.face_image);
+            bind_opt_float_nonneg(st.get(), 25, t.face_det_score);
+            bind_opt_float_nonneg(st.get(), 26, t.face_sharpness);
+            bind_opt_int(st.get(), 27, t.face_px, t.face_px > 0);
             if (sqlite3_step(st.get()) != SQLITE_DONE) return fail_tx(sqlite3_errmsg(db_));
         }
     }

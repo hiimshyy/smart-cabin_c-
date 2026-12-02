@@ -1398,10 +1398,10 @@ int main(int argc, char** argv) {
                     req.replace_quality_margin = self_enroller.config().replace_quality_margin;
                     req.vector                 = emb;
                     req.cabin_faces_dir        = resident_cabin_faces_dir;
-                    cv::Mat        portrait    = extract_portrait_crop(frame, fd, 256);
-                    const cv::Mat& src_crop    = portrait.empty() ? aligned : portrait;
-                    std::vector<int> jpg_params = {cv::IMWRITE_JPEG_QUALITY, 92};
-                    cv::imencode(".jpg", src_crop, req.jpeg_bytes, jpg_params);
+                    cv::Mat          portrait   = extract_portrait_crop(frame, fd, 512, 2.0f);
+                    const cv::Mat&   src_crop   = portrait.empty() ? aligned : portrait;
+                    std::vector<int> png_params = {cv::IMWRITE_PNG_COMPRESSION, 3};
+                    cv::imencode(".png", src_crop, req.jpeg_bytes, png_params);
                     resident_db.enqueue_cabin_embedding(std::move(req));
                 };
 
@@ -1488,13 +1488,16 @@ int main(int argc, char** argv) {
                             FaceSample fs;
                             fs.embedding = emb;
                             fs.quality   = fq.quality;
+                            fs.det_score = fd.score;
+                            fs.sharpness = fq.sharpness;
+                            fs.face_px   = static_cast<int>(std::lround(fq.min_dim_px));
                             if (rid < 0) {
                                 fs.best_resident_id  = best_rid;
                                 fs.best_resident_sim = best_sim;
                             }
                             if (trip_assembler->wants_crop_for_track(linked_track->id,
                                                                      fs.quality)) {
-                                cv::Mat        portrait = extract_portrait_crop(frame, fd, 256);
+                                cv::Mat portrait = extract_portrait_crop(frame, fd, 512, 2.0f);
                                 const cv::Mat& src_crop = portrait.empty() ? aligned : portrait;
                                 fs.crop_w               = src_crop.cols;
                                 fs.crop_h               = src_crop.rows;

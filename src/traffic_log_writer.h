@@ -100,7 +100,7 @@ private:
     void        worker_loop();
     void        refresh_disk_guard(double steady_now, bool force);
     void        run_purge(double steady_now);
-    std::string maybe_save_face_jpeg(const PassengerTripRecord& trip);
+    std::string maybe_save_face_jpeg(PassengerTripRecord& trip);
     void        prune_face_files(std::int64_t wall_now_ms);
 
     TrafficLogWriterConfig config_;

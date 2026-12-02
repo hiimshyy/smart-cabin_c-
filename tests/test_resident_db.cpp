@@ -264,7 +264,12 @@ int main(int argc, char** argv) {
             req.max_cabin_embeddings   = 5;
             req.replace_quality_margin = 0.05f;
             req.vector                 = {1.0f, 0.0f, 0.0f, 0.0f};
-            req.jpeg_bytes             = {0xFF, 0xD8, 0xFF, 0xE0, static_cast<uint8_t>(i)};
+            // First 5 use JPEG header, 6th replacement uses PNG magic header to test .png + alt cleanup.
+            if (i < 5) {
+                req.jpeg_bytes = {0xFF, 0xD8, 0xFF, 0xE0, static_cast<uint8_t>(i)};
+            } else {
+                req.jpeg_bytes = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+            }
             req.cabin_faces_dir        = se_dir;
             sedb.enqueue_cabin_embedding(std::move(req));
         }
@@ -288,12 +293,18 @@ int main(int argc, char** argv) {
         CHECK(query_ll(se_path,
                        "SELECT COUNT(*) FROM embeddings WHERE source='cabin' AND quality_score > 0.90;") == 1,
               "6th high-quality sample replaced lowest cabin slot");
-        int64_t any_eid = query_ll(se_path, "SELECT id FROM embeddings WHERE source='cabin' LIMIT 1;");
-        std::string jpg_path =
-            se_dir + "/" + std::to_string(rid) + "/emb_" + std::to_string(any_eid) + ".jpg";
-        std::FILE* fp = std::fopen(jpg_path.c_str(), "rb");
-        CHECK(fp != nullptr, "portrait JPEG written for cabin embedding");
+        int64_t png_eid = query_ll(
+            se_path, "SELECT id FROM embeddings WHERE source='cabin' AND quality_score > 0.90 LIMIT 1;");
+        std::string png_path =
+            se_dir + "/" + std::to_string(rid) + "/emb_" + std::to_string(png_eid) + ".png";
+        std::string stale_jpg =
+            se_dir + "/" + std::to_string(rid) + "/emb_" + std::to_string(png_eid) + ".jpg";
+        std::FILE* fp = std::fopen(png_path.c_str(), "rb");
+        CHECK(fp != nullptr, "lossless PNG portrait written for replaced cabin embedding");
         if (fp) std::fclose(fp);
+        std::FILE* fp_old = std::fopen(stale_jpg.c_str(), "rb");
+        CHECK(fp_old == nullptr, "stale .jpg removed when replaced with .png");
+        if (fp_old) std::fclose(fp_old);
 
         std::remove(se_path.c_str());
         std::remove((se_path + "-wal").c_str());

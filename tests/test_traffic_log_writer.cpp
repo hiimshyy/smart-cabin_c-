@@ -177,7 +177,11 @@ void test_disk_guard_and_face_jpeg_permissions(const std::string& schema_path,
     tr2.exited_at_ms  = 5000.0;
     tr2.identity_kind = "visitor";
     tr2.confidence    = "high";
-    tr2.face_samples.push_back(make_sample(4, 1.0f, 0.01f, 0.95f, true));
+    auto s1 = make_sample(4, 1.0f, 0.01f, 0.95f, true);
+    s1.det_score = 0.89f;
+    s1.sharpness = 420.5f;
+    s1.face_px   = 132;
+    tr2.face_samples.push_back(std::move(s1));
     tr2.face_samples.push_back(make_sample(4, 0.99f, 0.02f, 0.85f, false));
     out2.completed_trips.push_back(std::move(tr2));
     writer.enqueue_assembler_output(out2);
@@ -201,10 +205,32 @@ void test_disk_guard_and_face_jpeg_permissions(const std::string& schema_path,
     CHECK(count_table_rows(db_path, "visitors") == 1 && writer.visitors_active() == 1,
           "two trips of same visitor resolve to single active visitor");
 
-    const std::string jpeg_path = first_face_image(db_path);
+    const std::string face_path = first_face_image(db_path);
     struct stat       st {};
-    CHECK(!jpeg_path.empty() && ::stat(jpeg_path.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600,
-          "saved 112x112 face JPEG exists with 0600 permissions");
+    CHECK(!face_path.empty() && face_path.size() > 4 &&
+              face_path.substr(face_path.size() - 4) == ".png" &&
+              ::stat(face_path.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600,
+          "saved lossless PNG face image exists with 0600 permissions");
+    sqlite3* raw_db = nullptr;
+    if (sqlite3_open(db_path.c_str(), &raw_db) == SQLITE_OK) {
+        sqlite3_stmt* qst = nullptr;
+        if (sqlite3_prepare_v2(
+                raw_db,
+                "SELECT face_det_score, face_sharpness, face_px FROM passenger_trips "
+                "WHERE trip_key='tr-okdisk';",
+                -1, &qst, nullptr) == SQLITE_OK &&
+            sqlite3_step(qst) == SQLITE_ROW) {
+            const double dscore = sqlite3_column_double(qst, 0);
+            const double sharp  = sqlite3_column_double(qst, 1);
+            const int    fpx    = sqlite3_column_int(qst, 2);
+            CHECK(dscore > 0.88 && dscore < 0.90 && sharp > 420.0 && fpx == 132,
+                  "face_det_score, face_sharpness, and face_px persisted to passenger_trips");
+        } else {
+            CHECK(false, "query face metadata from passenger_trips");
+        }
+        if (qst) sqlite3_finalize(qst);
+        sqlite3_close(raw_db);
+    }
 }
 
 } // namespace

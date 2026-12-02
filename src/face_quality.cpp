@@ -127,18 +127,21 @@ FaceQualityResult evaluate_face_quality(const cv::Mat& frame, const Detection& d
         return out;
     }
 
+    const float det_denom   = std::max(0.05f, 0.95f - cfg.min_det_score);
     const float size_denom  = std::max(1.0f, cfg.ideal_face_px - cfg.min_face_px);
     const float sharp_denom = std::max(1.0f, cfg.ideal_sharpness - cfg.min_sharpness);
-    const float size_s      = clampf((out.min_dim_px - cfg.min_face_px) / size_denom, 0.15f, 1.0f);
-    const float sharp_s     = clampf((out.sharpness - cfg.min_sharpness) / sharp_denom, 0.10f, 1.0f);
-    const float yaw_s       = clampf(1.0f - out.yaw_ratio / 0.50f, 0.20f, 1.0f);
-    const float roll_s      = clampf(1.0f - out.roll_ratio / 0.50f, 0.20f, 1.0f);
-    const float pitch_dev   = std::fabs(out.pitch_ratio - 0.50f);
-    const float pitch_s     = clampf(1.0f - pitch_dev / 0.45f, 0.20f, 1.0f);
-    const float pose_s      = clampf(yaw_s * roll_s * pitch_s, 0.20f, 1.0f);
+    const float det_s       = clampf((det.score - cfg.min_det_score) / det_denom, 0.30f, 1.0f);
+    const float size_s      = clampf((out.min_dim_px - cfg.min_face_px) / size_denom, 0.25f, 1.0f);
+    const float sharp_s = clampf((out.sharpness - cfg.min_sharpness) / sharp_denom, 0.25f, 1.0f);
+    const float yaw_s   = clampf(1.0f - out.yaw_ratio / 0.50f, 0.25f, 1.0f);
+    const float roll_s  = clampf(1.0f - out.roll_ratio / 0.50f, 0.25f, 1.0f);
+    const float pitch_dev = std::fabs(out.pitch_ratio - 0.50f);
+    const float pitch_s   = clampf(1.0f - pitch_dev / 0.45f, 0.25f, 1.0f);
+    const float pose_s    = clampf(0.45f * yaw_s + 0.25f * roll_s + 0.30f * pitch_s, 0.25f, 1.0f);
 
     out.accepted = true;
-    out.quality  = clampf(det.score * (0.25f + 0.75f * size_s * sharp_s * pose_s), 0.0f, 1.0f);
+    out.quality =
+        clampf(0.30f * det_s + 0.25f * size_s + 0.25f * sharp_s + 0.20f * pose_s, 0.0f, 1.0f);
     return out;
 }
 
