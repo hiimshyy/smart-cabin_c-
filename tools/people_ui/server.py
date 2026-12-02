@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import datetime
 import hmac
 import json
 import mimetypes
@@ -37,7 +38,15 @@ if __package__ in (None, ""):
         format_floor_label,
         load_active_residents,
         load_active_visitors,
+        refresh_cluster_in_place,
         run_clustering,
+    )
+    from tools.people_ui.photo_ops import (
+        crop_photo,
+        detach_trips_to_visitors,
+        empty_trash,
+        list_photos,
+        lookup_trips_by_keys,
     )
     from tools.people_ui.resident_store import (
         delete_resident_cabin_embedding,
@@ -58,7 +67,15 @@ else:
         format_floor_label,
         load_active_residents,
         load_active_visitors,
+        refresh_cluster_in_place,
         run_clustering,
+    )
+    from .photo_ops import (
+        crop_photo,
+        detach_trips_to_visitors,
+        empty_trash,
+        list_photos,
+        lookup_trips_by_keys,
     )
     from .resident_store import (
         delete_resident_cabin_embedding,
@@ -160,16 +177,31 @@ class PeopleAppContext:
             out["linked_resident_floors"] = None
         return out
 
+    def recluster_with_current_meta(self) -> Dict[str, Any]:
+        meta = self.store.get_cluster_meta() or {}
+        return run_clustering(
+            self.traffic_db,
+            self.store,
+            threshold=float(meta.get("threshold", 0.48)),
+            min_quality=float(meta.get("min_quality", 0.0)),
+            min_sharpness=float(meta.get("min_sharpness", 0.0)),
+            since_date=str(meta.get("since_date", "") or ""),
+            min_det_score=float(meta.get("min_det_score", 0.0)),
+        )
+
     def get_cluster_detail(self, cluster_id: int) -> Optional[Dict[str, Any]]:
         c = self.store.get_cluster(cluster_id)
         if not c:
             return None
         res_map = self._resident_lookup()
         out = self.decorate_cluster(c, res_map)
-        visitors = load_active_visitors(self.traffic_db)
+        visitors = load_active_visitors(
+            self.traffic_db, trashed_trip_keys=self.store.get_trashed_trip_keys()
+        )
         photos: List[Dict[str, Any]] = []
         floor_out_counts: Dict[str, int] = {}
         floor_in_counts: Dict[str, int] = {}
+        cover_path = str(c.get("cover_image") or "")
 
         raw_paths: List[str] = []
         for m in c["members"]:
@@ -190,9 +222,17 @@ class PeopleAppContext:
                         lbl = format_floor_label(int(fi))
                         floor_in_counts[lbl] = floor_in_counts.get(lbl, 0) + 1
                     fp = t.get("face_image")
-                    if fp:
-                        raw_paths.append(fp)
-                    url = to_face_url(fp, self.faces_dir)
+                    url = to_face_url(fp, self.faces_dir) if fp else None
+                    if not url:
+                        continue
+                    fp_path = Path(fp)
+                    if not (
+                        fp_path.is_file()
+                        if fp_path.is_absolute()
+                        else (self.faces_dir / fp_path).is_file()
+                    ):
+                        continue
+                    raw_paths.append(fp)
                     photos.append(
                         {
                             "visitor_id": vid,
@@ -210,29 +250,37 @@ class PeopleAppContext:
                                 else None
                             ),
                             "face_px": int(t["face_px"]) if t.get("face_px") else None,
+                            "is_cover": bool(fp and str(fp) == cover_path),
                             "image_url": url,
                             "_raw_path": fp,
                         }
                     )
             else:
                 fp = vinfo["cover_image"]
-                if fp:
-                    raw_paths.append(fp)
-                photos.append(
-                    {
-                        "visitor_id": vid,
-                        "trip_key": None,
-                        "entered_at_ms": vinfo["last_seen_ms"],
-                        "floor_in": None,
-                        "floor_in_label": "-",
-                        "floor_out": None,
-                        "floor_out_label": "-",
-                        "sim_to_cover": sim_cov,
-                        "quality": round(float(vinfo["cover_quality"]), 3),
-                        "image_url": to_face_url(fp, self.faces_dir),
-                        "_raw_path": fp,
-                    }
-                )
+                url = to_face_url(fp, self.faces_dir) if fp else None
+                if url:
+                    fp_path = Path(fp)
+                    if (
+                        fp_path.is_file()
+                        if fp_path.is_absolute()
+                        else (self.faces_dir / fp_path).is_file()
+                    ):
+                        raw_paths.append(fp)
+                        photos.append(
+                            {
+                                "visitor_id": vid,
+                                "trip_key": None,
+                                "entered_at_ms": vinfo["last_seen_ms"],
+                                "floor_in": None,
+                                "floor_in_label": "-",
+                                "floor_out": None,
+                                "floor_out_label": "-",
+                                "sim_to_cover": sim_cov,
+                                "quality": round(float(vinfo["cover_quality"]), 3),
+                                "image_url": url,
+                                "_raw_path": fp,
+                            }
+                        )
 
         img_metrics = ensure_image_metrics(raw_paths, store=self.store)
         for p in photos:
@@ -384,6 +432,34 @@ def make_handler(ctx: PeopleAppContext):
                     )
                     return
 
+                if path == "/api/clusters/options":
+                    with ctx.lock:
+                        rows = ctx.store.list_cluster_options()
+                        res_map = ctx._resident_lookup()
+                    items = []
+                    for r in rows:
+                        rid = r.get("linked_resident_id")
+                        res_name = (
+                            res_map[int(rid)]["name"]
+                            if (rid is not None and int(rid) in res_map)
+                            else None
+                        )
+                        items.append(
+                            {
+                                "cluster_id": int(r["cluster_id"]),
+                                "display_name": r.get("display_name") or "",
+                                "linked_resident_id": rid,
+                                "linked_resident_name": res_name,
+                                "trip_count": int(r["trip_count"]),
+                                "member_count": int(r["member_count"]),
+                                "verified": int(r["verified"]),
+                                "hidden": int(r["hidden"]),
+                                "cover_url": to_face_url(r.get("cover_image"), ctx.faces_dir),
+                            }
+                        )
+                    self._send_json(HTTPStatus.OK, {"items": items, "total": len(items)})
+                    return
+
                 m_detail = re.fullmatch(r"/api/clusters/(\d+)", path)
                 if m_detail:
                     cid = int(m_detail.group(1))
@@ -399,7 +475,10 @@ def make_handler(ctx: PeopleAppContext):
                     limit = min(100, max(1, int(qs.get("limit", ["40"])[0])))
                     res_min_sim = float(qs.get("res_min_sim", ["0.25"])[0])
                     with ctx.lock:
-                        visitors = load_active_visitors(ctx.traffic_db)
+                        visitors = load_active_visitors(
+                            ctx.traffic_db,
+                            trashed_trip_keys=ctx.store.get_trashed_trip_keys(),
+                        )
                         merges = compute_merge_suggestions(
                             ctx.traffic_db, ctx.store, limit=limit, visitors=visitors
                         )
@@ -449,6 +528,40 @@ def make_handler(ctx: PeopleAppContext):
                     self._send_json(HTTPStatus.OK, {"items": items})
                     return
 
+                if path == "/api/photos":
+                    kind = qs.get("kind", ["all"])[0]
+                    ext = qs.get("ext", ["all"])[0]
+                    since_date = qs.get("since_date", [""])[0]
+                    min_det = float(qs.get("min_det_score", ["0"])[0] or "0")
+                    trashed_only = qs.get("trashed", ["0"])[0] in ("1", "true", "yes")
+                    limit = min(300, max(1, int(qs.get("limit", ["120"])[0])))
+                    offset = max(0, int(qs.get("offset", ["0"])[0]))
+                    with ctx.lock:
+                        items, total = list_photos(
+                            ctx.traffic_db,
+                            ctx.store,
+                            ctx.faces_dir,
+                            kind=kind,
+                            ext=ext,
+                            since_date=since_date,
+                            min_det_score=min_det,
+                            trashed_only=trashed_only,
+                            limit=limit,
+                            offset=offset,
+                        )
+                        trash_cnt = len(ctx.store.get_trashed_trip_keys())
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "items": items,
+                            "total": total,
+                            "trashed_total": trash_cnt,
+                            "limit": limit,
+                            "offset": offset,
+                        },
+                    )
+                    return
+
                 if path == "/api/benchmark":
                     verified_only = qs.get("verified_only", ["0"])[0] in ("1", "true", "yes")
                     with ctx.lock:
@@ -457,6 +570,22 @@ def make_handler(ctx: PeopleAppContext):
                         )
                     report["markdown"] = benchmark_to_markdown(report)
                     self._send_json(HTTPStatus.OK, report)
+                    return
+
+                if path == "/api/labels/backup":
+                    with ctx.lock:
+                        raw_db = ctx.store.export_backup_bytes()
+                    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                    self._send_bytes(
+                        HTTPStatus.OK,
+                        raw_db,
+                        "application/x-sqlite3",
+                        {
+                            "Content-Disposition": (
+                                f'attachment; filename="people_labels_{ts}.db"'
+                            )
+                        },
+                    )
                     return
 
                 if path == "/api/benchmark/export":
@@ -511,6 +640,7 @@ def make_handler(ctx: PeopleAppContext):
                     )
                     since_date = str(body.get("since_date", meta.get("since_date", "")) or "")
                     with ctx.lock:
+                        bak_path = ctx.store.backup_database(max_keep=10)
                         result = run_clustering(
                             ctx.traffic_db,
                             ctx.store,
@@ -520,6 +650,7 @@ def make_handler(ctx: PeopleAppContext):
                             since_date=since_date,
                             min_det_score=min_det_score,
                         )
+                        result["backup_file"] = bak_path.name
                     self._send_json(HTTPStatus.OK, result)
                     return
 
@@ -569,24 +700,42 @@ def make_handler(ctx: PeopleAppContext):
                         if existing_vids and set(member_vids) - set(existing_vids):
                             ctx.store.clear_cannot_links_between(existing_vids, member_vids)
                             anchor = existing_vids[0]
-                            ctx.store.add_constraints(
-                                [(anchor, v) for v in member_vids], "must_link"
-                            )
+                            pin_pairs = [(anchor, u) for u in existing_vids if u != anchor]
+                            pin_pairs.extend((anchor, v) for v in member_vids if v != anchor)
+                            ctx.store.add_constraints(pin_pairs, "must_link")
                             merged = True
                         if ctx.store.consolidate_duplicate_resident_people():
                             merged = True
                         if merged:
-                            meta = ctx.store.get_cluster_meta() or {}
-                            run_clustering(
+                            # Merge duplicate clusters for this person_id in-place (no global recluster).
+                            all_person_vids = set(member_vids) | set(existing_vids)
+                            cid_map = ctx.store.find_clusters_for_visitors(all_person_vids)
+                            affected_cids = sorted(set(cid_map.values()) | {cid})
+                            keep_cid = affected_cids[0]
+                            merged_vids: set[int] = set(all_person_vids)
+                            for ac in affected_cids:
+                                ac_obj = ctx.store.get_cluster(ac)
+                                if ac_obj:
+                                    merged_vids.update(
+                                        int(m["visitor_id"]) for m in ac_obj["members"]
+                                    )
+                            for ac in affected_cids:
+                                if ac != keep_cid:
+                                    ctx.store.delete_cluster(ac)
+                            refresh_cluster_in_place(
                                 ctx.traffic_db,
                                 ctx.store,
-                                threshold=float(meta.get("threshold", 0.48)),
-                                min_quality=float(meta.get("min_quality", 0.0)),
-                                min_sharpness=float(meta.get("min_sharpness", 0.0)),
-                                since_date=str(meta.get("since_date", "") or ""),
-                                min_det_score=float(meta.get("min_det_score", 0.0)),
+                                keep_cid,
+                                merged_vids,
+                                person_id_override=int(pid),
+                                force_person_id=True,
                             )
-                            detail = {"ok": True, "merged": True, "person_id": pid}
+                            detail = {
+                                "ok": True,
+                                "merged": True,
+                                "person_id": pid,
+                                "cluster_id": keep_cid,
+                            }
                         else:
                             detail = ctx.get_cluster_detail(cid)
                     self._send_json(HTTPStatus.OK, detail)
@@ -595,9 +744,12 @@ def make_handler(ctx: PeopleAppContext):
                 m_split = re.fullmatch(r"/api/clusters/(\d+)/split", path)
                 if m_split:
                     cid = int(m_split.group(1))
-                    split_vids = {int(v) for v in body.get("visitor_ids", [])}
-                    if not split_vids:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "visitor_ids_required"})
+                    req_tks = [str(k) for k in body.get("trip_keys", []) if k]
+                    req_vids = {int(v) for v in body.get("visitor_ids", [])}
+                    if not req_tks and not req_vids:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST, {"error": "trip_keys_or_visitor_ids_required"}
+                        )
                         return
                     with ctx.lock:
                         c = ctx.store.get_cluster(cid)
@@ -605,30 +757,84 @@ def make_handler(ctx: PeopleAppContext):
                             self._send_json(HTTPStatus.NOT_FOUND, {"error": "cluster_not_found"})
                             return
                         all_vids = {int(m["visitor_id"]) for m in c["members"]}
-                        keep_vids = all_vids - split_vids
-                        valid_split = all_vids & split_vids
-                        if not valid_split or not keep_vids:
-                            self._send_json(
-                                HTTPStatus.BAD_REQUEST,
-                                {"error": "split_must_leave_at_least_one_member"},
+                        src_pid = c["person_id"]
+                        unidentified_trips: List[str] = []
+
+                        if req_tks:
+                            detail_before = ctx.get_cluster_detail(cid)
+                            cluster_photo_tks = {
+                                str(p["trip_key"])
+                                for p in (detail_before or {}).get("photos", [])
+                                if p.get("trip_key")
+                            }
+                            valid_tks = [tk for tk in dict.fromkeys(req_tks) if tk in cluster_photo_tks]
+                            if not valid_tks or len(valid_tks) >= len(cluster_photo_tks):
+                                self._send_json(
+                                    HTTPStatus.BAD_REQUEST,
+                                    {"error": "split_must_leave_at_least_one_photo"},
+                                )
+                                return
+                            det = detach_trips_to_visitors(
+                                ctx.traffic_db,
+                                source_vids=all_vids,
+                                selected_trip_keys=valid_tks,
+                                trashed_trip_keys=ctx.store.get_trashed_trip_keys(),
+                                fallback_target_vid=None,
                             )
-                            return
-                        cannot_pairs = [(a, b) for a in valid_split for b in keep_vids]
-                        ctx.store.add_constraints(cannot_pairs, "cannot_link")
-                        # Assign split visitors to a fresh unlabeled person so overrides separate cleanly.
-                        new_pid = ctx.store.create_or_update_person(None, display_name="")
-                        ctx.store.assign_visitors_to_person(valid_split, new_pid)
-                        meta = ctx.store.get_cluster_meta() or {}
-                        res = run_clustering(
+                            valid_split = det["detached_vids"]
+                            keep_vids = det["keep_vids"]
+                            unidentified_trips = det["unidentified_trips"]
+                        else:
+                            keep_vids = sorted(all_vids - req_vids)
+                            valid_split = sorted(all_vids & req_vids)
+                            if not valid_split or not keep_vids:
+                                self._send_json(
+                                    HTTPStatus.BAD_REQUEST,
+                                    {"error": "split_must_leave_at_least_one_member"},
+                                )
+                                return
+
+                        if valid_split and keep_vids:
+                            cannot_pairs = [(a, b) for a in valid_split for b in keep_vids]
+                            ctx.store.add_constraints(cannot_pairs, "cannot_link")
+                        if valid_split:
+                            ctx.store.clear_visitor_overrides(valid_split)
+
+                        # Update ONLY the source cluster in-place & append 1 new cluster at the end
+                        # (no global recluster -> preserves all other clusters and IDs).
+                        src_row = refresh_cluster_in_place(
                             ctx.traffic_db,
                             ctx.store,
-                            threshold=float(meta.get("threshold", 0.48)),
-                            min_quality=float(meta.get("min_quality", 0.0)),
-                            min_sharpness=float(meta.get("min_sharpness", 0.0)),
-                            since_date=str(meta.get("since_date", "") or ""),
-                            min_det_score=float(meta.get("min_det_score", 0.0)),
+                            cid,
+                            keep_vids,
+                            person_id_override=src_pid,
+                            force_person_id=True,
                         )
-                    self._send_json(HTTPStatus.OK, {"ok": True, "recluster": res})
+                        new_cid = None
+                        if valid_split:
+                            new_cid = ctx.store.next_cluster_id()
+                            new_row = refresh_cluster_in_place(
+                                ctx.traffic_db,
+                                ctx.store,
+                                new_cid,
+                                valid_split,
+                                person_id_override=None,
+                                force_person_id=True,
+                            )
+                            if new_row is None:
+                                new_cid = None
+                        counts = ctx.store.sync_cluster_meta_counts()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "stay_cluster_id": cid if src_row is not None else None,
+                            "new_cluster_id": new_cid,
+                            "detached_visitors": len(valid_split),
+                            "unidentified_trips": len(unidentified_trips),
+                            "recluster": counts,
+                        },
+                    )
                     return
 
                 if path == "/api/clusters/merge":
@@ -645,33 +851,45 @@ def make_handler(ctx: PeopleAppContext):
                             return
                         vids_a = [int(m["visitor_id"]) for m in ca["members"]]
                         vids_b = [int(m["visitor_id"]) for m in cb["members"]]
-                        # Link anchor of A with anchor of B (and all cross pairs for small clusters).
+                        keep_cid = int(body.get("keep_cluster_id") or cid_a)
+                        if keep_cid not in (cid_a, cid_b):
+                            keep_cid = cid_a
+                        drop_cid = cid_b if keep_cid == cid_a else cid_a
+                        keep_obj = ca if keep_cid == cid_a else cb
+                        drop_obj = cb if keep_cid == cid_a else ca
+
+                        # Star-pin every member of A and B to a shared anchor for future recluster.
                         ctx.store.clear_cannot_links_between(vids_a, vids_b)
-                        pairs = [(ca["cover_visitor_id"], cb["cover_visitor_id"])]
-                        for va in vids_a[:10]:
-                            for vb in vids_b[:10]:
-                                pairs.append((va, vb))
+                        anchor = keep_obj["cover_visitor_id"] or (vids_a + vids_b)[0]
+                        pairs = [(anchor, v) for v in (vids_a + vids_b) if v != anchor]
                         ctx.store.add_constraints(pairs, "must_link")
 
-                        # Preserve whichever person label is richer.
-                        target_pid = ca["person_id"] or cb["person_id"]
-                        if ca["person_id"] and cb["person_id"] and ca["person_id"] != cb["person_id"]:
-                            if not ca["display_name"] and cb["display_name"]:
-                                target_pid = cb["person_id"]
+                        # Preserve whichever person label is richer (preferring keep_obj on tie).
+                        target_pid = keep_obj["person_id"] or drop_obj["person_id"]
+                        if (
+                            keep_obj["person_id"]
+                            and drop_obj["person_id"]
+                            and keep_obj["person_id"] != drop_obj["person_id"]
+                        ):
+                            if not keep_obj["display_name"] and drop_obj["display_name"]:
+                                target_pid = drop_obj["person_id"]
                         if target_pid is not None:
-                            ctx.store.assign_visitors_to_person(vids_a + vids_b, target_pid)
+                            ctx.store.assign_visitors_to_person(vids_a + vids_b, int(target_pid))
 
-                        meta = ctx.store.get_cluster_meta() or {}
-                        res = run_clustering(
+                        ctx.store.delete_cluster(drop_cid)
+                        refresh_cluster_in_place(
                             ctx.traffic_db,
                             ctx.store,
-                            threshold=float(meta.get("threshold", 0.48)),
-                            min_quality=float(meta.get("min_quality", 0.0)),
-                            min_sharpness=float(meta.get("min_sharpness", 0.0)),
-                            since_date=str(meta.get("since_date", "") or ""),
-                            min_det_score=float(meta.get("min_det_score", 0.0)),
+                            keep_cid,
+                            vids_a + vids_b,
+                            person_id_override=target_pid,
+                            force_person_id=True,
                         )
-                    self._send_json(HTTPStatus.OK, {"ok": True, "recluster": res})
+                        counts = ctx.store.sync_cluster_meta_counts()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "cluster_id": keep_cid, "recluster": counts},
+                    )
                     return
 
                 if path == "/api/clusters/not-same":
@@ -731,22 +949,34 @@ def make_handler(ctx: PeopleAppContext):
                         if existing_vids and set(member_vids) - set(existing_vids):
                             ctx.store.clear_cannot_links_between(existing_vids, member_vids)
                             anchor = existing_vids[0]
-                            ctx.store.add_constraints(
-                                [(anchor, v) for v in member_vids], "must_link"
-                            )
+                            pin_pairs = [(anchor, u) for u in existing_vids if u != anchor]
+                            pin_pairs.extend((anchor, v) for v in member_vids if v != anchor)
+                            ctx.store.add_constraints(pin_pairs, "must_link")
                             merged = True
                         if ctx.store.consolidate_duplicate_resident_people():
                             merged = True
                         if merged:
-                            meta = ctx.store.get_cluster_meta() or {}
-                            run_clustering(
+                            all_person_vids = set(member_vids) | set(existing_vids)
+                            cid_map = ctx.store.find_clusters_for_visitors(all_person_vids)
+                            affected_cids = sorted(set(cid_map.values()) | {cid})
+                            keep_cid = affected_cids[0]
+                            merged_vids: set[int] = set(all_person_vids)
+                            for ac in affected_cids:
+                                ac_obj = ctx.store.get_cluster(ac)
+                                if ac_obj:
+                                    merged_vids.update(
+                                        int(m["visitor_id"]) for m in ac_obj["members"]
+                                    )
+                            for ac in affected_cids:
+                                if ac != keep_cid:
+                                    ctx.store.delete_cluster(ac)
+                            refresh_cluster_in_place(
                                 ctx.traffic_db,
                                 ctx.store,
-                                threshold=float(meta.get("threshold", 0.48)),
-                                min_quality=float(meta.get("min_quality", 0.0)),
-                                min_sharpness=float(meta.get("min_sharpness", 0.0)),
-                                since_date=str(meta.get("since_date", "") or ""),
-                                min_det_score=float(meta.get("min_det_score", 0.0)),
+                                keep_cid,
+                                merged_vids,
+                                person_id_override=int(pid),
+                                force_person_id=True,
                             )
                     self._send_json(HTTPStatus.OK, {"ok": True, "person_id": pid, "merged": merged})
                     return
@@ -826,6 +1056,330 @@ def make_handler(ctx: PeopleAppContext):
                         )
                         return
                     self._send_json(HTTPStatus.OK, {"ok": True, "deleted_id": eid})
+                    return
+
+                if path == "/api/photos/trash":
+                    trip_keys = [str(k) for k in body.get("trip_keys", []) if k]
+                    src_cid_raw = body.get("source_cluster_id")
+                    src_cid = int(src_cid_raw) if src_cid_raw not in (None, "") else None
+                    if not trip_keys:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "trip_keys_required"})
+                        return
+                    with ctx.lock:
+                        trips = lookup_trips_by_keys(ctx.traffic_db, trip_keys)
+                        rows = [
+                            (tk, trips[tk].get("visitor_id"), trips[tk].get("face_image") or "")
+                            for tk in trip_keys
+                            if tk in trips
+                        ]
+                        added = ctx.store.trash_photos(rows)
+                        touched_vids = {
+                            int(r[1]) for r in rows if r[1] is not None
+                        }
+                        # Refresh ONLY affected clusters in-place (no global recluster).
+                        cid_map = ctx.store.find_clusters_for_visitors(touched_vids)
+                        affected_cids = sorted(set(cid_map.values()))
+                        for ac in affected_cids:
+                            ac_obj = ctx.store.get_cluster(ac)
+                            if ac_obj:
+                                refresh_cluster_in_place(
+                                    ctx.traffic_db,
+                                    ctx.store,
+                                    ac,
+                                    [int(m["visitor_id"]) for m in ac_obj["members"]],
+                                    person_id_override=ac_obj["person_id"],
+                                    force_person_id=True,
+                                )
+                        counts = ctx.store.sync_cluster_meta_counts()
+                        stay_cid = (
+                            src_cid
+                            if (src_cid is not None and ctx.store.get_cluster(src_cid) is not None)
+                            else None
+                        )
+                        trash_cnt = len(ctx.store.get_trashed_trip_keys())
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "trashed": added,
+                            "trashed_total": trash_cnt,
+                            "stay_cluster_id": stay_cid,
+                            "recluster": counts,
+                        },
+                    )
+                    return
+
+                if path == "/api/photos/restore":
+                    trip_keys = [str(k) for k in body.get("trip_keys", []) if k]
+                    if not trip_keys:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "trip_keys_required"})
+                        return
+                    with ctx.lock:
+                        trips = lookup_trips_by_keys(ctx.traffic_db, trip_keys)
+                        restored = ctx.store.restore_photos(trip_keys)
+                        restored_vids = sorted(
+                            {
+                                int(trips[tk]["visitor_id"])
+                                for tk in trip_keys
+                                if tk in trips and trips[tk].get("visitor_id") is not None
+                            }
+                        )
+                        if restored and restored_vids:
+                            cid_map = ctx.store.find_clusters_for_visitors(restored_vids)
+                            overrides = ctx.store.get_overrides()
+                            touched_cids: set[int] = set()
+                            for vid in restored_vids:
+                                if vid in cid_map:
+                                    touched_cids.add(cid_map[vid])
+                                    continue
+                                pid = overrides.get(vid, {}).get("person_id")
+                                target_c = (
+                                    ctx.store.find_cluster_for_person(int(pid))
+                                    if pid is not None
+                                    else None
+                                )
+                                if target_c is not None:
+                                    tc_obj = ctx.store.get_cluster(target_c)
+                                    cur_vids = (
+                                        [int(m["visitor_id"]) for m in tc_obj["members"]]
+                                        if tc_obj
+                                        else []
+                                    )
+                                    refresh_cluster_in_place(
+                                        ctx.traffic_db,
+                                        ctx.store,
+                                        target_c,
+                                        cur_vids + [vid],
+                                        person_id_override=tc_obj["person_id"] if tc_obj else pid,
+                                        force_person_id=True,
+                                    )
+                                else:
+                                    new_cid = ctx.store.next_cluster_id()
+                                    refresh_cluster_in_place(
+                                        ctx.traffic_db,
+                                        ctx.store,
+                                        new_cid,
+                                        [vid],
+                                    )
+                            for ac in sorted(touched_cids):
+                                ac_obj = ctx.store.get_cluster(ac)
+                                if ac_obj:
+                                    refresh_cluster_in_place(
+                                        ctx.traffic_db,
+                                        ctx.store,
+                                        ac,
+                                        [int(m["visitor_id"]) for m in ac_obj["members"]],
+                                        person_id_override=ac_obj["person_id"],
+                                        force_person_id=True,
+                                    )
+                        counts = ctx.store.sync_cluster_meta_counts()
+                        trash_cnt = len(ctx.store.get_trashed_trip_keys())
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "restored": restored,
+                            "trashed_total": trash_cnt,
+                            "recluster": counts,
+                        },
+                    )
+                    return
+
+                if path == "/api/photos/empty-trash":
+                    with ctx.lock:
+                        trashed_vids = {
+                            int(r["visitor_id"])
+                            for r in ctx.store.get_trashed_photos()
+                            if r.get("visitor_id") is not None
+                        }
+                        res = empty_trash(ctx.traffic_db, ctx.store, ctx.faces_dir)
+                        if trashed_vids:
+                            cid_map = ctx.store.find_clusters_for_visitors(trashed_vids)
+                            for ac in sorted(set(cid_map.values())):
+                                ac_obj = ctx.store.get_cluster(ac)
+                                if ac_obj:
+                                    refresh_cluster_in_place(
+                                        ctx.traffic_db,
+                                        ctx.store,
+                                        ac,
+                                        [int(m["visitor_id"]) for m in ac_obj["members"]],
+                                        person_id_override=ac_obj["person_id"],
+                                        force_person_id=True,
+                                    )
+                        counts = ctx.store.sync_cluster_meta_counts()
+                    res["recluster"] = counts
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if path == "/api/photos/crop":
+                    tk = str(body.get("trip_key") or "").strip()
+                    if not tk:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "trip_key_required"})
+                        return
+                    try:
+                        x = int(round(float(body.get("x", 0))))
+                        y = int(round(float(body.get("y", 0))))
+                        w = int(round(float(body.get("w", 0))))
+                        h = int(round(float(body.get("h", 0))))
+                    except (TypeError, ValueError):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_crop_rect"})
+                        return
+                    with ctx.lock:
+                        try:
+                            res = crop_photo(
+                                ctx.traffic_db, ctx.store, ctx.faces_dir, tk, x, y, w, h
+                            )
+                        except PermissionError as pe:
+                            self._send_json(HTTPStatus.FORBIDDEN, {"error": str(pe)})
+                            return
+                        except KeyError as ke:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"error": str(ke)})
+                            return
+                        except ValueError as ve:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(ve)})
+                            return
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                m_cover = re.fullmatch(r"/api/clusters/(\d+)/set-cover", path)
+                if m_cover:
+                    cid = int(m_cover.group(1))
+                    tk = str(body.get("trip_key") or "").strip()
+                    if not tk:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "trip_key_required"})
+                        return
+                    with ctx.lock:
+                        c = ctx.store.get_cluster(cid)
+                        if not c:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"error": "cluster_not_found"})
+                            return
+                        trips = lookup_trips_by_keys(ctx.traffic_db, [tk])
+                        info = trips.get(tk)
+                        member_set = {int(m["visitor_id"]) for m in c["members"]}
+                        if (
+                            not info
+                            or not info.get("face_image")
+                            or info.get("visitor_id") not in member_set
+                        ):
+                            self._send_json(
+                                HTTPStatus.BAD_REQUEST, {"error": "photo_not_in_cluster"}
+                            )
+                            return
+                        pid = c["person_id"]
+                        if pid is None:
+                            pid = ctx.store.create_or_update_person(None, display_name="")
+                            ctx.store.assign_visitors_to_person(member_set, pid)
+                            ctx.store.set_cluster_person(cid, pid)
+                        fp = str(info["face_image"])
+                        ctx.store.set_person_cover(int(pid), fp)
+                        ctx.store.set_cluster_cover(cid, fp)
+                        detail = ctx.get_cluster_detail(cid)
+                    self._send_json(HTTPStatus.OK, detail)
+                    return
+
+                m_move = re.fullmatch(r"/api/clusters/(\d+)/move", path)
+                if m_move:
+                    cid = int(m_move.group(1))
+                    target_cid = int(body.get("target_cluster_id", -1))
+                    req_tks = [str(k) for k in body.get("trip_keys", []) if k]
+                    move_vids = {int(v) for v in body.get("visitor_ids", [])}
+                    if target_cid <= 0 or target_cid == cid or (not req_tks and not move_vids):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_move_request"})
+                        return
+                    with ctx.lock:
+                        src = ctx.store.get_cluster(cid)
+                        dst = ctx.store.get_cluster(target_cid)
+                        if not src or not dst:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"error": "cluster_not_found"})
+                            return
+                        src_vids = {int(m["visitor_id"]) for m in src["members"]}
+                        dst_vids = [int(m["visitor_id"]) for m in dst["members"]]
+                        anchor = dst["cover_visitor_id"] or dst_vids[0]
+                        reassigned_trips: List[str] = []
+
+                        if req_tks:
+                            detail_before = ctx.get_cluster_detail(cid)
+                            cluster_photo_tks = {
+                                str(p["trip_key"])
+                                for p in (detail_before or {}).get("photos", [])
+                                if p.get("trip_key")
+                            }
+                            valid_tks = [tk for tk in dict.fromkeys(req_tks) if tk in cluster_photo_tks]
+                            if not valid_tks:
+                                self._send_json(
+                                    HTTPStatus.BAD_REQUEST, {"error": "photos_not_in_source"}
+                                )
+                                return
+                            det = detach_trips_to_visitors(
+                                ctx.traffic_db,
+                                source_vids=src_vids,
+                                selected_trip_keys=valid_tks,
+                                trashed_trip_keys=ctx.store.get_trashed_trip_keys(),
+                                fallback_target_vid=anchor,
+                            )
+                            valid_move = det["detached_vids"]
+                            keep_src = det["keep_vids"]
+                            reassigned_trips = det["reassigned_trips"]
+                        else:
+                            valid_move = sorted(src_vids & move_vids)
+                            if not valid_move:
+                                self._send_json(
+                                    HTTPStatus.BAD_REQUEST, {"error": "visitors_not_in_source"}
+                                )
+                                return
+                            keep_src = sorted(src_vids - set(valid_move))
+
+                        # Record hard constraints so a future manual Recluster respects this move.
+                        if keep_src and valid_move:
+                            ctx.store.add_constraints(
+                                [(a, b) for a in valid_move for b in keep_src], "cannot_link"
+                            )
+                        if valid_move:
+                            ctx.store.clear_cannot_links_between(valid_move, dst_vids)
+                            pin_pairs = [(anchor, u) for u in dst_vids if u != anchor]
+                            pin_pairs.extend((anchor, v) for v in valid_move if v != anchor)
+                            ctx.store.add_constraints(pin_pairs, "must_link")
+
+                        target_pid = dst["person_id"]
+                        if not keep_src and src["person_id"] is not None:
+                            if target_pid is None or (
+                                not dst.get("display_name") and src.get("display_name")
+                            ):
+                                target_pid = src["person_id"]
+                        if target_pid is not None:
+                            ctx.store.assign_visitors_to_person(
+                                dst_vids + valid_move, int(target_pid)
+                            )
+
+                        # Update ONLY src and dst clusters in-place (no global recluster).
+                        src_row = refresh_cluster_in_place(
+                            ctx.traffic_db,
+                            ctx.store,
+                            cid,
+                            keep_src,
+                            person_id_override=src["person_id"],
+                            force_person_id=True,
+                        )
+                        refresh_cluster_in_place(
+                            ctx.traffic_db,
+                            ctx.store,
+                            target_cid,
+                            dst_vids + valid_move,
+                            person_id_override=target_pid,
+                            force_person_id=True,
+                        )
+                        counts = ctx.store.sync_cluster_meta_counts()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "stay_cluster_id": cid if src_row is not None else None,
+                            "target_cluster_id": target_cid,
+                            "moved_visitors": len(valid_move),
+                            "reassigned_trips": len(reassigned_trips),
+                            "recluster": counts,
+                        },
+                    )
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})

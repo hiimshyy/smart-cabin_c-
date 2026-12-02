@@ -54,6 +54,8 @@ CREATE TABLE visitor_embeddings (
 );
 CREATE TABLE passenger_trips (
     trip_key              TEXT    PRIMARY KEY,
+    identity_kind         TEXT    NOT NULL DEFAULT 'visitor',
+    resident_id           INTEGER,
     visitor_id            INTEGER,
     entered_at_ms         INTEGER NOT NULL,
     exited_at_ms          INTEGER,
@@ -651,6 +653,431 @@ class TestPeopleHttpApi(unittest.TestCase):
 
         # Update expected residents_db hash because this test intentionally wrote source='cabin'.
         self.resident_sha = _sha256(self.paths["resident_db"])
+
+    def test_photo_gallery_trash_restore_empty_crop_cover_move(self) -> None:
+        # 1. Seed 1 resident photo (PNG) + 1 unidentified photo (JPG) to test all gallery kinds.
+        day_dir = self.paths["faces_dir"] / "2026-12-01"
+        res_img = day_dir / "res10.png"
+        unid_img = day_dir / "unid1.jpg"
+        Image.fromarray(np.full((112, 112, 3), 180, dtype=np.uint8)).save(res_img, format="PNG")
+        Image.fromarray(np.full((112, 112, 3), 90, dtype=np.uint8)).save(
+            unid_img, format="JPEG", quality=92
+        )
+        with sqlite3.connect(self.paths["traffic_db"]) as conn:
+            conn.execute(
+                "INSERT INTO passenger_trips "
+                "(trip_key, identity_kind, resident_id, visitor_id, entered_at_ms, floor_in, "
+                " floor_out, face_image, face_det_score, face_sharpness, face_px) "
+                "VALUES ('t-res-10', 'resident', 10, NULL, 1796083900000, 1, 12, ?, 0.94, 420.0, 160);",
+                (str(res_img.resolve()),),
+            )
+            conn.execute(
+                "INSERT INTO passenger_trips "
+                "(trip_key, identity_kind, resident_id, visitor_id, entered_at_ms, floor_in, "
+                " floor_out, face_image, face_det_score, face_sharpness, face_px) "
+                "VALUES ('t-unid-1', 'unidentified', NULL, NULL, 1796083950000, 0, 5, ?, 0.65, 110.0, 96);",
+                (str(unid_img.resolve()),),
+            )
+        # Snapshot traffic_db hash AFTER seeding so we can prove Trash/Restore don't touch it.
+        seeded_traffic_sha = _sha256(self.paths["traffic_db"])
+
+        # 2. Gallery listing & filters
+        code, raw, _ = self._req("/api/photos?kind=all&limit=50")
+        self.assertEqual(code, 200)
+        gallery = json.loads(raw)
+        self.assertEqual(gallery["total"], 14)  # 12 visitor + 1 resident + 1 unidentified
+
+        code, raw, _ = self._req("/api/photos?kind=resident")
+        self.assertEqual(code, 200)
+        res_photos = json.loads(raw)
+        self.assertEqual(res_photos["total"], 1)
+        self.assertEqual(res_photos["items"][0]["trip_key"], "t-res-10")
+        self.assertEqual(res_photos["items"][0]["ext"], "png")
+
+        code, raw, _ = self._req("/api/photos?kind=unidentified")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["total"], 1)
+
+        code, raw, _ = self._req("/api/photos?ext=png")
+        self.assertEqual(code, 200)
+        # v3 (2 trips) + v4 (1 trip) + res10 (1 trip) = 4 PNG photos
+        self.assertEqual(json.loads(raw)["total"], 4)
+
+        code, raw, _ = self._req("/api/photos?min_det_score=0.90")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["total"], 1)
+
+        # 3. Set Cover and verify it survives recluster
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        clusters = json.loads(raw)["items"]
+        cid_a = next(c["cluster_id"] for c in clusters if c["trip_count"] == 5)  # {1,2}
+        code, raw, _ = self._req(f"/api/clusters/{cid_a}")
+        detail_a = json.loads(raw)
+        v2_photo = next(p for p in detail_a["photos"] if p["visitor_id"] == 2)
+        code, raw, _ = self._req(
+            f"/api/clusters/{cid_a}/set-cover",
+            method="POST",
+            body={"trip_key": v2_photo["trip_key"]},
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(raw)["cover_url"].endswith("/v2.jpg"))
+
+        code, raw, _ = self._req("/api/recluster", method="POST", body={"threshold": 0.48})
+        self.assertEqual(code, 200)
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        clusters_after = json.loads(raw)["items"]
+        cid_a2 = next(c["cluster_id"] for c in clusters_after if c["trip_count"] == 5)
+        self.assertTrue(
+            next(c for c in clusters_after if c["cluster_id"] == cid_a2)["cover_url"].endswith(
+                "/v2.jpg"
+            )
+        )
+        code, raw, _ = self._req(f"/api/clusters/{cid_a2}")
+        detail_a2 = json.loads(raw)
+        self.assertTrue(any(p["is_cover"] and p["visitor_id"] == 2 for p in detail_a2["photos"]))
+
+        # 4. Move multi-member cluster {3,4} into orthogonal multi-member cluster {1,2}
+        # Regression: cos({1,2}, {3,4}) == 0.0 < threshold; star-pinning must merge ALL 4
+        # visitors into 1 cluster instead of detaching only dst's cover anchor!
+        cid_b = next(c["cluster_id"] for c in clusters_after if c["trip_count"] == 3)  # {3,4}
+        code, raw, _ = self._req(
+            f"/api/clusters/{cid_b}/move",
+            method="POST",
+            body={"visitor_ids": [3, 4], "target_cluster_id": cid_a2},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["recluster"]["cluster_count"], 3)
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        merged_cluster = max(json.loads(raw)["items"], key=lambda c: c["member_count"])
+        self.assertEqual(merged_cluster["member_count"], 4)
+        self.assertEqual(merged_cluster["trip_count"], 8)  # 5 + 3
+
+        # Also move singleton {7} into that merged cluster -> 2 clusters total ({1,2,3,4,7} and {5,6}).
+        cid_7 = next(c["cluster_id"] for c in json.loads(raw)["items"] if c["trip_count"] == 1)
+        code, raw, _ = self._req(
+            f"/api/clusters/{cid_7}/move",
+            method="POST",
+            body={"visitor_ids": [7], "target_cluster_id": merged_cluster["cluster_id"]},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["recluster"]["cluster_count"], 2)
+
+        # 5. Lossless PNG crop + validation of tiny crop rejection
+        code, raw, _ = self._req(
+            "/api/photos/crop",
+            method="POST",
+            body={"trip_key": "t-3-0", "x": 16, "y": 16, "w": 64, "h": 64},
+        )
+        self.assertEqual(code, 200)
+        cropped_res = json.loads(raw)
+        self.assertEqual(cropped_res["width"], 64)
+        self.assertEqual(cropped_res["height"], 64)
+        self.assertIn("?v=", cropped_res["image_url"])
+        with Image.open(day_dir / "v3.png") as im:
+            self.assertEqual(im.format, "PNG")
+            self.assertEqual(im.size, (64, 64))
+
+        code, _, _ = self._req(
+            "/api/photos/crop",
+            method="POST",
+            body={"trip_key": "t-3-0", "x": 0, "y": 0, "w": 8, "h": 8},
+        )
+        self.assertEqual(code, 400)
+
+        # 6. Soft-delete to Trash -> hidden from gallery & clustering, traffic.db untouched!
+        code, raw, _ = self._req(
+            "/api/photos/trash",
+            method="POST",
+            body={"trip_keys": ["t-6-0"], "reason": "blurry"},
+        )
+        self.assertEqual(code, 200)
+        trash_res = json.loads(raw)
+        self.assertEqual(trash_res["trashed"], 1)
+        self.assertEqual(trash_res["recluster"]["visitor_count"], 6)
+        self.assertEqual(_sha256(self.paths["traffic_db"]), seeded_traffic_sha)
+
+        code, raw, _ = self._req("/api/summary")
+        self.assertEqual(json.loads(raw)["stats"]["trashed_photos_count"], 1)
+
+        code, raw, _ = self._req("/api/photos?trashed=1")
+        trashed_list = json.loads(raw)
+        self.assertEqual(trashed_list["total"], 1)
+        self.assertEqual(trashed_list["items"][0]["trip_key"], "t-6-0")
+
+        code, raw, _ = self._req("/api/photos?trashed=0&limit=50")
+        self.assertEqual(json.loads(raw)["total"], 13)
+
+        # 7. Restore from Trash -> visitor 6 returns, traffic.db still untouched!
+        code, raw, _ = self._req(
+            "/api/photos/restore", method="POST", body={"trip_keys": ["t-6-0"]}
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["recluster"]["visitor_count"], 7)
+        self.assertEqual(_sha256(self.paths["traffic_db"]), seeded_traffic_sha)
+
+        # 8. Trash again (all of v6 + 1 of v1's 3 trips) + Empty Trash ->
+        # permanently deletes v6.jpg & clears face_image, preserves passenger_trips rows,
+        # marks visitor 6 status='deleted', and hides the deleted NULL-image trip (t-1-0)
+        # from cluster detail photos (no "No img" ghost tiles!).
+        code, _, _ = self._req(
+            "/api/photos/trash", method="POST", body={"trip_keys": ["t-6-0", "t-1-0"]}
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue((day_dir / "v6.jpg").is_file())
+
+        code, raw, _ = self._req("/api/photos/empty-trash", method="POST", body={})
+        self.assertEqual(code, 200)
+        emptied = json.loads(raw)
+        self.assertEqual(emptied["deleted_photos"], 2)
+        self.assertEqual(emptied["deleted_files"], 1)  # v1.jpg still referenced by t-1-1, t-1-2
+        self.assertEqual(emptied["deleted_visitors"], 1)
+        self.assertEqual(emptied["recluster"]["visitor_count"], 6)
+        self.assertFalse((day_dir / "v6.jpg").exists())
+        self.assertTrue((day_dir / "v1.jpg").is_file())
+
+        # Verify cluster containing visitor 1 has NO "No img" tile for t-1-0.
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        v1_cid = max(json.loads(raw)["items"], key=lambda c: c["member_count"])["cluster_id"]
+        code, raw, _ = self._req(f"/api/clusters/{v1_cid}")
+        v1_detail = json.loads(raw)
+        v1_tks = [p["trip_key"] for p in v1_detail["photos"]]
+        self.assertNotIn("t-1-0", v1_tks)
+        self.assertIn("t-1-1", v1_tks)
+        self.assertTrue(all(p.get("image_url") for p in v1_detail["photos"]))
+
+        with sqlite3.connect(self.paths["traffic_db"]) as conn:
+            row = conn.execute(
+                "SELECT trip_key, face_image FROM passenger_trips WHERE trip_key = 't-6-0';"
+            ).fetchone()
+            self.assertIsNotNone(row)
+            self.assertIsNone(row[1])
+            vrow = conn.execute("SELECT status FROM visitors WHERE id = 6;").fetchone()
+            self.assertEqual(vrow[0], "deleted")
+            ecnt = conn.execute(
+                "SELECT COUNT(*) FROM visitor_embeddings WHERE visitor_id = 6;"
+            ).fetchone()[0]
+            self.assertEqual(ecnt, 0)
+
+        # Update expected traffic_db hash because this test intentionally emptied Trash.
+        self.traffic_sha = _sha256(self.paths["traffic_db"])
+
+    def test_per_photo_split_and_move_in_place_no_recluster(self) -> None:
+        # Give visitor 1 exact-ms embeddings for its 3 trips (t-1-0 already has one at base_ts+1000;
+        # add t-1-1 at +1100 and leave t-1-2 WITHOUT an embedding to test the ~5% cap-pruned path!).
+        with sqlite3.connect(self.paths["traffic_db"]) as conn:
+            t11_ms = conn.execute(
+                "SELECT entered_at_ms FROM passenger_trips WHERE trip_key = 't-1-1';"
+            ).fetchone()[0]
+            e_other = np.zeros(512, dtype=np.float32)
+            e_other[9] = 1.0
+            conn.execute(
+                "INSERT INTO visitor_embeddings (visitor_id, vector, quality, created_at_ms) "
+                "VALUES (1, ?, 0.91, ?);",
+                (e_other.tobytes(), t11_ms),
+            )
+
+        # Snapshot initial cluster IDs: {1,2}, {3,4}, {5,6}, {7}
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        self.assertEqual(code, 200)
+        init_clusters = json.loads(raw)["items"]
+        cid_12 = next(c["cluster_id"] for c in init_clusters if c["trip_count"] == 5)
+        cid_34 = next(c["cluster_id"] for c in init_clusters if c["trip_count"] == 3)
+        cid_56 = next(c["cluster_id"] for c in init_clusters if c["trip_count"] == 3 and c["cluster_id"] != cid_34)
+        cid_7 = next(c["cluster_id"] for c in init_clusters if c["trip_count"] == 1)
+
+        # Label cluster {1,2} before splitting to confirm label survives in-place.
+        code, _, _ = self._req(
+            f"/api/clusters/{cid_12}/label",
+            method="POST",
+            body={"display_name": "Chu nha", "verified": True},
+        )
+        self.assertEqual(code, 200)
+
+        # 1. Per-photo Split: split ONLY t-1-1 (1 of v1's 3 photos!) out of cid_12.
+        code, raw, _ = self._req(
+            f"/api/clusters/{cid_12}/split",
+            method="POST",
+            body={"trip_keys": ["t-1-1"]},
+        )
+        self.assertEqual(code, 200)
+        sp = json.loads(raw)
+        self.assertEqual(sp["stay_cluster_id"], cid_12)
+        new_cid = sp["new_cluster_id"]
+        self.assertIsNotNone(new_cid)
+        self.assertGreater(new_cid, max(cid_12, cid_34, cid_56, cid_7))
+
+        # Unrelated clusters MUST keep their exact same cluster_id (NO global recluster!).
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        after_cids = {c["cluster_id"] for c in json.loads(raw)["items"]}
+        self.assertEqual(after_cids, {cid_12, cid_34, cid_56, cid_7, new_cid})
+
+        # Source cluster cid_12 keeps its label and now has 4 photos (5 - 1), NOT containing t-1-1.
+        code, raw, _ = self._req(f"/api/clusters/{cid_12}")
+        d12 = json.loads(raw)
+        self.assertEqual(d12["display_name"], "Chu nha")
+        self.assertEqual(len(d12["photos"]), 4)
+        self.assertNotIn("t-1-1", [p["trip_key"] for p in d12["photos"]])
+
+        # New cluster contains ONLY t-1-1 with a brand-new visitor_id (> 7) and its moved embedding.
+        code, raw, _ = self._req(f"/api/clusters/{new_cid}")
+        dnew = json.loads(raw)
+        self.assertEqual(len(dnew["photos"]), 1)
+        self.assertEqual(dnew["photos"][0]["trip_key"], "t-1-1")
+        new_vid = dnew["photos"][0]["visitor_id"]
+        self.assertGreater(new_vid, 7)
+
+        # 2. Attempting to split ALL photos of a 1-photo cluster is rejected cleanly (400).
+        code, raw, _ = self._req(
+            f"/api/clusters/{new_cid}/split",
+            method="POST",
+            body={"trip_keys": ["t-1-1"]},
+        )
+        self.assertEqual(code, 400)
+        self.assertEqual(json.loads(raw)["error"], "split_must_leave_at_least_one_photo")
+
+        # 3. Per-photo Split of cap-pruned trip t-1-2 (NO exact-ms embedding) -> unidentified!
+        code, raw, _ = self._req(
+            f"/api/clusters/{cid_12}/split",
+            method="POST",
+            body={"trip_keys": ["t-1-2"]},
+        )
+        self.assertEqual(code, 200)
+        sp2 = json.loads(raw)
+        self.assertEqual(sp2["stay_cluster_id"], cid_12)
+        self.assertEqual(sp2["unidentified_trips"], 1)
+        self.assertIsNone(sp2["new_cluster_id"])
+        with sqlite3.connect(self.paths["traffic_db"]) as conn:
+            row = conn.execute(
+                "SELECT visitor_id, identity_kind FROM passenger_trips WHERE trip_key = 't-1-2';"
+            ).fetchone()
+            self.assertIsNone(row[0])
+            self.assertEqual(row[1], "unidentified")
+
+        # 4. Per-photo Move: move 1 of v2's 2 photos (t-2-0) from cid_12 -> cid_7 in-place!
+        # Give t-2-0 an exact-ms embedding (it already has one at base_ts + 2000; add t-2-1 too).
+        with sqlite3.connect(self.paths["traffic_db"]) as conn:
+            t21_ms = conn.execute(
+                "SELECT entered_at_ms FROM passenger_trips WHERE trip_key = 't-2-1';"
+            ).fetchone()[0]
+            e_v2b = np.zeros(512, dtype=np.float32)
+            e_v2b[10] = 1.0
+            conn.execute(
+                "INSERT INTO visitor_embeddings (visitor_id, vector, quality, created_at_ms) "
+                "VALUES (2, ?, 0.82, ?);",
+                (e_v2b.tobytes(), t21_ms),
+            )
+        code, raw, _ = self._req(
+            f"/api/clusters/{cid_12}/move",
+            method="POST",
+            body={"trip_keys": ["t-2-0"], "target_cluster_id": cid_7},
+        )
+        self.assertEqual(code, 200)
+        mv = json.loads(raw)
+        self.assertEqual(mv["stay_cluster_id"], cid_12)
+        self.assertEqual(mv["target_cluster_id"], cid_7)
+        # Check cid_7 now has 2 photos (v7 + t-2-0) and cid_12 still has 2 photos (t-1-0 + t-2-1)!
+        code, raw, _ = self._req(f"/api/clusters/{cid_7}")
+        self.assertEqual(len(json.loads(raw)["photos"]), 2)
+        code, raw, _ = self._req(f"/api/clusters/{cid_12}")
+        self.assertEqual(len(json.loads(raw)["photos"]), 2)
+        # Unrelated clusters cid_34, cid_56, new_cid still untouched with exact same IDs!
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        self.assertEqual(
+            {c["cluster_id"] for c in json.loads(raw)["items"]},
+            {cid_12, cid_34, cid_56, cid_7, new_cid},
+        )
+
+        # 5. Merge with keep_cluster_id keeps target ID and does NOT renumber any other cluster.
+        code, raw, _ = self._req(
+            "/api/clusters/merge",
+            method="POST",
+            body={"cluster_a": new_cid, "cluster_b": cid_7, "keep_cluster_id": cid_7},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["cluster_id"], cid_7)
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        self.assertEqual(
+            {c["cluster_id"] for c in json.loads(raw)["items"]},
+            {cid_12, cid_34, cid_56, cid_7},
+        )
+
+        # Update expected traffic_db hash because this test intentionally split trips in traffic.db.
+        self.traffic_sha = _sha256(self.paths["traffic_db"])
+
+    def test_verified_freeze_on_recluster_and_backup(self) -> None:
+        # 1. Verify cluster {1,2} (which has cos(1,2)=0.85, date=2023-11-14).
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        self.assertEqual(code, 200)
+        cid_12 = next(c["cluster_id"] for c in json.loads(raw)["items"] if c["trip_count"] == 5)
+        code, _, _ = self._req(
+            f"/api/clusters/{cid_12}/label",
+            method="POST",
+            body={"display_name": "Locked Person", "verified": True},
+        )
+        self.assertEqual(code, 200)
+
+        # Verify /api/clusters/options returns ALL clusters across all pages with named/verified first.
+        code, raw, _ = self._req("/api/clusters/options")
+        self.assertEqual(code, 200)
+        opts = json.loads(raw)
+        self.assertEqual(opts["total"], 4)
+        self.assertEqual(opts["items"][0]["cluster_id"], cid_12)
+        self.assertEqual(opts["items"][0]["display_name"], "Locked Person")
+        self.assertEqual(opts["items"][0]["verified"], 1)
+
+        # 2. Recluster with extreme threshold (0.90 > 0.85) AND extreme filters that would
+        # otherwise drop or split {1,2} (min_sharpness=9999, min_det_score=0.99, since_date=2027-01-01).
+        code, raw, _ = self._req(
+            "/api/recluster",
+            method="POST",
+            body={
+                "threshold": 0.90,
+                "min_sharpness": 9999,
+                "min_det_score": 0.99,
+                "since_date": "2027-01-01",
+            },
+        )
+        self.assertEqual(code, 200)
+        res = json.loads(raw)
+        self.assertEqual(res["frozen_verified_clusters"], 1)
+        self.assertEqual(res["cluster_count"], 1)  # Only the frozen verified cluster remains!
+        self.assertEqual(res["visitor_count"], 2)  # Both v1 and v2 preserved together!
+        self.assertTrue(res["backup_file"].startswith("people_labels.db.bak-"))
+
+        # Verify auto-backup file exists on disk and is a valid SQLite DB.
+        bak_path = self.paths["labels_db"].parent / res["backup_file"]
+        self.assertTrue(bak_path.is_file())
+        self.assertTrue(bak_path.read_bytes().startswith(b"SQLite format 3\x00"))
+
+        # Verify frozen cluster kept its EXACT cluster_id, display_name, and both members {1,2}!
+        code, raw, _ = self._req(f"/api/clusters/{cid_12}")
+        self.assertEqual(code, 200)
+        detail = json.loads(raw)
+        self.assertEqual(detail["display_name"], "Locked Person")
+        self.assertEqual(sorted(m["visitor_id"] for m in detail["members"]), [1, 2])
+
+        # 3. Also test low threshold (0.30 < cos(v7, e0)=0.42): v7 MUST NOT be pulled into
+        # the frozen verified cluster {1,2}!
+        code, raw, _ = self._req(
+            "/api/recluster",
+            method="POST",
+            body={"threshold": 0.30, "min_sharpness": 0, "min_det_score": 0, "since_date": ""},
+        )
+        self.assertEqual(code, 200)
+        code, raw, _ = self._req(f"/api/clusters/{cid_12}")
+        self.assertEqual(sorted(m["visitor_id"] for m in json.loads(raw)["members"]), [1, 2])
+
+        # 4. Download backup endpoint returns valid SQLite DB containing Locked Person.
+        code, raw_bytes, hdrs = self._req("/api/labels/backup")
+        self.assertEqual(code, 200)
+        self.assertIn("sqlite", hdrs.get("Content-Type", "").lower())
+        self.assertIn("attachment", hdrs.get("Content-Disposition", "").lower())
+        self.assertTrue(raw_bytes.startswith(b"SQLite format 3\x00"))
+        dl_path = Path(self.tmp.name) / "downloaded.db"
+        dl_path.write_bytes(raw_bytes)
+        with sqlite3.connect(dl_path) as dconn:
+            names = [r[0] for r in dconn.execute("SELECT display_name FROM people WHERE verified=1;")]
+            self.assertIn("Locked Person", names)
 
 
 if __name__ == "__main__":

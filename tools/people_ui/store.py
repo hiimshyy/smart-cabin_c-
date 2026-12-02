@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import datetime
 import os
 import sqlite3
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -18,14 +20,15 @@ PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
 
 CREATE TABLE IF NOT EXISTS people (
-    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-    display_name       TEXT    NOT NULL DEFAULT '',
-    note               TEXT    NOT NULL DEFAULT '',
-    hidden             INTEGER NOT NULL DEFAULT 0,
-    linked_resident_id INTEGER,
-    verified           INTEGER NOT NULL DEFAULT 0,
-    created_at_ms      INTEGER NOT NULL,
-    updated_at_ms      INTEGER NOT NULL
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    display_name         TEXT    NOT NULL DEFAULT '',
+    note                 TEXT    NOT NULL DEFAULT '',
+    hidden               INTEGER NOT NULL DEFAULT 0,
+    linked_resident_id   INTEGER,
+    verified             INTEGER NOT NULL DEFAULT 0,
+    cover_image_override TEXT    NOT NULL DEFAULT '',
+    created_at_ms        INTEGER NOT NULL,
+    updated_at_ms        INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS constraints (
@@ -62,6 +65,13 @@ CREATE TABLE IF NOT EXISTS image_metrics (
     width      INTEGER NOT NULL,
     height     INTEGER NOT NULL,
     sharpness  REAL    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS trashed_photos (
+    trip_key      TEXT    PRIMARY KEY,
+    visitor_id    INTEGER,
+    face_image    TEXT    NOT NULL DEFAULT '',
+    trashed_at_ms INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS clusters (
@@ -132,6 +142,13 @@ class PeopleStore:
                 conn.execute(
                     "ALTER TABLE cluster_meta ADD COLUMN since_date TEXT NOT NULL DEFAULT '';"
                 )
+            pcols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(people);").fetchall()
+            }
+            if "cover_image_override" not in pcols:
+                conn.execute(
+                    "ALTER TABLE people ADD COLUMN cover_image_override TEXT NOT NULL DEFAULT '';"
+                )
         try:
             os.chmod(self.db_path, 0o600)
         except OSError:
@@ -177,6 +194,82 @@ class PeopleStore:
                     sharpness = excluded.sharpness;
                 """,
                 items,
+            )
+
+    def delete_image_metrics(self, paths: Iterable[str]) -> None:
+        items = [(p,) for p in set(paths) if p]
+        if not items:
+            return
+        with self._connect() as conn:
+            conn.executemany("DELETE FROM image_metrics WHERE image_path = ?;", items)
+
+    # ---- Trashed photos (2-step safe delete) ------------------------------
+
+    def trash_photos(self, items: Iterable[Tuple[str, Optional[int], str]]) -> int:
+        ts = now_ms()
+        rows = [
+            (str(tk), int(vid) if vid is not None else None, str(img or ""), ts)
+            for tk, vid, img in items
+            if tk
+        ]
+        if not rows:
+            return 0
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO trashed_photos (trip_key, visitor_id, face_image, trashed_at_ms)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(trip_key) DO UPDATE SET
+                    visitor_id = excluded.visitor_id,
+                    face_image = excluded.face_image,
+                    trashed_at_ms = excluded.trashed_at_ms;
+                """,
+                rows,
+            )
+        return len(rows)
+
+    def restore_photos(self, trip_keys: Iterable[str]) -> int:
+        keys = [(str(k),) for k in set(trip_keys) if k]
+        if not keys:
+            return 0
+        with self._connect() as conn:
+            cur = conn.executemany(
+                "DELETE FROM trashed_photos WHERE trip_key = ?;", keys
+            )
+            return int(cur.rowcount)
+
+    def clear_all_trashed_photos(self) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM trashed_photos;")
+
+    def get_trashed_photos(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT trip_key, visitor_id, face_image, trashed_at_ms "
+                "FROM trashed_photos ORDER BY trashed_at_ms DESC;"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_trashed_trip_keys(self) -> Set[str]:
+        with self._connect() as conn:
+            return {
+                str(r["trip_key"])
+                for r in conn.execute("SELECT trip_key FROM trashed_photos;")
+            }
+
+    def set_person_cover(self, person_id: int, cover_image: str) -> None:
+        ts = now_ms()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE people SET cover_image_override = ?, updated_at_ms = ? WHERE id = ?;",
+                (str(cover_image or ""), ts, int(person_id)),
+            )
+
+    def set_cluster_cover(self, cluster_id: int, cover_image: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE clusters SET cover_image = ? WHERE cluster_id = ?;",
+                (str(cover_image or ""), int(cluster_id)),
             )
 
     # ---- Constraints (must_link / cannot_link) ----------------------------
@@ -428,10 +521,224 @@ class PeopleStore:
                 members,
             )
 
+    def clear_visitor_overrides(self, visitor_ids: Iterable[int]) -> None:
+        vids = [(int(v),) for v in set(visitor_ids)]
+        if not vids:
+            return
+        with self._connect() as conn:
+            conn.executemany(
+                "DELETE FROM visitor_overrides WHERE visitor_id = ?;", vids
+            )
+
+    def next_cluster_id(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(cluster_id), 0) + 1 FROM clusters;"
+            ).fetchone()
+            return int(row[0])
+
+    def find_clusters_for_visitors(self, visitor_ids: Iterable[int]) -> Dict[int, int]:
+        vids = [int(v) for v in set(visitor_ids)]
+        if not vids:
+            return {}
+        out: Dict[int, int] = {}
+        with self._connect() as conn:
+            for i in range(0, len(vids), 500):
+                chunk = vids[i : i + 500]
+                ph = ",".join("?" for _ in chunk)
+                for r in conn.execute(
+                    f"SELECT visitor_id, cluster_id FROM cluster_members "
+                    f"WHERE visitor_id IN ({ph});",
+                    chunk,
+                ):
+                    out[int(r["visitor_id"])] = int(r["cluster_id"])
+        return out
+
+    def find_cluster_for_person(self, person_id: int) -> Optional[int]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT cluster_id FROM clusters WHERE person_id = ? "
+                "ORDER BY trip_count DESC, cluster_id ASC LIMIT 1;",
+                (int(person_id),),
+            ).fetchone()
+            return int(row["cluster_id"]) if row else None
+
+    def sync_cluster_meta_counts(self) -> Dict[str, int]:
+        with self._connect() as conn:
+            cc = int(conn.execute("SELECT COUNT(*) FROM clusters;").fetchone()[0])
+            vc = int(conn.execute("SELECT COUNT(*) FROM cluster_members;").fetchone()[0])
+            conn.execute(
+                "UPDATE cluster_meta SET cluster_count = ?, visitor_count = ? WHERE id = 1;",
+                (cc, vc),
+            )
+            return {"cluster_count": cc, "visitor_count": vc}
+
+    def upsert_cluster_snapshot(
+        self,
+        cluster_id: int,
+        row: Dict[str, Any],
+        members: List[Tuple[int, float]],
+    ) -> Dict[str, int]:
+        cid = int(cluster_id)
+        with self._connect() as conn:
+            # Remove any stale membership of these visitors from other clusters just in case.
+            if members:
+                vids = [int(v) for v, _ in members]
+                ph = ",".join("?" for _ in vids)
+                conn.execute(
+                    f"DELETE FROM cluster_members WHERE visitor_id IN ({ph});", vids
+                )
+            conn.execute("DELETE FROM cluster_members WHERE cluster_id = ?;", (cid,))
+            conn.execute(
+                """
+                INSERT INTO clusters
+                    (cluster_id, person_id, member_count, trip_count, avg_sim,
+                     cover_visitor_id, cover_image, cover_quality,
+                     top_floor_out, top_floor_in, first_seen_ms, last_seen_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cluster_id) DO UPDATE SET
+                    person_id        = excluded.person_id,
+                    member_count     = excluded.member_count,
+                    trip_count       = excluded.trip_count,
+                    avg_sim          = excluded.avg_sim,
+                    cover_visitor_id = excluded.cover_visitor_id,
+                    cover_image      = excluded.cover_image,
+                    cover_quality    = excluded.cover_quality,
+                    top_floor_out    = excluded.top_floor_out,
+                    top_floor_in     = excluded.top_floor_in,
+                    first_seen_ms    = excluded.first_seen_ms,
+                    last_seen_ms     = excluded.last_seen_ms;
+                """,
+                (
+                    cid,
+                    row["person_id"],
+                    row["member_count"],
+                    row["trip_count"],
+                    row["avg_sim"],
+                    row["cover_visitor_id"],
+                    row["cover_image"],
+                    row["cover_quality"],
+                    row["top_floor_out"],
+                    row["top_floor_in"],
+                    row["first_seen_ms"],
+                    row["last_seen_ms"],
+                ),
+            )
+            conn.executemany(
+                "INSERT INTO cluster_members (cluster_id, visitor_id, sim_to_cover) VALUES (?, ?, ?);",
+                [(cid, int(v), float(s)) for v, s in members],
+            )
+            cc = int(conn.execute("SELECT COUNT(*) FROM clusters;").fetchone()[0])
+            vc = int(conn.execute("SELECT COUNT(*) FROM cluster_members;").fetchone()[0])
+            conn.execute(
+                "UPDATE cluster_meta SET cluster_count = ?, visitor_count = ? WHERE id = 1;",
+                (cc, vc),
+            )
+            return {"cluster_count": cc, "visitor_count": vc}
+
+    def delete_cluster(self, cluster_id: int) -> Dict[str, int]:
+        cid = int(cluster_id)
+        with self._connect() as conn:
+            conn.execute("DELETE FROM cluster_members WHERE cluster_id = ?;", (cid,))
+            conn.execute("DELETE FROM clusters WHERE cluster_id = ?;", (cid,))
+            cc = int(conn.execute("SELECT COUNT(*) FROM clusters;").fetchone()[0])
+            vc = int(conn.execute("SELECT COUNT(*) FROM cluster_members;").fetchone()[0])
+            conn.execute(
+                "UPDATE cluster_meta SET cluster_count = ?, visitor_count = ? WHERE id = 1;",
+                (cc, vc),
+            )
+            return {"cluster_count": cc, "visitor_count": vc}
+
     def get_cluster_meta(self) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM cluster_meta WHERE id = 1;").fetchone()
             return dict(row) if row else None
+
+    def get_verified_cluster_map(self) -> Dict[int, Dict[str, Any]]:
+        """Return existing cluster_id and member visitor_ids for every verified=1 person."""
+        out: Dict[int, Dict[str, Any]] = {}
+        with self._connect() as conn:
+            verified_pids = [
+                int(r["id"])
+                for r in conn.execute(
+                    "SELECT id FROM people WHERE verified = 1 ORDER BY id;"
+                )
+            ]
+            if not verified_pids:
+                return out
+            for pid in verified_pids:
+                out[pid] = {"cluster_id": None, "visitor_ids": set()}
+            ph = ",".join("?" for _ in verified_pids)
+            for r in conn.execute(
+                f"SELECT visitor_id, person_id FROM visitor_overrides "
+                f"WHERE person_id IN ({ph});",
+                verified_pids,
+            ):
+                out[int(r["person_id"])]["visitor_ids"].add(int(r["visitor_id"]))
+            for r in conn.execute(
+                f"SELECT cluster_id, person_id FROM clusters "
+                f"WHERE person_id IN ({ph}) ORDER BY trip_count DESC, cluster_id ASC;",
+                verified_pids,
+            ):
+                pid = int(r["person_id"])
+                cid = int(r["cluster_id"])
+                if out[pid]["cluster_id"] is None:
+                    out[pid]["cluster_id"] = cid
+                for mr in conn.execute(
+                    "SELECT visitor_id FROM cluster_members WHERE cluster_id = ?;",
+                    (cid,),
+                ):
+                    out[pid]["visitor_ids"].add(int(mr["visitor_id"]))
+        return {
+            pid: {"cluster_id": info["cluster_id"], "visitor_ids": sorted(info["visitor_ids"])}
+            for pid, info in out.items()
+        }
+
+    def backup_database(self, max_keep: int = 10) -> Path:
+        """Create a WAL-safe SQLite backup next to db_path and prune oldest backups."""
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        base = f"{self.db_path.name}.bak-"
+        bak = self.db_path.parent / f"{base}{ts}"
+        idx = 1
+        while bak.exists():
+            bak = self.db_path.parent / f"{base}{ts}_{idx}"
+            idx += 1
+        tmp = self.db_path.parent / f".{bak.name}.tmp"
+        src = sqlite3.connect(str(self.db_path), timeout=10.0)
+        dst = sqlite3.connect(str(tmp), timeout=10.0)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, bak)
+        os.chmod(bak, 0o600)
+        if max_keep > 0:
+            existing = sorted(
+                self.db_path.parent.glob(f"{base}*"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for old in existing[max_keep:]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+        return bak
+
+    def export_backup_bytes(self) -> bytes:
+        """Return a WAL-safe consistent SQLite snapshot as bytes for HTTP download."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td) / "people_labels_backup.db"
+            src = sqlite3.connect(str(self.db_path), timeout=10.0)
+            dst = sqlite3.connect(str(tmp), timeout=10.0)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+            return tmp.read_bytes()
 
     def list_clusters(
         self,
@@ -504,6 +811,32 @@ class PeopleStore:
                 params + [int(limit), int(offset)],
             ).fetchall()
         return [dict(r) for r in rows], total
+
+    def list_cluster_options(self) -> List[Dict[str, Any]]:
+        """Return lightweight metadata for ALL clusters across all pages for Move/Merge picker."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT c.cluster_id, c.person_id, c.member_count, c.trip_count,
+                       c.cover_image,
+                       COALESCE(p.display_name, '') AS display_name,
+                       COALESCE(p.hidden, 0)        AS hidden,
+                       p.linked_resident_id         AS linked_resident_id,
+                       COALESCE(p.verified, 0)      AS verified
+                FROM clusters c
+                LEFT JOIN people p ON p.id = c.person_id
+                ORDER BY
+                    COALESCE(p.hidden, 0) ASC,
+                    CASE
+                        WHEN COALESCE(p.display_name, '') != '' OR p.linked_resident_id IS NOT NULL
+                        THEN 0 ELSE 1
+                    END ASC,
+                    COALESCE(p.verified, 0) DESC,
+                    c.trip_count DESC,
+                    c.cluster_id ASC;
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def get_cluster(self, cluster_id: int) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:
@@ -719,6 +1052,9 @@ class PeopleStore:
                     """
                 ).fetchone()[0]
             )
+            trash_cnt = int(
+                conn.execute("SELECT COUNT(*) FROM trashed_photos;").fetchone()[0]
+            )
         return {
             "named_clusters": named,
             "verified_clusters": verified,
@@ -726,4 +1062,5 @@ class PeopleStore:
             "multi_trip_clusters": multi_trip,
             "must_link_count": must_cnt,
             "cannot_link_count": cannot_cnt,
+            "trashed_photos_count": trash_cnt,
         }

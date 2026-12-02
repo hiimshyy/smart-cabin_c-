@@ -110,18 +110,33 @@ def load_active_visitors(
     traffic_db_path: str | Path,
     min_quality: float = 0.0,
     dim: int = 512,
+    trashed_trip_keys: Optional[Set[str]] = None,
+    only_visitor_ids: Optional[Iterable[int]] = None,
 ) -> Dict[int, Dict[str, Any]]:
     """Load active visitors, their quality-weighted unit vectors, and trip metadata."""
+    trashed = trashed_trip_keys or set()
+    only_vids = sorted({int(v) for v in only_visitor_ids}) if only_visitor_ids is not None else None
+    if only_vids is not None and not only_vids:
+        return {}
     visitors: Dict[int, Dict[str, Any]] = {}
     with open_readonly_sqlite(traffic_db_path) as conn:
-        for row in conn.execute(
-            """
-            SELECT id, first_seen_ms, last_seen_ms, trip_count
-            FROM visitors
-            WHERE status = 'active'
-            ORDER BY id;
-            """
-        ):
+        if only_vids is not None:
+            ph = ",".join("?" for _ in only_vids)
+            v_rows = conn.execute(
+                f"SELECT id, first_seen_ms, last_seen_ms, trip_count "
+                f"FROM visitors WHERE status = 'active' AND id IN ({ph}) ORDER BY id;",
+                only_vids,
+            )
+        else:
+            v_rows = conn.execute(
+                """
+                SELECT id, first_seen_ms, last_seen_ms, trip_count
+                FROM visitors
+                WHERE status = 'active'
+                ORDER BY id;
+                """
+            )
+        for row in v_rows:
             vid = int(row["id"])
             visitors[vid] = {
                 "visitor_id": vid,
@@ -133,17 +148,33 @@ def load_active_visitors(
                 "trips": [],
                 "cover_image": None,
                 "cover_quality": 0.0,
+                "_had_face_trips": 0,
+                "_kept_face_trips": 0,
             }
 
-        for row in conn.execute(
-            """
-            SELECT ve.visitor_id, ve.vector, ve.quality
-            FROM visitor_embeddings ve
-            JOIN visitors v ON v.id = ve.visitor_id
-            WHERE v.status = 'active'
-            ORDER BY ve.visitor_id, ve.quality DESC, ve.id;
-            """
-        ):
+        if only_vids is not None:
+            ph = ",".join("?" for _ in only_vids)
+            e_rows = conn.execute(
+                f"""
+                SELECT ve.visitor_id, ve.vector, ve.quality
+                FROM visitor_embeddings ve
+                JOIN visitors v ON v.id = ve.visitor_id
+                WHERE v.status = 'active' AND ve.visitor_id IN ({ph})
+                ORDER BY ve.visitor_id, ve.quality DESC, ve.id;
+                """,
+                only_vids,
+            )
+        else:
+            e_rows = conn.execute(
+                """
+                SELECT ve.visitor_id, ve.vector, ve.quality
+                FROM visitor_embeddings ve
+                JOIN visitors v ON v.id = ve.visitor_id
+                WHERE v.status = 'active'
+                ORDER BY ve.visitor_id, ve.quality DESC, ve.id;
+                """
+            )
+        for row in e_rows:
             vid = int(row["visitor_id"])
             if vid not in visitors:
                 continue
@@ -161,21 +192,44 @@ def load_active_visitors(
         sel_shp = "face_sharpness" if "face_sharpness" in trip_cols else "NULL AS face_sharpness"
         sel_fpx = "face_px" if "face_px" in trip_cols else "NULL AS face_px"
 
-        for row in conn.execute(
-            f"""
-            SELECT trip_key, visitor_id, entered_at_ms, exited_at_ms,
-                   floor_in, floor_out, identity_sim,
-                   suggested_resident_id, suggested_resident_sim, face_image,
-                   {sel_det}, {sel_shp}, {sel_fpx}
-            FROM passenger_trips
-            WHERE visitor_id IS NOT NULL
-            ORDER BY entered_at_ms DESC;
-            """
-        ):
+        if only_vids is not None:
+            ph = ",".join("?" for _ in only_vids)
+            t_rows = conn.execute(
+                f"""
+                SELECT trip_key, visitor_id, entered_at_ms, exited_at_ms,
+                       floor_in, floor_out, identity_sim,
+                       suggested_resident_id, suggested_resident_sim, face_image,
+                       {sel_det}, {sel_shp}, {sel_fpx}
+                FROM passenger_trips
+                WHERE visitor_id IN ({ph})
+                ORDER BY entered_at_ms DESC;
+                """,
+                only_vids,
+            )
+        else:
+            t_rows = conn.execute(
+                f"""
+                SELECT trip_key, visitor_id, entered_at_ms, exited_at_ms,
+                       floor_in, floor_out, identity_sim,
+                       suggested_resident_id, suggested_resident_sim, face_image,
+                       {sel_det}, {sel_shp}, {sel_fpx}
+                FROM passenger_trips
+                WHERE visitor_id IS NOT NULL
+                ORDER BY entered_at_ms DESC;
+                """
+            )
+        for row in t_rows:
             vid = int(row["visitor_id"])
             if vid not in visitors:
                 continue
             trip = dict(row)
+            has_img = bool(trip.get("face_image"))
+            if has_img:
+                visitors[vid]["_had_face_trips"] += 1
+            if str(trip.get("trip_key", "")) in trashed:
+                continue
+            if has_img:
+                visitors[vid]["_kept_face_trips"] += 1
             visitors[vid]["trips"].append(trip)
             if trip.get("face_image") and not visitors[vid]["cover_image"]:
                 visitors[vid]["cover_image"] = trip["face_image"]
@@ -185,9 +239,12 @@ def load_active_visitors(
                 if cur_max is None or float(dscore) > cur_max:
                     visitors[vid]["max_det_score"] = float(dscore)
 
-    # Build normalized representative vector per visitor and filter empty/low-quality.
+    # Build normalized representative vector per visitor and filter empty/low-quality/all-trashed.
     valid: Dict[int, Dict[str, Any]] = {}
     for vid, info in visitors.items():
+        if info["_had_face_trips"] > 0 and info["_kept_face_trips"] == 0:
+            # Every photo of this visitor has been trashed -> exclude from clustering & benchmark.
+            continue
         embs: List[np.ndarray] = info["embeddings"]
         quals: List[float] = info["qualities"]
         if not embs:
@@ -382,6 +439,107 @@ def _mode_floor(trips: List[Dict[str, Any]], key: str) -> Optional[int]:
     return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
 
 
+def refresh_cluster_in_place(
+    traffic_db_path: str | Path,
+    store: PeopleStore,
+    cluster_id: int,
+    member_vids: Iterable[int],
+    person_id_override: Optional[int] = None,
+    force_person_id: bool = False,
+    dim: int = 512,
+) -> Optional[Dict[str, Any]]:
+    """Recompute and persist ONE cluster's metadata & members without global recluster."""
+    cand_vids = sorted({int(v) for v in member_vids})
+    if not cand_vids:
+        store.delete_cluster(cluster_id)
+        return None
+
+    trashed_keys = store.get_trashed_trip_keys()
+    trashed_imgs = {
+        str(t["face_image"]) for t in store.get_trashed_photos() if t.get("face_image")
+    }
+    visitors = load_active_visitors(
+        traffic_db_path,
+        min_quality=0.0,
+        dim=dim,
+        trashed_trip_keys=trashed_keys,
+        only_visitor_ids=cand_vids,
+    )
+    members = [v for v in cand_vids if v in visitors]
+    if not members:
+        store.delete_cluster(cluster_id)
+        return None
+
+    overrides = store.get_overrides()
+    people_map = store.get_people()
+
+    all_trips: List[Dict[str, Any]] = []
+    total_trips = 0
+    first_ms = min(visitors[v]["first_seen_ms"] for v in members)
+    last_ms = max(visitors[v]["last_seen_ms"] for v in members)
+    cover_vid = max(
+        members,
+        key=lambda v: (
+            1 if visitors[v]["cover_image"] else 0,
+            visitors[v]["cover_quality"],
+            visitors[v]["trip_count"],
+            -v,
+        ),
+    )
+    for v in members:
+        total_trips += visitors[v]["trip_count"]
+        all_trips.extend(visitors[v]["trips"])
+
+    X = np.stack([visitors[v]["rep_vec"] for v in members], axis=0)
+    S = np.clip(X @ X.T, -1.0, 1.0)
+    np.fill_diagonal(S, 1.0)
+    if len(members) > 1:
+        triu = S[np.triu_indices(len(members), k=1)]
+        avg_sim = float(np.mean(triu))
+    else:
+        avg_sim = 1.0
+
+    if force_person_id:
+        person_id = person_id_override
+    elif person_id_override is not None:
+        person_id = person_id_override
+    else:
+        pid_counts = Counter(
+            overrides[v]["person_id"]
+            for v in members
+            if v in overrides and overrides[v].get("person_id") is not None
+        )
+        person_id = pid_counts.most_common(1)[0][0] if pid_counts else None
+
+    cover_img = visitors[cover_vid]["cover_image"]
+    if person_id is not None and person_id in people_map:
+        ov_cover = str(people_map[person_id].get("cover_image_override") or "")
+        if ov_cover and os.path.isfile(ov_cover) and ov_cover not in trashed_imgs:
+            cover_img = ov_cover
+
+    row = {
+        "cluster_id": int(cluster_id),
+        "person_id": person_id,
+        "member_count": len(members),
+        "trip_count": total_trips,
+        "avg_sim": round(avg_sim, 4),
+        "cover_visitor_id": cover_vid,
+        "cover_image": cover_img,
+        "cover_quality": round(float(visitors[cover_vid]["cover_quality"]), 4),
+        "top_floor_out": _mode_floor(all_trips, "floor_out"),
+        "top_floor_in": _mode_floor(all_trips, "floor_in"),
+        "first_seen_ms": first_ms,
+        "last_seen_ms": last_ms,
+    }
+    cover_idx = members.index(cover_vid)
+    member_sims = [
+        (v, round(float(S[i, cover_idx]), 4)) for i, v in enumerate(members)
+    ]
+    counts = store.upsert_cluster_snapshot(cluster_id, row, member_sims)
+    row["counts"] = counts
+    return row
+
+
 def run_clustering(
     traffic_db_path: str | Path,
     store: PeopleStore,
@@ -401,32 +559,61 @@ def run_clustering(
     since_clean = (since_date or "").strip()
     since_ms = parse_since_date_ms(since_clean)
 
-    visitors = load_active_visitors(traffic_db_path, min_quality=min_quality, dim=dim)
+    trashed_keys = store.get_trashed_trip_keys()
+    trashed_imgs = {
+        str(t["face_image"]) for t in store.get_trashed_photos() if t.get("face_image")
+    }
+    # Load all active visitors first so verified=1 clusters stay frozen and are NEVER
+    # dropped, split, or polluted by threshold/sharpness/date filter changes.
+    all_visitors = load_active_visitors(
+        traffic_db_path, min_quality=0.0, dim=dim, trashed_trip_keys=trashed_keys
+    )
+    people_map = store.get_people()
+    must_links, cannot_links = store.get_constraints()
+    overrides = store.get_overrides()
+
+    verified_map = store.get_verified_cluster_map()
+    frozen_specs: List[Tuple[int, Optional[int], List[int]]] = []
+    frozen_vids: Set[int] = set()
+    for pid, info in sorted(verified_map.items()):
+        vlist = [v for v in info["visitor_ids"] if v in all_visitors and v not in frozen_vids]
+        if vlist:
+            frozen_specs.append((pid, info["cluster_id"], vlist))
+            frozen_vids.update(vlist)
+
+    # Filter only the unverified pool with UI quality/date/det/sharpness filters.
+    unverified_visitors: Dict[int, Dict[str, Any]] = {
+        vid: info
+        for vid, info in all_visitors.items()
+        if vid not in frozen_vids and (min_quality <= 0.0 or info["cover_quality"] >= min_quality)
+    }
     if since_ms is not None:
-        visitors = {
-            vid: info for vid, info in visitors.items() if info["last_seen_ms"] >= since_ms
-        }
-    if min_det_score > 0.0 and visitors:
-        visitors = {
+        unverified_visitors = {
             vid: info
-            for vid, info in visitors.items()
+            for vid, info in unverified_visitors.items()
+            if info["last_seen_ms"] >= since_ms
+        }
+    if min_det_score > 0.0 and unverified_visitors:
+        unverified_visitors = {
+            vid: info
+            for vid, info in unverified_visitors.items()
             if (info.get("max_det_score") is not None and info["max_det_score"] >= min_det_score)
         }
-    if min_sharpness > 0.0 and visitors:
-        cover_paths = [info["cover_image"] for info in visitors.values() if info.get("cover_image")]
+    if min_sharpness > 0.0 and unverified_visitors:
+        cover_paths = [
+            info["cover_image"] for info in unverified_visitors.values() if info.get("cover_image")
+        ]
         img_metrics = ensure_image_metrics(cover_paths, store=store)
-        visitors = {
+        unverified_visitors = {
             vid: info
-            for vid, info in visitors.items()
+            for vid, info in unverified_visitors.items()
             if info.get("cover_image")
             and img_metrics.get(info["cover_image"], {}).get("sharpness", 0.0) >= min_sharpness
         }
 
-    vids = sorted(visitors.keys())
-    n = len(vids)
-
-    must_links, cannot_links = store.get_constraints()
-    overrides = store.get_overrides()
+    unv_vids = sorted(unverified_visitors.keys())
+    all_used_vids = sorted(frozen_vids | set(unv_vids))
+    n = len(all_used_vids)
 
     if n == 0:
         duration_ms = (time.perf_counter() - t0) * 1000.0
@@ -445,6 +632,7 @@ def run_clustering(
         return {
             "visitor_count": 0,
             "cluster_count": 0,
+            "frozen_verified_clusters": 0,
             "threshold": threshold,
             "min_quality": min_quality,
             "min_sharpness": min_sharpness,
@@ -453,24 +641,26 @@ def run_clustering(
             "duration_ms": round(duration_ms, 1),
         }
 
-    vid_to_idx = {v: i for i, v in enumerate(vids)}
-    X = np.stack([visitors[v]["rep_vec"] for v in vids], axis=0)
-    S = np.clip(X @ X.T, -1.0, 1.0)
-    np.fill_diagonal(S, 1.0)
+    # Run HAC + constraint enforcement ONLY on unverified visitors.
+    unv_groups: List[List[int]] = []
+    if len(unv_vids) == 1:
+        unv_groups = [[unv_vids[0]]]
+    elif len(unv_vids) > 1:
+        unv_idx = {v: i for i, v in enumerate(unv_vids)}
+        Xu = np.stack([all_visitors[v]["rep_vec"] for v in unv_vids], axis=0)
+        Su = np.clip(Xu @ Xu.T, -1.0, 1.0)
+        np.fill_diagonal(Su, 1.0)
 
-    if n == 1:
-        raw_groups = [[vids[0]]]
-    else:
-        D = np.clip(1.0 - S, 0.0, 2.0).astype(np.float64)
+        D = np.clip(1.0 - Su, 0.0, 2.0).astype(np.float64)
         np.fill_diagonal(D, 0.0)
         for a, b in must_links:
-            if a in vid_to_idx and b in vid_to_idx:
-                ia, ib = vid_to_idx[a], vid_to_idx[b]
+            if a in unv_idx and b in unv_idx:
+                ia, ib = unv_idx[a], unv_idx[b]
                 D[ia, ib] = 0.0
                 D[ib, ia] = 0.0
         for a, b in cannot_links:
-            if a in vid_to_idx and b in vid_to_idx:
-                ia, ib = vid_to_idx[a], vid_to_idx[b]
+            if a in unv_idx and b in unv_idx:
+                ia, ib = unv_idx[a], unv_idx[b]
                 D[ia, ib] = 2.0
                 D[ib, ia] = 2.0
 
@@ -479,116 +669,152 @@ def run_clustering(
         labels = fcluster(Z, t=1.0 - threshold, criterion="distance")
 
         by_label: Dict[int, List[int]] = {}
-        for vid, lbl in zip(vids, labels):
+        for vid, lbl in zip(unv_vids, labels):
             by_label.setdefault(int(lbl), []).append(vid)
         raw_groups = list(by_label.values())
 
-    # Apply hard constraints so must_link/cannot_link are strictly honored.
-    groups = _enforce_cannot_link(raw_groups, vid_to_idx, S, cannot_links, visitors)
-    groups = _enforce_must_link(groups, must_links, cannot_links)
+        # Apply hard constraints so must_link/cannot_link are strictly honored.
+        groups = _enforce_cannot_link(raw_groups, unv_idx, Su, cannot_links, all_visitors)
+        groups = _enforce_must_link(groups, must_links, cannot_links)
 
-    # Prevent two distinctly labeled people from being accidentally merged together
-    # unless the user explicitly added a must_link between them.
-    split_groups: List[List[int]] = []
-    for g in groups:
-        pinned_pids = {
-            overrides[v]["person_id"]
-            for v in g
-            if v in overrides and overrides[v].get("person_id") is not None
-        }
-        if len(pinned_pids) <= 1:
-            split_groups.append(g)
-            continue
-        # Separate by pinned person_id, assign unpinned members to closest pinned subcluster.
-        buckets: Dict[int, List[int]] = {pid: [] for pid in sorted(pinned_pids)}
-        unpinned: List[int] = []
-        for v in g:
-            pid = overrides.get(v, {}).get("person_id")
-            if pid is not None:
-                buckets[pid].append(v)
-            else:
-                unpinned.append(v)
-        for v in unpinned:
-            vi = vid_to_idx[v]
-            best_pid = max(
-                buckets.keys(),
-                key=lambda pid: float(np.mean(S[vi, [vid_to_idx[u] for u in buckets[pid]]])),
-            )
-            buckets[best_pid].append(v)
-        split_groups.extend(buckets.values())
-    groups = split_groups
+        # Prevent two distinctly labeled unverified people from merging accidentally.
+        split_groups: List[List[int]] = []
+        for g in groups:
+            pinned_pids = {
+                overrides[v]["person_id"]
+                for v in g
+                if v in overrides and overrides[v].get("person_id") is not None
+            }
+            if len(pinned_pids) <= 1:
+                split_groups.append(g)
+                continue
+            buckets: Dict[int, List[int]] = {pid: [] for pid in sorted(pinned_pids)}
+            unpinned: List[int] = []
+            for v in g:
+                pid = overrides.get(v, {}).get("person_id")
+                if pid is not None:
+                    buckets[pid].append(v)
+                else:
+                    unpinned.append(v)
+            for v in unpinned:
+                vi = unv_idx[v]
+                best_pid = max(
+                    buckets.keys(),
+                    key=lambda pid: float(np.mean(Su[vi, [unv_idx[u] for u in buckets[pid]]])),
+                )
+                buckets[best_pid].append(v)
+            split_groups.extend(buckets.values())
+        unv_groups = split_groups
 
-    # Compute cluster metadata and sort deterministically by trip_count desc.
-    cluster_rows: List[Dict[str, Any]] = []
-    member_map: List[Tuple[List[int], int]] = []
-
-    for members in groups:
+    # Compute cluster metadata for both frozen verified clusters and unverified clusters.
+    def _build_row(
+        members: List[int], forced_pid: Optional[int], fixed_cid: Optional[int]
+    ) -> Dict[str, Any]:
         all_trips: List[Dict[str, Any]] = []
         total_trips = 0
-        first_ms = min(visitors[v]["first_seen_ms"] for v in members)
-        last_ms = max(visitors[v]["last_seen_ms"] for v in members)
-
-        # Cover visitor = best quality that has a face_image (fallback: best quality).
+        first_ms = min(all_visitors[v]["first_seen_ms"] for v in members)
+        last_ms = max(all_visitors[v]["last_seen_ms"] for v in members)
         cover_vid = max(
             members,
             key=lambda v: (
-                1 if visitors[v]["cover_image"] else 0,
-                visitors[v]["cover_quality"],
-                visitors[v]["trip_count"],
+                1 if all_visitors[v]["cover_image"] else 0,
+                all_visitors[v]["cover_quality"],
+                all_visitors[v]["trip_count"],
                 -v,
             ),
         )
         for v in members:
-            total_trips += visitors[v]["trip_count"]
-            all_trips.extend(visitors[v]["trips"])
+            total_trips += all_visitors[v]["trip_count"]
+            all_trips.extend(all_visitors[v]["trips"])
 
+        Xm = np.stack([all_visitors[v]["rep_vec"] for v in members], axis=0)
+        Sm = np.clip(Xm @ Xm.T, -1.0, 1.0)
+        np.fill_diagonal(Sm, 1.0)
         if len(members) > 1:
-            idxs = [vid_to_idx[v] for v in members]
-            sub = S[np.ix_(idxs, idxs)]
-            triu = sub[np.triu_indices(len(idxs), k=1)]
-            avg_sim = float(np.mean(triu))
+            avg_sim = float(np.mean(Sm[np.triu_indices(len(members), k=1)]))
         else:
             avg_sim = 1.0
 
-        # Resolve person_id from visitor_overrides (if any member is labeled).
-        pid_counts = Counter(
-            overrides[v]["person_id"]
-            for v in members
-            if v in overrides and overrides[v].get("person_id") is not None
-        )
-        person_id = pid_counts.most_common(1)[0][0] if pid_counts else None
+        if forced_pid is not None:
+            person_id: Optional[int] = forced_pid
+        else:
+            pid_counts = Counter(
+                overrides[v]["person_id"]
+                for v in members
+                if v in overrides and overrides[v].get("person_id") is not None
+            )
+            person_id = pid_counts.most_common(1)[0][0] if pid_counts else None
 
-        cluster_rows.append(
-            {
-                "person_id": person_id,
-                "member_count": len(members),
-                "trip_count": total_trips,
-                "avg_sim": round(avg_sim, 4),
-                "cover_visitor_id": cover_vid,
-                "cover_image": visitors[cover_vid]["cover_image"],
-                "cover_quality": round(float(visitors[cover_vid]["cover_quality"]), 4),
-                "top_floor_out": _mode_floor(all_trips, "floor_out"),
-                "top_floor_in": _mode_floor(all_trips, "floor_in"),
-                "first_seen_ms": first_ms,
-                "last_seen_ms": last_ms,
-                "_members": members,
-            }
-        )
+        cover_img = all_visitors[cover_vid]["cover_image"]
+        if person_id is not None and person_id in people_map:
+            ov_cover = str(people_map[person_id].get("cover_image_override") or "")
+            if ov_cover and os.path.isfile(ov_cover) and ov_cover not in trashed_imgs:
+                cover_img = ov_cover
 
-    cluster_rows.sort(
+        c_idx = members.index(cover_vid)
+        member_sims = [(v, round(float(Sm[i, c_idx]), 4)) for i, v in enumerate(members)]
+        return {
+            "person_id": person_id,
+            "member_count": len(members),
+            "trip_count": total_trips,
+            "avg_sim": round(avg_sim, 4),
+            "cover_visitor_id": cover_vid,
+            "cover_image": cover_img,
+            "cover_quality": round(float(all_visitors[cover_vid]["cover_quality"]), 4),
+            "top_floor_out": _mode_floor(all_trips, "floor_out"),
+            "top_floor_in": _mode_floor(all_trips, "floor_in"),
+            "first_seen_ms": first_ms,
+            "last_seen_ms": last_ms,
+            "_member_sims": member_sims,
+            "_fixed_cid": fixed_cid,
+        }
+
+    fixed_rows: List[Dict[str, Any]] = []
+    dynamic_rows: List[Dict[str, Any]] = []
+    used_cids: Set[int] = set()
+
+    for pid, fixed_cid, members in frozen_specs:
+        row = _build_row(members, forced_pid=pid, fixed_cid=fixed_cid)
+        if fixed_cid is not None and fixed_cid > 0 and fixed_cid not in used_cids:
+            used_cids.add(fixed_cid)
+            fixed_rows.append(row)
+        else:
+            row["_fixed_cid"] = None
+            dynamic_rows.append(row)
+
+    for members in unv_groups:
+        dynamic_rows.append(_build_row(members, forced_pid=None, fixed_cid=None))
+
+    dynamic_rows.sort(
         key=lambda c: (-c["trip_count"], -c["member_count"], c["cover_visitor_id"])
     )
 
     saved_clusters: List[Dict[str, Any]] = []
     saved_members: List[Tuple[int, int, float]] = []
-    for cid, c in enumerate(cluster_rows, start=1):
-        members = c.pop("_members")
+
+    for c in fixed_rows:
+        cid = int(c.pop("_fixed_cid"))
+        m_sims = c.pop("_member_sims")
         c["cluster_id"] = cid
         saved_clusters.append(c)
-        cover_idx = vid_to_idx[c["cover_visitor_id"]]
-        for v in members:
-            sim_cov = float(S[vid_to_idx[v], cover_idx])
-            saved_members.append((cid, v, round(sim_cov, 4)))
+        for v, s in m_sims:
+            saved_members.append((cid, v, s))
+
+    next_cid = 1
+    for c in dynamic_rows:
+        c.pop("_fixed_cid", None)
+        m_sims = c.pop("_member_sims")
+        while next_cid in used_cids:
+            next_cid += 1
+        cid = next_cid
+        used_cids.add(cid)
+        next_cid += 1
+        c["cluster_id"] = cid
+        saved_clusters.append(c)
+        for v, s in m_sims:
+            saved_members.append((cid, v, s))
+
+    saved_clusters.sort(key=lambda c: c["cluster_id"])
 
     duration_ms = (time.perf_counter() - t0) * 1000.0
     store.save_clusters(
@@ -606,6 +832,7 @@ def run_clustering(
     return {
         "visitor_count": n,
         "cluster_count": len(saved_clusters),
+        "frozen_verified_clusters": len(frozen_specs),
         "threshold": threshold,
         "min_quality": min_quality,
         "min_sharpness": min_sharpness,

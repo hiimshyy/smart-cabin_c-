@@ -27,7 +27,12 @@ def compute_far_frr_benchmark(
     filter_mode = "verified" if verified_only else "named"
     clusters, _ = store.list_clusters(min_trips=1, filter_mode=filter_mode, limit=5000)
 
-    visitors = load_active_visitors(traffic_db_path, min_quality=0.0, dim=dim)
+    visitors = load_active_visitors(
+        traffic_db_path,
+        min_quality=0.0,
+        dim=dim,
+        trashed_trip_keys=store.get_trashed_trip_keys(),
+    )
     members_map = store.get_all_cluster_members()
 
     # Collect (person_key, visitor_id, vec) for all labeled clusters.

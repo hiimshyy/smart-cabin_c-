@@ -4,6 +4,8 @@
     page: 0,
     limit: 80,
     clusters: [],
+    allClusterOptions: [],
+    moveHighlightIdx: -1,
     total: 0,
     residents: [],
     merges: [],
@@ -11,11 +13,25 @@
     residentSuggestions: [],
     currentCluster: null,
     selectedSplitVisitors: new Set(),
+    selectedTripKeys: new Set(),
+    photos: [],
+    photoPage: 0,
+    photoLimit: 120,
+    photoTotal: 0,
+    selectedGalleryKeys: new Set(),
+    imgVer: 0,
+    crop: null,
     lastBenchMarkdown: "",
   };
 
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  function imgSrc(url) {
+    if (!url) return "";
+    if (!state.imgVer) return url;
+    return url + (url.includes("?") ? "&" : "?") + "v=" + state.imgVer;
+  }
 
   async function api(url, opts = {}) {
     const res = await fetch(url, {
@@ -81,6 +97,8 @@
     }
     $("#badge-people").textContent = m.cluster_count ?? 0;
     $("#badge-residents").textContent = s.residents_count ?? 0;
+    const trCnt = s.trashed_photos_count ?? 0;
+    $("#badge-trash").textContent = trCnt > 0 ? `🗑 ${trCnt}` : "0";
     $("#summary-bar").innerHTML = `
       <span>Cư dân (residents.db): <strong>${s.residents_count ?? 0}</strong></span>
       <span>Visitors gốc: <strong>${m.visitor_count ?? 0}</strong></span>
@@ -136,7 +154,7 @@
           .filter(Boolean)
           .join(" ");
         const avatar = c.cover_url
-          ? `<img loading="lazy" src="${esc(c.cover_url)}" alt="" />`
+          ? `<img loading="lazy" src="${esc(imgSrc(c.cover_url))}" alt="" />`
           : `<span class="avatar-empty">?</span>`;
         const tags = [];
         if (c.linked_resident_id) {
@@ -177,16 +195,125 @@
     if (next) next.onclick = () => { state.page++; loadClusters(); };
   }
 
+  function normSearch(s) {
+    return String(s || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/đ/g, "d")
+      .replace(/Đ/g, "d")
+      .toLowerCase()
+      .trim();
+  }
+
+  function updateMoveActionBtn() {
+    const moveBtn = $("#btn-move-selected");
+    const nt = state.selectedTripKeys.size;
+    moveBtn.disabled = !$("#move-target-cluster").value;
+    moveBtn.textContent =
+      nt > 0 ? `Chuyển ${nt} ảnh sang cụm đích` : "Gộp cả cụm này sang cụm đích";
+  }
+
+  function setMoveTarget(opt) {
+    const hidden = $("#move-target-cluster");
+    const input = $("#move-target-search");
+    const clearBtn = $("#move-target-clear");
+    if (!opt) {
+      hidden.value = "";
+      input.value = "";
+      clearBtn.classList.add("hidden");
+    } else {
+      const lbl = opt.display_name || opt.linked_resident_name || `Người #${opt.cluster_id}`;
+      hidden.value = String(opt.cluster_id);
+      input.value = `#${opt.cluster_id} ${lbl} (${opt.trip_count} lượt)`;
+      clearBtn.classList.remove("hidden");
+    }
+    $("#move-target-dropdown").classList.add("hidden");
+    state.moveHighlightIdx = -1;
+    updateMoveActionBtn();
+  }
+
+  function filterMoveOptions(queryText) {
+    const curCid = Number(state.currentCluster?.cluster_id || 0);
+    const raw = normSearch(queryText);
+    const digitsOnly = raw.replace(/^#/, "");
+    const list = state.allClusterOptions.filter((c) => Number(c.cluster_id) !== curCid);
+    if (!raw) return list;
+    return list.filter((c) => {
+      const idStr = String(c.cluster_id);
+      if (digitsOnly && /^\d+$/.test(digitsOnly)) {
+        if (idStr === digitsOnly || idStr.startsWith(digitsOnly)) return true;
+      }
+      const lbl = normSearch(c.display_name || c.linked_resident_name || `nguoi #${idStr}`);
+      return lbl.includes(raw) || `#${idStr}`.includes(raw) || idStr.includes(raw);
+    });
+  }
+
+  function renderMoveDropdown(queryText) {
+    const dd = $("#move-target-dropdown");
+    const matches = filterMoveOptions(queryText);
+    const MAX_SHOW = 150;
+    const shown = matches.slice(0, MAX_SHOW);
+    if (!shown.length) {
+      dd.innerHTML = `<div class="move-picker-empty">Không tìm thấy cụm nào phù hợp</div>`;
+      dd.classList.remove("hidden");
+      return;
+    }
+    const itemsHtml = shown
+      .map((c, idx) => {
+        const lbl = c.display_name || c.linked_resident_name || `Người #${c.cluster_id}`;
+        const vMark = c.verified ? " ✓" : "";
+        const hidMark = c.hidden ? " [ẩn]" : "";
+        const thumb = c.cover_url
+          ? `<img loading="lazy" src="${esc(imgSrc(c.cover_url))}" alt="" />`
+          : `<span class="mp-noimg">#</span>`;
+        const cls = idx === state.moveHighlightIdx ? "move-picker-item active" : "move-picker-item";
+        return `
+          <div class="${cls}" role="option" data-mp-cid="${c.cluster_id}">
+            ${thumb}
+            <span class="mp-label"><strong>#${c.cluster_id}</strong> ${esc(lbl)}${vMark}${hidMark}</span>
+            <span class="mp-meta">${c.trip_count} lượt</span>
+          </div>
+        `;
+      })
+      .join("");
+    const footHtml =
+      matches.length > MAX_SHOW
+        ? `<div class="move-picker-empty">Hiển thị ${MAX_SHOW} / ${matches.length} cụm — gõ tên hoặc #ID để lọc nhanh</div>`
+        : "";
+    dd.innerHTML = itemsHtml + footHtml;
+    dd.classList.remove("hidden");
+
+    dd.querySelectorAll("[data-mp-cid]").forEach((el) => {
+      el.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        const cid = Number(el.dataset.mpCid);
+        const found = state.allClusterOptions.find((x) => Number(x.cluster_id) === cid);
+        if (found) setMoveTarget(found);
+      });
+    });
+  }
+
+  async function loadAllClusterOptions() {
+    const data = await api("/api/clusters/options");
+    state.allClusterOptions = data.items || [];
+    const totalOthers = Math.max(0, state.allClusterOptions.length - 1);
+    $("#move-target-search").placeholder = `Tìm cụm đích trong ${totalOthers} cụm (tên, #ID)...`;
+  }
+
   async function openDetail(clusterId) {
-    const detail = await api(`/api/clusters/${clusterId}`);
+    const [detail] = await Promise.all([
+      api(`/api/clusters/${clusterId}`),
+      loadAllClusterOptions(),
+    ]);
     state.currentCluster = detail;
     state.selectedSplitVisitors.clear();
+    state.selectedTripKeys.clear();
 
     const title = detail.display_name || detail.linked_resident_name || `Người #${detail.cluster_id}`;
     $("#detail-title").textContent = `${title} (Cụm #${detail.cluster_id})`;
     $("#detail-meta").textContent =
       `${detail.trip_count} lượt · ${detail.member_count} visitor gốc · cosine nội cụm TB: ${detail.avg_sim}`;
-    $("#detail-cover").src = detail.cover_url || "";
+    $("#detail-cover").src = imgSrc(detail.cover_url || "");
     $("#f-name").value = detail.display_name || "";
     $("#f-note").value = detail.note || "";
     $("#f-verified").checked = Boolean(detail.verified);
@@ -203,6 +330,9 @@
             }>#${r.id} ${esc(r.name)} (F${esc(r.home_floor_label)}/${esc(r.secondary_floor_label)})</option>`
         )
         .join("");
+
+    // Reset searchable all-cluster Move/Merge picker.
+    setMoveTarget(null);
 
     const topOut = (detail.floor_out_counts || []).slice(0, 3).map(([f, n]) => `T${f} (${n})`).join(", ");
     const topIn = (detail.floor_in_counts || []).slice(0, 3).map(([f, n]) => `T${f} (${n})`).join(", ");
@@ -226,15 +356,32 @@
         : "Lưu thêm vào residents.db";
   }
 
+  function friendlyApiError(msg) {
+    if (msg === "split_must_leave_at_least_one_photo" || msg === "split_must_leave_at_least_one_member") {
+      return "Phải chừa lại ít nhất 1 ảnh trong cụm cũ";
+    }
+    return msg;
+  }
+
   function renderDetailPhotos(photos) {
     const container = $("#detail-photos");
-    const updateSplitBtn = () => {
-      const n = state.selectedSplitVisitors.size;
-      const btn = $("#btn-split-selected");
-      btn.disabled = n === 0;
-      btn.textContent = n > 0 ? `Tách ${n} visitor đã chọn (Split)` : "Tách ảnh đã chọn (Split)";
+    const totalPhotos = photos.length;
+    const updateActionBtns = () => {
+      const nt = state.selectedTripKeys.size;
+      const splitBtn = $("#btn-split-selected");
+      splitBtn.disabled = nt === 0 || nt >= totalPhotos;
+      splitBtn.textContent = nt > 0 ? `Tách ${nt} ảnh đã chọn (Split)` : "Tách ảnh đã chọn (Split)";
+      const trashBtn = $("#btn-detail-trash-selected");
+      trashBtn.disabled = nt === 0;
+      trashBtn.textContent =
+        nt > 0 ? `🗑 Xóa ${nt} ảnh đã chọn (Thùng rác)` : "🗑 Xóa ảnh đã chọn (Thùng rác)";
+      const moveBtn = $("#btn-move-selected");
+      const hasTarget = Boolean($("#move-target-cluster").value);
+      moveBtn.disabled = !hasTarget;
+      moveBtn.textContent =
+        nt > 0 ? `Chuyển ${nt} ảnh sang cụm đích` : "Gộp cả cụm này sang cụm đích";
     };
-    updateSplitBtn();
+    updateActionBtns();
 
     if (!photos.length) {
       container.innerHTML = `<div class="muted">Không có ảnh khuôn mặt nào.</div>`;
@@ -244,20 +391,36 @@
     container.innerHTML = photos
       .map((p) => {
         const img = p.image_url
-          ? `<img loading="lazy" src="${esc(p.image_url)}" alt="" />`
+          ? `<img loading="lazy" src="${esc(imgSrc(p.image_url))}" alt="" />`
           : `<div style="height:112px;display:flex;align-items:center;justify-content:center;color:#777">No img</div>`;
         const dimTxt = p.image_width && p.image_height ? `${p.image_width}×${p.image_height}` : "";
         const sharpTxt = p.sharpness != null ? `nét ${Math.round(p.sharpness)}` : "";
         const detTxt = p.det_score != null ? `det ${Number(p.det_score).toFixed(2)}` : "";
         const metaExtra = [dimTxt, sharpTxt, detTxt].filter(Boolean).join(" · ");
+        const tk = p.trip_key || "";
+        const coverBtn = tk && p.image_url
+          ? p.is_cover
+            ? `<span class="pill pill-ok" style="font-size:10px;padding:1px 5px">★ Cover</span>`
+            : `<button type="button" class="btn btn-ghost btn-xs" data-act-cover="${esc(tk)}">★ Cover</button>`
+          : "";
+        const cropBtn = tk && p.image_url
+          ? `<button type="button" class="btn btn-ghost btn-xs" data-act-crop="${esc(tk)}" data-act-url="${esc(p.image_url)}">✂ Cắt</button>`
+          : "";
+        const splitBtn = tk && totalPhotos > 1
+          ? `<button type="button" class="btn btn-ghost btn-xs" data-act-split="${esc(tk)}" title="Tách riêng ảnh này khỏi cụm">↗ Tách</button>`
+          : "";
+        const delBtn = tk
+          ? `<button type="button" class="btn btn-danger btn-xs" data-act-trash="${esc(tk)}" title="Chuyển vào Thùng rác">🗑</button>`
+          : "";
         return `
-          <div class="photo-tile" data-vid="${p.visitor_id}">
-            <input type="checkbox" class="photo-check" data-vid="${p.visitor_id}" />
+          <div class="photo-tile" data-vid="${p.visitor_id}" data-tk="${esc(tk)}">
+            <input type="checkbox" class="photo-check" data-vid="${p.visitor_id}" data-tk="${esc(tk)}" />
             ${img}
             <div class="photo-cap">
               <strong>V#${p.visitor_id} · ${esc(p.floor_in_label)}→${esc(p.floor_out_label)}</strong>
               <span>${fmtTime(p.entered_at_ms)} · cos ${p.sim_to_cover}</span>
               ${metaExtra ? `<span>${esc(metaExtra)}</span>` : ""}
+              <div class="tile-actions">${coverBtn}${cropBtn}${splitBtn}${delBtn}</div>
             </div>
           </div>
         `;
@@ -265,30 +428,467 @@
       .join("");
 
     const syncCheckboxes = () => {
+      state.selectedSplitVisitors.clear();
       $$("#detail-photos .photo-tile").forEach((tile) => {
+        const tk = tile.dataset.tk;
         const vid = Number(tile.dataset.vid);
-        const sel = state.selectedSplitVisitors.has(vid);
+        const sel = tk ? state.selectedTripKeys.has(tk) : state.selectedSplitVisitors.has(vid);
+        if (sel) state.selectedSplitVisitors.add(vid);
         tile.classList.toggle("selected", sel);
         const cb = tile.querySelector(".photo-check");
         if (cb) cb.checked = sel;
       });
-      updateSplitBtn();
+      updateActionBtns();
       updatePromoteBtn();
     };
 
     $$("#detail-photos .photo-tile").forEach((tile) => {
       tile.addEventListener("click", (e) => {
+        if (e.target.closest("button")) return;
+        const tk = tile.dataset.tk;
         const vid = Number(tile.dataset.vid);
-        if (state.selectedSplitVisitors.has(vid)) {
-          state.selectedSplitVisitors.delete(vid);
+        if (tk) {
+          if (state.selectedTripKeys.has(tk)) state.selectedTripKeys.delete(tk);
+          else state.selectedTripKeys.add(tk);
         } else {
-          state.selectedSplitVisitors.add(vid);
+          if (state.selectedSplitVisitors.has(vid)) state.selectedSplitVisitors.delete(vid);
+          else state.selectedSplitVisitors.add(vid);
         }
         syncCheckboxes();
         e.stopPropagation();
       });
     });
+
+    $$("#detail-photos [data-act-cover]").forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        if (!state.currentCluster) return;
+        try {
+          await api(`/api/clusters/${state.currentCluster.cluster_id}/set-cover`, {
+            method: "POST",
+            body: JSON.stringify({ trip_key: btn.dataset.actCover }),
+          });
+          toast("Đã đặt làm ảnh đại diện (Cover)");
+          await Promise.all([openDetail(state.currentCluster.cluster_id), loadClusters()]);
+        } catch (err) {
+          toast(`Lỗi đặt Cover: ${friendlyApiError(err.message)}`);
+        }
+      };
+    });
+
+    $$("#detail-photos [data-act-crop]").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        openCropModal(btn.dataset.actCrop, btn.dataset.actUrl, `Cụm #${state.currentCluster?.cluster_id}`);
+      };
+    });
+
+    $$("#detail-photos [data-act-split]").forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        await splitTripKeys([btn.dataset.actSplit]);
+      };
+    });
+
+    $$("#detail-photos [data-act-trash]").forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        await trashTripKeys([btn.dataset.actTrash], true);
+      };
+    });
   }
+
+  async function reloadDetailKeepScroll(clusterId) {
+    const bodyEl = $(".modal-body");
+    const prevScroll = bodyEl ? bodyEl.scrollTop : 0;
+    await openDetail(clusterId);
+    if (bodyEl) bodyEl.scrollTop = prevScroll;
+  }
+
+  async function splitTripKeys(tripKeys) {
+    if (!state.currentCluster || !tripKeys || !tripKeys.length) return;
+    const cid = state.currentCluster.cluster_id;
+    try {
+      const res = await api(`/api/clusters/${cid}/split`, {
+        method: "POST",
+        body: JSON.stringify({ trip_keys: tripKeys }),
+      });
+      const parts = [];
+      if (res.new_cluster_id) parts.push(`tạo cụm mới #${res.new_cluster_id}`);
+      if (res.unidentified_trips > 0) {
+        parts.push(`${res.unidentified_trips} ảnh cũ gỡ sang unidentified`);
+      }
+      toast(`Đã tách ${tripKeys.length} ảnh (${parts.join(", ") || "đã lưu cannot_link"})`);
+      await Promise.all([loadSummary(), loadClusters()]);
+      if (res.stay_cluster_id) {
+        await reloadDetailKeepScroll(res.stay_cluster_id);
+      } else {
+        $("#modal-backdrop").classList.add("hidden");
+      }
+    } catch (err) {
+      toast(`Lỗi tách ảnh: ${friendlyApiError(err.message)}`);
+    }
+  }
+
+  async function trashTripKeys(tripKeys, fromDetailModal = false) {
+    if (!tripKeys || !tripKeys.length) return;
+    try {
+      const payload = { trip_keys: tripKeys };
+      if (fromDetailModal && state.currentCluster) {
+        payload.source_cluster_id = state.currentCluster.cluster_id;
+      }
+      const res = await api("/api/photos/trash", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      toast(`Đã chuyển ${res.trashed} ảnh vào Thùng rác (có thể Khôi phục)`);
+      await Promise.all([loadSummary(), loadClusters()]);
+      if (state.tab === "photos") await loadPhotos();
+      if (fromDetailModal && state.currentCluster) {
+        if (res.stay_cluster_id) {
+          await reloadDetailKeepScroll(res.stay_cluster_id);
+        } else {
+          $("#modal-backdrop").classList.add("hidden");
+        }
+      }
+    } catch (err) {
+      toast(`Lỗi xóa ảnh: ${friendlyApiError(err.message)}`);
+    }
+  }
+
+  // ---- TAB: PHOTO GALLERY & TRASH -----------------------------------------
+
+  async function loadPhotos() {
+    const kindVal = $("#photo-kind").value;
+    const isTrash = kindVal === "trash";
+    const ext = $("#photo-ext").value;
+    const minDet = $("#photo-min-det").value;
+    const sinceDate = $("#photo-since-date").value || "";
+    const offset = state.photoPage * state.photoLimit;
+    const params = new URLSearchParams({
+      kind: isTrash ? "all" : kindVal,
+      ext,
+      min_det_score: minDet,
+      since_date: sinceDate,
+      trashed: isTrash ? "1" : "0",
+      limit: String(state.photoLimit),
+      offset: String(offset),
+    });
+    const data = await api(`/api/photos?${params}`);
+    state.photos = data.items || [];
+    state.photoTotal = data.total || 0;
+    state.selectedGalleryKeys.clear();
+    const trCnt = data.trashed_total ?? 0;
+    $("#badge-trash").textContent = trCnt > 0 ? `🗑 ${trCnt}` : "0";
+    renderPhotoGallery(isTrash, trCnt);
+  }
+
+  function renderPhotoGallery(isTrash, trashedTotal) {
+    const host = $("#photo-gallery");
+    $("#photo-count").textContent = `Hiển thị ${state.photos.length} / ${state.photoTotal} ảnh`;
+
+    const btnTrash = $("#btn-photo-trash-sel");
+    const btnRestore = $("#btn-photo-restore-sel");
+    const btnEmpty = $("#btn-photo-empty-trash");
+    btnTrash.classList.toggle("hidden", isTrash);
+    btnRestore.classList.toggle("hidden", !isTrash);
+    btnEmpty.classList.toggle("hidden", !isTrash);
+    btnEmpty.disabled = trashedTotal === 0;
+    btnEmpty.textContent = `🔥 Dọn thùng rác (${trashedTotal} ảnh)`;
+
+    const updateSelBtns = () => {
+      const n = state.selectedGalleryKeys.size;
+      btnTrash.disabled = n === 0;
+      btnTrash.textContent = n > 0 ? `🗑 Xóa ${n} ảnh vào Thùng rác` : "🗑 Xóa vào Thùng rác";
+      btnRestore.disabled = n === 0;
+      btnRestore.textContent = n > 0 ? `↩ Khôi phục ${n} ảnh` : "↩ Khôi phục đã chọn";
+    };
+    updateSelBtns();
+
+    if (!state.photos.length) {
+      host.innerHTML = `<div class="muted">${
+        isTrash ? "Thùng rác đang trống." : "Không có ảnh nào phù hợp bộ lọc."
+      }</div>`;
+      $("#photo-pagination").innerHTML = "";
+      return;
+    }
+
+    host.innerHTML = state.photos
+      .map((p) => {
+        const extCls = p.ext === "png" ? "png" : "";
+        const kindTag =
+          p.identity_kind === "resident"
+            ? `<span class="pill pill-blue">Cư dân #${p.resident_id ?? "?"}</span>`
+            : p.identity_kind === "visitor"
+            ? `<span class="pill">V#${p.visitor_id ?? "?"}${p.cluster_id ? ` · C#${p.cluster_id}` : ""}</span>`
+            : `<span class="pill">unidentified</span>`;
+        const dimTxt = p.image_width && p.image_height ? `${p.image_width}×${p.image_height}` : "";
+        const sharpTxt = p.sharpness != null ? `nét ${Math.round(p.sharpness)}` : "";
+        const detTxt = p.det_score != null ? `det ${Number(p.det_score).toFixed(2)}` : "";
+        const metaTxt = [dimTxt, sharpTxt, detTxt].filter(Boolean).join(" · ");
+        const actions = isTrash
+          ? `<button type="button" class="btn btn-ok btn-xs" data-gal-restore="${esc(p.trip_key)}">↩ Khôi phục</button>`
+          : `
+            <button type="button" class="btn btn-ghost btn-xs" data-gal-crop="${esc(p.trip_key)}" data-gal-url="${esc(p.image_url || "")}">✂ Cắt</button>
+            <button type="button" class="btn btn-danger btn-xs" data-gal-trash="${esc(p.trip_key)}">🗑 Xóa</button>
+          `;
+        return `
+          <article class="gallery-card" data-tk="${esc(p.trip_key)}">
+            <input type="checkbox" class="photo-check" data-tk="${esc(p.trip_key)}" />
+            ${p.ext ? `<span class="gallery-ext-tag ${extCls}">${esc(p.ext)}</span>` : ""}
+            ${
+              p.image_url
+                ? `<img loading="lazy" src="${esc(imgSrc(p.image_url))}" alt="" />`
+                : `<div style="height:150px;display:flex;align-items:center;justify-content:center;color:#777">No img</div>`
+            }
+            <div class="gallery-body">
+              <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap">${kindTag}</div>
+              <strong>${fmtTime(p.entered_at_ms)} · ${esc(p.floor_in_label)}→${esc(p.floor_out_label)}</strong>
+              ${metaTxt ? `<span>${esc(metaTxt)}</span>` : ""}
+              <div class="tile-actions">${actions}</div>
+            </div>
+          </article>
+        `;
+      })
+      .join("");
+
+    const syncGal = () => {
+      $$("#photo-gallery .gallery-card").forEach((card) => {
+        const tk = card.dataset.tk;
+        const sel = state.selectedGalleryKeys.has(tk);
+        card.classList.toggle("selected", sel);
+        const cb = card.querySelector(".photo-check");
+        if (cb) cb.checked = sel;
+      });
+      updateSelBtns();
+    };
+
+    $$("#photo-gallery .gallery-card").forEach((card) => {
+      card.addEventListener("click", (e) => {
+        if (e.target.closest("button")) return;
+        const tk = card.dataset.tk;
+        if (state.selectedGalleryKeys.has(tk)) state.selectedGalleryKeys.delete(tk);
+        else state.selectedGalleryKeys.add(tk);
+        syncGal();
+      });
+    });
+
+    $$("#photo-gallery [data-gal-crop]").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        openCropModal(btn.dataset.galCrop, btn.dataset.galUrl, btn.dataset.galCrop);
+      };
+    });
+
+    $$("#photo-gallery [data-gal-trash]").forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        await trashTripKeys([btn.dataset.galTrash], false);
+      };
+    });
+
+    $$("#photo-gallery [data-gal-restore]").forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        await restoreTripKeys([btn.dataset.galRestore]);
+      };
+    });
+
+    const totalPages = Math.max(1, Math.ceil(state.photoTotal / state.photoLimit));
+    $("#photo-pagination").innerHTML =
+      totalPages <= 1
+        ? ""
+        : `
+        <button class="btn btn-ghost" id="photo-pg-prev" ${state.photoPage <= 0 ? "disabled" : ""}>← Trước</button>
+        <span class="muted">Trang ${state.photoPage + 1} / ${totalPages}</span>
+        <button class="btn btn-ghost" id="photo-pg-next" ${state.photoPage + 1 >= totalPages ? "disabled" : ""}>Sau →</button>
+      `;
+    const prev = $("#photo-pg-prev");
+    const next = $("#photo-pg-next");
+    if (prev) prev.onclick = () => { state.photoPage--; loadPhotos(); };
+    if (next) next.onclick = () => { state.photoPage++; loadPhotos(); };
+  }
+
+  async function restoreTripKeys(tripKeys) {
+    if (!tripKeys || !tripKeys.length) return;
+    try {
+      const res = await api("/api/photos/restore", {
+        method: "POST",
+        body: JSON.stringify({ trip_keys: tripKeys }),
+      });
+      toast(`Đã khôi phục ${res.restored} ảnh khỏi Thùng rác`);
+      await Promise.all([loadSummary(), loadClusters(), loadPhotos()]);
+    } catch (err) {
+      toast(`Lỗi khôi phục: ${err.message}`);
+    }
+  }
+
+  // ---- INTERACTIVE CANVAS CROP MODAL --------------------------------------
+
+  function drawCropCanvas() {
+    const c = state.crop;
+    if (!c || !c.img) return;
+    const canvas = $("#crop-canvas");
+    const ctx2d = canvas.getContext("2d");
+    ctx2d.clearRect(0, 0, canvas.width, canvas.height);
+    ctx2d.drawImage(c.img, 0, 0, canvas.width, canvas.height);
+
+    // Dim outside selection box.
+    ctx2d.fillStyle = "rgba(0, 0, 0, 0.55)";
+    ctx2d.fillRect(0, 0, canvas.width, canvas.height);
+
+    const { x, y, w, h } = c.rect;
+    if (w > 1 && h > 1) {
+      ctx2d.save();
+      ctx2d.beginPath();
+      ctx2d.rect(x, y, w, h);
+      ctx2d.clip();
+      ctx2d.drawImage(c.img, 0, 0, canvas.width, canvas.height);
+      ctx2d.restore();
+
+      ctx2d.strokeStyle = "#4f8cff";
+      ctx2d.lineWidth = 2;
+      ctx2d.strokeRect(x + 1, y + 1, Math.max(0, w - 2), Math.max(0, h - 2));
+    }
+
+    const realW = Math.round(w / c.scale);
+    const realH = Math.round(h / c.scale);
+    $("#crop-readout").textContent = `Vùng cắt: ${realW}×${realH} px (gốc ${c.img.naturalWidth}×${c.img.naturalHeight})`;
+  }
+
+  function openCropModal(tripKey, imageUrl, label) {
+    if (!tripKey || !imageUrl) return;
+    const img = new Image();
+    img.onload = () => {
+      const maxDim = 480;
+      const scale = Math.min(maxDim / img.naturalWidth, maxDim / img.naturalHeight, 2.5);
+      const cw = Math.max(120, Math.round(img.naturalWidth * scale));
+      const ch = Math.max(120, Math.round(img.naturalHeight * scale));
+      const canvas = $("#crop-canvas");
+      canvas.width = cw;
+      canvas.height = ch;
+
+      // Default centered 85% square (or full box).
+      const side = Math.round(Math.min(cw, ch) * 0.85);
+      state.crop = {
+        tripKey,
+        img,
+        scale: cw / img.naturalWidth,
+        dragging: false,
+        startX: 0,
+        startY: 0,
+        rect: {
+          x: Math.round((cw - side) / 2),
+          y: Math.round((ch - side) / 2),
+          w: side,
+          h: side,
+        },
+      };
+      $("#crop-meta").textContent = `${label || tripKey} — kéo chuột để chọn vùng mặt mong muốn`;
+      drawCropCanvas();
+      $("#crop-backdrop").classList.remove("hidden");
+    };
+    img.onerror = () => toast("Không tải được ảnh để cắt");
+    img.src = imageUrl + (imageUrl.includes("?") ? "&" : "?") + "v=" + Date.now();
+  }
+
+  function bindCropCanvasEvents() {
+    const canvas = $("#crop-canvas");
+    const getPos = (e) => {
+      const b = canvas.getBoundingClientRect();
+      const sx = canvas.width / b.width;
+      const sy = canvas.height / b.height;
+      return {
+        x: Math.max(0, Math.min(canvas.width, (e.clientX - b.left) * sx)),
+        y: Math.max(0, Math.min(canvas.height, (e.clientY - b.top) * sy)),
+      };
+    };
+
+    canvas.addEventListener("pointerdown", (e) => {
+      if (!state.crop) return;
+      canvas.setPointerCapture(e.pointerId);
+      const p = getPos(e);
+      state.crop.dragging = true;
+      state.crop.startX = p.x;
+      state.crop.startY = p.y;
+      state.crop.rect = { x: p.x, y: p.y, w: 1, h: 1 };
+      drawCropCanvas();
+    });
+
+    canvas.addEventListener("pointermove", (e) => {
+      if (!state.crop || !state.crop.dragging) return;
+      const p = getPos(e);
+      let dx = p.x - state.crop.startX;
+      let dy = p.y - state.crop.startY;
+      if ($("#crop-square").checked) {
+        const side = Math.max(Math.abs(dx), Math.abs(dy));
+        dx = dx >= 0 ? side : -side;
+        dy = dy >= 0 ? side : -side;
+      }
+      let x0 = dx >= 0 ? state.crop.startX : state.crop.startX + dx;
+      let y0 = dy >= 0 ? state.crop.startY : state.crop.startY + dy;
+      let x1 = dx >= 0 ? state.crop.startX + dx : state.crop.startX;
+      let y1 = dy >= 0 ? state.crop.startY + dy : state.crop.startY;
+      x0 = Math.max(0, x0);
+      y0 = Math.max(0, y0);
+      x1 = Math.min(canvas.width, x1);
+      y1 = Math.min(canvas.height, y1);
+      state.crop.rect = { x: x0, y: y0, w: Math.max(1, x1 - x0), h: Math.max(1, y1 - y0) };
+      drawCropCanvas();
+    });
+
+    const endDrag = () => {
+      if (state.crop) state.crop.dragging = false;
+    };
+    canvas.addEventListener("pointerup", endDrag);
+    canvas.addEventListener("pointercancel", endDrag);
+
+    $("#btn-crop-reset").onclick = () => {
+      if (!state.crop) return;
+      state.crop.rect = { x: 0, y: 0, w: canvas.width, h: canvas.height };
+      drawCropCanvas();
+    };
+    const closeCrop = () => $("#crop-backdrop").classList.add("hidden");
+    $("#crop-close").onclick = closeCrop;
+    $("#btn-crop-cancel").onclick = closeCrop;
+    $("#crop-backdrop").onclick = (e) => {
+      if (e.target.id === "crop-backdrop") closeCrop();
+    };
+
+    $("#btn-crop-save").onclick = async () => {
+      const c = state.crop;
+      if (!c) return;
+      const rx = Math.round(c.rect.x / c.scale);
+      const ry = Math.round(c.rect.y / c.scale);
+      const rw = Math.round(c.rect.w / c.scale);
+      const rh = Math.round(c.rect.h / c.scale);
+      if (rw < 16 || rh < 16) {
+        toast("Vùng cắt quá nhỏ (tối thiểu 16×16 px)");
+        return;
+      }
+      const btn = $("#btn-crop-save");
+      btn.disabled = true;
+      try {
+        const res = await api("/api/photos/crop", {
+          method: "POST",
+          body: JSON.stringify({ trip_key: c.tripKey, x: rx, y: ry, w: rw, h: rh }),
+        });
+        state.imgVer = res.version || Date.now();
+        toast(`Đã cắt ảnh thành ${res.width}×${res.height} px (nét ${Math.round(res.sharpness || 0)})`);
+        closeCrop();
+        await loadClusters();
+        if (state.tab === "photos") await loadPhotos();
+        if (state.currentCluster && !$("#modal-backdrop").classList.contains("hidden")) {
+          await openDetail(state.currentCluster.cluster_id);
+        }
+      } catch (err) {
+        toast(`Lỗi cắt ảnh: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+  bindCropCanvasEvents();
 
   async function loadSuggestions() {
     const data = await api("/api/suggestions?limit=40");
@@ -568,6 +1168,8 @@
       state.tab = btn.dataset.tab;
       $$(".tab").forEach((t) => t.classList.toggle("active", t === btn));
       $$(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${state.tab}`));
+      window.scrollTo({ top: 0 });
+      if (state.tab === "photos") loadPhotos();
       if (state.tab === "review") loadSuggestions();
       if (state.tab === "residents") loadResidentsDetail();
       if (state.tab === "benchmark") loadBenchmark();
@@ -578,7 +1180,21 @@
     $("#thr-val").textContent = Number(e.target.value).toFixed(2);
   };
 
+  $("#btn-download-backup").onclick = () => {
+    window.location.href = "/api/labels/backup";
+    toast("Đang tải bản sao lưu people_labels.db...");
+  };
+
   $("#btn-recluster").onclick = async () => {
+    if (
+      !window.confirm(
+        "Chạy gom cụm lại cho các cụm CHƯA xác nhận?\n\n" +
+          "• Toàn bộ các cụm Đã xác nhận (verified) sẽ được KHÓA NGUYÊN (không tách, không hút người lạ, giữ nguyên #ID).\n" +
+          "• Hệ thống sẽ tự động sao lưu db/people_labels.db trước khi gom lại."
+      )
+    ) {
+      return;
+    }
     const btn = $("#btn-recluster");
     btn.disabled = true;
     btn.textContent = "Đang gom cụm...";
@@ -599,7 +1215,11 @@
         }),
       });
       state.page = 0;
-      toast(`Xong: ${res.visitor_count} visitors → ${res.cluster_count} cụm (${res.duration_ms} ms)`);
+      const lockedTxt =
+        res.frozen_verified_clusters > 0
+          ? ` · giữ nguyên ${res.frozen_verified_clusters} cụm đã xác nhận`
+          : "";
+      toast(`Xong: ${res.visitor_count} visitors → ${res.cluster_count} cụm${lockedTxt} (${res.duration_ms} ms)`);
       await Promise.all([loadSummary(), loadClusters()]);
       if (state.tab === "review") await loadSuggestions();
     } catch (err) {
@@ -647,17 +1267,162 @@
   };
 
   $("#btn-split-selected").onclick = async () => {
-    if (!state.currentCluster || state.selectedSplitVisitors.size === 0) return;
+    if (!state.currentCluster || state.selectedTripKeys.size === 0) return;
+    await splitTripKeys(Array.from(state.selectedTripKeys));
+  };
+
+  $("#btn-detail-trash-selected").onclick = async () => {
+    if (state.selectedTripKeys.size === 0) return;
+    await trashTripKeys(Array.from(state.selectedTripKeys), true);
+  };
+
+  const moveSearchInput = $("#move-target-search");
+  moveSearchInput.addEventListener("focus", () => {
+    // If a cluster was already chosen, select text so user can immediately type a new query.
+    if ($("#move-target-cluster").value) {
+      moveSearchInput.select();
+    }
+    state.moveHighlightIdx = -1;
+    renderMoveDropdown($("#move-target-cluster").value ? "" : moveSearchInput.value);
+  });
+  moveSearchInput.addEventListener("input", () => {
+    $("#move-target-cluster").value = "";
+    $("#move-target-clear").classList.toggle("hidden", !moveSearchInput.value);
+    state.moveHighlightIdx = 0;
+    updateMoveActionBtn();
+    renderMoveDropdown(moveSearchInput.value);
+  });
+  moveSearchInput.addEventListener("keydown", (e) => {
+    const dd = $("#move-target-dropdown");
+    if (dd.classList.contains("hidden")) return;
+    const matches = filterMoveOptions($("#move-target-cluster").value ? "" : moveSearchInput.value).slice(0, 150);
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (matches.length) {
+        state.moveHighlightIdx = (state.moveHighlightIdx + 1) % matches.length;
+        renderMoveDropdown($("#move-target-cluster").value ? "" : moveSearchInput.value);
+        dd.querySelector(".move-picker-item.active")?.scrollIntoView({ block: "nearest" });
+      }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (matches.length) {
+        state.moveHighlightIdx = (state.moveHighlightIdx - 1 + matches.length) % matches.length;
+        renderMoveDropdown($("#move-target-cluster").value ? "" : moveSearchInput.value);
+        dd.querySelector(".move-picker-item.active")?.scrollIntoView({ block: "nearest" });
+      }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const idx = state.moveHighlightIdx >= 0 ? state.moveHighlightIdx : 0;
+      if (matches[idx]) setMoveTarget(matches[idx]);
+    } else if (e.key === "Escape") {
+      dd.classList.add("hidden");
+    }
+  });
+  moveSearchInput.addEventListener("blur", () => {
+    setTimeout(() => $("#move-target-dropdown").classList.add("hidden"), 120);
+  });
+  $("#move-target-clear").onclick = () => {
+    setMoveTarget(null);
+    moveSearchInput.focus();
+  };
+
+  $("#btn-move-selected").onclick = async () => {
+    if (!state.currentCluster) return;
+    const targetCid = Number($("#move-target-cluster").value || 0);
+    if (!targetCid) return;
+    const selectedKeys = Array.from(state.selectedTripKeys);
     try {
-      await api(`/api/clusters/${state.currentCluster.cluster_id}/split`, {
-        method: "POST",
-        body: JSON.stringify({ visitor_ids: Array.from(state.selectedSplitVisitors) }),
-      });
-      toast("Đã tách cụm và lưu ràng buộc cannot_link");
-      $("#modal-backdrop").classList.add("hidden");
+      if (selectedKeys.length === 0) {
+        await api("/api/clusters/merge", {
+          method: "POST",
+          body: JSON.stringify({
+            cluster_a: state.currentCluster.cluster_id,
+            cluster_b: targetCid,
+            keep_cluster_id: targetCid,
+          }),
+        });
+        toast(`Đã gộp cả cụm #${state.currentCluster.cluster_id} vào cụm #${targetCid}`);
+        $("#modal-backdrop").classList.add("hidden");
+      } else {
+        const res = await api(`/api/clusters/${state.currentCluster.cluster_id}/move`, {
+          method: "POST",
+          body: JSON.stringify({
+            trip_keys: selectedKeys,
+            target_cluster_id: targetCid,
+          }),
+        });
+        toast(`Đã chuyển ${selectedKeys.length} ảnh sang cụm #${targetCid}`);
+        if (res.stay_cluster_id) {
+          await reloadDetailKeepScroll(res.stay_cluster_id);
+        } else {
+          $("#modal-backdrop").classList.add("hidden");
+        }
+      }
       await Promise.all([loadSummary(), loadClusters()]);
+      if (state.tab === "review") await loadSuggestions();
     } catch (err) {
-      toast(`Lỗi: ${err.message}`);
+      toast(`Lỗi chuyển cụm: ${friendlyApiError(err.message)}`);
+    }
+  };
+
+  // Photo Gallery & Trash bindings
+  $("#photo-kind").onchange = () => { state.photoPage = 0; loadPhotos(); };
+  $("#photo-ext").onchange = () => { state.photoPage = 0; loadPhotos(); };
+  $("#photo-min-det").onchange = () => { state.photoPage = 0; loadPhotos(); };
+  $("#photo-since-date").onchange = () => { state.photoPage = 0; loadPhotos(); };
+
+  $("#btn-photo-select-all").onclick = () => {
+    const allSelected =
+      state.photos.length > 0 && state.selectedGalleryKeys.size === state.photos.length;
+    state.selectedGalleryKeys.clear();
+    if (!allSelected) {
+      state.photos.forEach((p) => state.selectedGalleryKeys.add(p.trip_key));
+    }
+    $$("#photo-gallery .gallery-card").forEach((card) => {
+      const sel = state.selectedGalleryKeys.has(card.dataset.tk);
+      card.classList.toggle("selected", sel);
+      const cb = card.querySelector(".photo-check");
+      if (cb) cb.checked = sel;
+    });
+    const n = state.selectedGalleryKeys.size;
+    $("#btn-photo-trash-sel").disabled = n === 0;
+    $("#btn-photo-trash-sel").textContent =
+      n > 0 ? `🗑 Xóa ${n} ảnh vào Thùng rác` : "🗑 Xóa vào Thùng rác";
+    $("#btn-photo-restore-sel").disabled = n === 0;
+    $("#btn-photo-restore-sel").textContent =
+      n > 0 ? `↩ Khôi phục ${n} ảnh` : "↩ Khôi phục đã chọn";
+  };
+
+  $("#btn-photo-trash-sel").onclick = async () => {
+    await trashTripKeys(Array.from(state.selectedGalleryKeys), false);
+  };
+
+  $("#btn-photo-restore-sel").onclick = async () => {
+    await restoreTripKeys(Array.from(state.selectedGalleryKeys));
+  };
+
+  $("#btn-photo-empty-trash").onclick = async () => {
+    if (
+      !window.confirm(
+        "Xóa VĨNH VIỄN toàn bộ file ảnh trong Thùng rác khỏi ổ đĩa và gỡ liên kết trong traffic.db?\n" +
+          "(Thống kê lượt đi passenger_trips vẫn được giữ nguyên; hành động này không thể hoàn tác.)"
+      )
+    ) {
+      return;
+    }
+    const btn = $("#btn-photo-empty-trash");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/photos/empty-trash", { method: "POST", body: "{}" });
+      toast(
+        `Đã dọn vĩnh viễn ${res.deleted_files} file ảnh ` +
+          `(xóa ${res.deleted_visitors} visitor rỗng)`
+      );
+      await Promise.all([loadSummary(), loadClusters(), loadPhotos()]);
+    } catch (err) {
+      toast(`Lỗi dọn thùng rác: ${err.message}`);
+    } finally {
+      btn.disabled = false;
     }
   };
 

@@ -8,20 +8,23 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
-      <div class="brand-dot"></div>
-      <div>
-        <h1>People · Smart Cabin</h1>
-        <p class="subtitle">Bản thử nghiệm gom cụm &amp; định danh kiểu Google Photos (Read-only DB)</p>
+    <div class="topbar-row">
+      <div class="brand">
+        <div class="brand-dot"></div>
+        <div>
+          <h1>People · Smart Cabin</h1>
+          <p class="subtitle">Bản thử nghiệm gom cụm &amp; định danh kiểu Google Photos (Read-only DB)</p>
+        </div>
       </div>
-    </div>
 
-    <nav class="tabs" role="tablist">
-      <button class="tab active" data-tab="people">Mọi người <span id="badge-people" class="badge">0</span></button>
-      <button class="tab" data-tab="review">Duyệt gợi ý <span id="badge-review" class="badge">0</span></button>
-      <button class="tab" data-tab="residents">Cư dân <span id="badge-residents" class="badge">0</span></button>
-      <button class="tab" data-tab="benchmark">Benchmark FAR/FRR</button>
-    </nav>
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="people">Mọi người <span id="badge-people" class="badge">0</span></button>
+        <button class="tab" data-tab="photos">Kho ảnh <span id="badge-trash" class="badge">0</span></button>
+        <button class="tab" data-tab="review">Duyệt gợi ý <span id="badge-review" class="badge">0</span></button>
+        <button class="tab" data-tab="residents">Cư dân <span id="badge-residents" class="badge">0</span></button>
+        <button class="tab" data-tab="benchmark">Benchmark FAR/FRR</button>
+      </nav>
+    </div>
 
     <div class="cluster-controls">
       <label class="slider-group" title="Ngưỡng cosine gom cụm (cao = chặt hơn, ít gộp nhầm; thấp = gộp nhiều hơn)">
@@ -59,6 +62,7 @@
         <input id="since-date" class="input input-sm" type="date" />
       </label>
       <button id="btn-recluster" class="btn btn-primary">Gom cụm lại</button>
+      <button id="btn-download-backup" class="btn btn-ghost" title="Tải bản sao lưu an toàn db/people_labels.db về máy">💾 Tải backup</button>
     </div>
   </header>
 
@@ -90,7 +94,40 @@
       <div id="grid-pagination" class="pagination"></div>
     </section>
 
-    <!-- TAB 2: REVIEW QUEUE -->
+    <!-- TAB 2: PHOTO GALLERY & TRASH -->
+    <section id="view-photos" class="view">
+      <div class="toolbar">
+        <select id="photo-kind" class="select">
+          <option value="all">Tất cả ảnh (trừ Thùng rác)</option>
+          <option value="visitor">Khách vãng lai (visitor)</option>
+          <option value="resident">Cư dân (resident)</option>
+          <option value="unidentified">Chưa định danh (unidentified)</option>
+          <option value="trash">🗑 Thùng rác</option>
+        </select>
+        <select id="photo-ext" class="select">
+          <option value="all">Mọi định dạng</option>
+          <option value="png">Chỉ PNG (lossless)</option>
+          <option value="jpg">Chỉ JPG</option>
+        </select>
+        <select id="photo-min-det" class="select">
+          <option value="0">Det ≥ 0</option>
+          <option value="0.70">Det ≥ 0.70</option>
+          <option value="0.80">Det ≥ 0.80</option>
+          <option value="0.85">Det ≥ 0.85</option>
+        </select>
+        <input id="photo-since-date" class="input" type="date" title="Lọc từ ngày" />
+        <button id="btn-photo-select-all" class="btn btn-ghost">Chọn cả trang</button>
+        <button id="btn-photo-trash-sel" class="btn btn-danger" disabled>🗑 Xóa vào Thùng rác</button>
+        <button id="btn-photo-restore-sel" class="btn btn-ok hidden" disabled>↩ Khôi phục đã chọn</button>
+        <button id="btn-photo-empty-trash" class="btn btn-danger hidden">🔥 Dọn thùng rác (Xóa vĩnh viễn)</button>
+        <div class="toolbar-spacer"></div>
+        <span id="photo-count" class="muted"></span>
+      </div>
+      <div id="photo-gallery" class="photo-gallery"></div>
+      <div id="photo-pagination" class="pagination"></div>
+    </section>
+
+    <!-- TAB 3: REVIEW QUEUE -->
     <section id="view-review" class="view">
       <div class="review-section">
         <div class="section-head">
@@ -199,9 +236,66 @@
 
         <div class="photos-head">
           <h3>Toàn bộ ảnh khuôn mặt &amp; chuyến đi trong cụm</h3>
-          <span class="muted">Tick chọn ảnh bị gom nhầm để tách thành cụm riêng (tự ghi <code>cannot_link</code>)</span>
+          <span class="muted">Tick chọn ảnh để Tách (Split), Chuyển sang cụm khác (Move), Lưu vào residents.db, hoặc Xóa vào Thùng rác</span>
+        </div>
+        <div class="photo-bulk-bar">
+          <button type="button" id="btn-detail-trash-selected" class="btn btn-danger btn-sm" disabled>
+            🗑 Xóa ảnh đã chọn (Thùng rác)
+          </button>
+          <div class="move-group">
+            <div class="move-picker" id="move-picker">
+              <input type="hidden" id="move-target-cluster" value="" />
+              <div class="move-picker-input-wrap">
+                <input
+                  id="move-target-search"
+                  class="input input-sm move-picker-input"
+                  type="text"
+                  autocomplete="off"
+                  placeholder="Tìm cụm đích (tên, #ID)..."
+                />
+                <button type="button" id="move-target-clear" class="move-picker-clear hidden" title="Bỏ chọn cụm đích">✕</button>
+              </div>
+              <div id="move-target-dropdown" class="move-picker-dropdown hidden" role="listbox"></div>
+            </div>
+            <button type="button" id="btn-move-selected" class="btn btn-ghost btn-sm" disabled>
+              Gộp cả cụm này sang cụm đích
+            </button>
+          </div>
         </div>
         <div id="detail-photos" class="detail-photos"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- INTERACTIVE CANVAS CROP MODAL -->
+  <div id="crop-backdrop" class="modal-backdrop crop-backdrop hidden">
+    <div class="modal crop-modal" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <div>
+          <h2>Cắt ảnh khuôn mặt (Crop)</h2>
+          <p id="crop-meta" class="muted">Kéo chuột trên ảnh để chọn vùng cắt sắc nét</p>
+        </div>
+        <button id="crop-close" class="btn-icon" aria-label="Đóng">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="crop-toolbar">
+          <label class="checkbox-label">
+            <input id="crop-square" type="checkbox" checked />
+            <span>Khóa hình vuông (1:1)</span>
+          </label>
+          <button type="button" id="btn-crop-reset" class="btn btn-ghost btn-sm">Chọn lại toàn ảnh</button>
+          <div class="toolbar-spacer"></div>
+          <span id="crop-readout" class="pill"></span>
+        </div>
+        <div class="crop-canvas-wrap">
+          <canvas id="crop-canvas"></canvas>
+        </div>
+        <div class="form-actions" style="margin-top:12px">
+          <span class="muted">Ghi đè nguyên tử giữ nguyên định dạng gốc (PNG lossless / JPEG 95).</span>
+          <div class="toolbar-spacer"></div>
+          <button type="button" id="btn-crop-cancel" class="btn btn-ghost">Hủy</button>
+          <button type="button" id="btn-crop-save" class="btn btn-primary">Lưu ảnh đã cắt</button>
+        </div>
       </div>
     </div>
   </div>
