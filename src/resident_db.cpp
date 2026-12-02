@@ -5,11 +5,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <sys/stat.h>
 
 // --------------------------------------------------------------------------
 // Small RAII / helper utilities
@@ -34,6 +36,41 @@ bool exec_sql_quiet(sqlite3* db, const char* sql) {
     const int rc  = sqlite3_exec(db, sql, nullptr, nullptr, &err);
     if (err) sqlite3_free(err);
     return rc == SQLITE_OK;
+}
+
+bool ensure_dir_recursive_0700(const std::string& path) {
+    if (path.empty()) return false;
+    std::string cur;
+    cur.reserve(path.size());
+    for (std::size_t i = 0; i < path.size(); ++i) {
+        cur.push_back(path[i]);
+        if (path[i] == '/' || i + 1 == path.size()) {
+            if (cur == "/") continue;
+            if (::mkdir(cur.c_str(), 0700) != 0 && errno != EEXIST) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool write_bytes_atomic_0600(const std::string& path, const std::vector<uint8_t>& bytes) {
+    if (path.empty() || bytes.empty()) return false;
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs) return false;
+        ofs.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+        if (!ofs.good()) return false;
+    }
+    ::chmod(tmp.c_str(), 0600);
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    ::chmod(path.c_str(), 0600);
+    return true;
 }
 
 } // namespace
@@ -627,6 +664,27 @@ void ResidentDB::touch_resident(int64_t resident_id) {
     q_cv_.notify_one();
 }
 
+void ResidentDB::enqueue_cabin_embedding(CabinEmbeddingRequest req) {
+    if (!db_ || read_only_ || req.resident_id < 0 || req.vector.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(q_mtx_);
+        std::size_t                 pending_cabin = 0;
+        for (const auto& j : queue_) {
+            if (j.kind == WriteJob::Kind::CabinEmbedding) ++pending_cabin;
+        }
+        if (pending_cabin >= 64) {
+            LOG_WARN("self_enroll", "queue full; dropping cabin embedding for resident_id=%lld",
+                     (long long)req.resident_id);
+            return;
+        }
+        WriteJob j;
+        j.kind      = WriteJob::Kind::CabinEmbedding;
+        j.cabin_emb = std::move(req);
+        queue_.push_back(std::move(j));
+    }
+    q_cv_.notify_one();
+}
+
 void ResidentDB::writer_loop() {
     using namespace std::chrono_literals;
     std::vector<WriteJob> batch;
@@ -668,6 +726,14 @@ void ResidentDB::flush_jobs(std::vector<WriteJob>& jobs) {
     sqlite3_prepare_v2(db_, ins_event, -1, &st_event, nullptr);
     sqlite3_prepare_v2(db_, upd_touch, -1, &st_touch, nullptr);
 
+    struct PendingPortraitWrite {
+        int64_t              resident_id = -1;
+        int64_t              emb_id      = -1;
+        std::string          dir;
+        std::vector<uint8_t> jpeg_bytes;
+    };
+    std::vector<PendingPortraitWrite> pending_portraits;
+
     if (!exec_sql(db_, "BEGIN IMMEDIATE;")) {
         if (st_event) sqlite3_finalize(st_event);
         if (st_touch) sqlite3_finalize(st_touch);
@@ -700,12 +766,105 @@ void ResidentDB::flush_jobs(std::vector<WriteJob>& jobs) {
             if (sqlite3_step(st_touch) != SQLITE_DONE) {
                 LOG_ERROR("db", "touch failed: %s", sqlite3_errmsg(db_));
             }
+        } else if (j.kind == WriteJob::Kind::CabinEmbedding) {
+            const CabinEmbeddingRequest& req = j.cabin_emb;
+            if (req.resident_id < 0 || req.vector.empty()) continue;
+
+            // Inspect existing source='cabin' embeddings for this resident (ordered lowest quality first).
+            std::vector<std::pair<int64_t, double>> existing_cabin;
+            sqlite3_stmt*                           st_list = nullptr;
+            const char*                             q_list =
+                "SELECT id, COALESCE(quality_score, 0.0) FROM embeddings "
+                "WHERE resident_id=? AND source='cabin' "
+                "ORDER BY COALESCE(quality_score, 0.0) ASC, id ASC;";
+            if (sqlite3_prepare_v2(db_, q_list, -1, &st_list, nullptr) == SQLITE_OK) {
+                sqlite3_bind_int64(st_list, 1, req.resident_id);
+                while (sqlite3_step(st_list) == SQLITE_ROW) {
+                    existing_cabin.emplace_back(sqlite3_column_int64(st_list, 0),
+                                                sqlite3_column_double(st_list, 1));
+                }
+                sqlite3_finalize(st_list);
+            } else {
+                continue;
+            }
+
+            const int max_slots   = std::max(1, req.max_cabin_embeddings);
+            int64_t   saved_eid   = -1;
+            bool      was_replace = false;
+
+            if (static_cast<int>(existing_cabin.size()) < max_slots) {
+                sqlite3_stmt* st_ins = nullptr;
+                const char*   q_ins =
+                    "INSERT INTO embeddings "
+                    "(resident_id, source, dim, vector, quality_score, cabin_id) "
+                    "VALUES (?, 'cabin', ?, ?, ?, ?);";
+                if (sqlite3_prepare_v2(db_, q_ins, -1, &st_ins, nullptr) == SQLITE_OK) {
+                    sqlite3_bind_int64(st_ins, 1, req.resident_id);
+                    sqlite3_bind_int(st_ins, 2, static_cast<int>(req.vector.size()));
+                    sqlite3_bind_blob(st_ins, 3, req.vector.data(),
+                                      static_cast<int>(req.vector.size() * sizeof(float)),
+                                      SQLITE_TRANSIENT);
+                    sqlite3_bind_double(st_ins, 4, static_cast<double>(req.quality_score));
+                    sqlite3_bind_int(st_ins, 5, req.cabin_id);
+                    if (sqlite3_step(st_ins) == SQLITE_DONE) {
+                        saved_eid = sqlite3_last_insert_rowid(db_);
+                    } else {
+                        LOG_ERROR("self_enroll", "insert cabin emb failed: %s", sqlite3_errmsg(db_));
+                    }
+                    sqlite3_finalize(st_ins);
+                }
+            } else if (!existing_cabin.empty() &&
+                       static_cast<double>(req.quality_score) >
+                           existing_cabin.front().second +
+                               static_cast<double>(req.replace_quality_margin)) {
+                const int64_t target_id = existing_cabin.front().first;
+                sqlite3_stmt* st_upd    = nullptr;
+                const char*   q_upd =
+                    "UPDATE embeddings SET dim=?, vector=?, quality_score=?, cabin_id=?, "
+                    "created_at=CURRENT_TIMESTAMP WHERE id=? AND resident_id=? AND source='cabin';";
+                if (sqlite3_prepare_v2(db_, q_upd, -1, &st_upd, nullptr) == SQLITE_OK) {
+                    sqlite3_bind_int(st_upd, 1, static_cast<int>(req.vector.size()));
+                    sqlite3_bind_blob(st_upd, 2, req.vector.data(),
+                                      static_cast<int>(req.vector.size() * sizeof(float)),
+                                      SQLITE_TRANSIENT);
+                    sqlite3_bind_double(st_upd, 3, static_cast<double>(req.quality_score));
+                    sqlite3_bind_int(st_upd, 4, req.cabin_id);
+                    sqlite3_bind_int64(st_upd, 5, target_id);
+                    sqlite3_bind_int64(st_upd, 6, req.resident_id);
+                    if (sqlite3_step(st_upd) == SQLITE_DONE && sqlite3_changes(db_) > 0) {
+                        saved_eid   = target_id;
+                        was_replace = true;
+                    } else {
+                        LOG_ERROR("self_enroll", "update cabin emb failed: %s", sqlite3_errmsg(db_));
+                    }
+                    sqlite3_finalize(st_upd);
+                }
+            }
+
+            if (saved_eid >= 0) {
+                LOG_INFO("self_enroll", "saved resident_id=%lld emb_id=%lld quality=%.3f replaced=%d",
+                         (long long)req.resident_id, (long long)saved_eid, req.quality_score,
+                         was_replace ? 1 : 0);
+                if (!req.cabin_faces_dir.empty() && !req.jpeg_bytes.empty()) {
+                    pending_portraits.push_back(PendingPortraitWrite{
+                        req.resident_id, saved_eid, req.cabin_faces_dir, req.jpeg_bytes});
+                }
+            }
         }
     }
-    exec_sql(db_, "COMMIT;");
+    const bool committed = exec_sql(db_, "COMMIT;");
 
     if (st_event) sqlite3_finalize(st_event);
     if (st_touch) sqlite3_finalize(st_touch);
+
+    if (committed) {
+        for (const auto& p : pending_portraits) {
+            const std::string sub = p.dir + "/" + std::to_string(p.resident_id);
+            if (!ensure_dir_recursive_0700(sub)) continue;
+            const std::string out_path = sub + "/emb_" + std::to_string(p.emb_id) + ".jpg";
+            write_bytes_atomic_0600(out_path, p.jpeg_bytes);
+        }
+    }
 }
 
 // --------------------------------------------------------------------------

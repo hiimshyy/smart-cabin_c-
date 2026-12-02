@@ -29,6 +29,14 @@ struct MatchTop2 {
     MatchResult runner_up;  // best distinct resident; resident_id=-1 if absent
 };
 
+struct SelfEnrollMatchStats {
+    int64_t best_resident_id = -1;
+    float   best_sim         = -1.0f;
+    float   runner_up_sim    = -1.0f; // -1 if fewer than 2 residents in DB
+    float   best_trusted_sim = -1.0f; // max sim to id_photo/admin vectors of best_resident_id
+    float   max_own_sim      = -1.0f; // max sim to all vectors of best_resident_id
+};
+
 class MatchEngine {
 public:
     MatchEngine() = default;
@@ -48,8 +56,9 @@ public:
     // Return best match over ALL stored vectors. If the winning cosine is
     // below `threshold`, resident_id stays -1 (unknown) but similarity still
     // reports the best score seen (useful for logging).
-    MatchResult match(const std::vector<float>& query, float threshold) const;
-    MatchTop2 match_top2(const std::vector<float>& query, float threshold) const;
+    MatchResult          match(const std::vector<float>& query, float threshold) const;
+    MatchTop2            match_top2(const std::vector<float>& query, float threshold) const;
+    SelfEnrollMatchStats evaluate_for_self_enroll(const std::vector<float>& query) const;
 
     int    dim()          const { return dim_; }
     size_t vector_count() const { return owner_.size(); }
@@ -58,6 +67,7 @@ public:
 
 private:
     int                  dim_ = 0;
-    std::vector<float>   flat_;    // vector_count * dim, contiguous
-    std::vector<int64_t> owner_;   // vector_count, resident_id per vector
+    std::vector<float>   flat_;       // vector_count * dim, contiguous
+    std::vector<int64_t> owner_;      // vector_count, resident_id per vector
+    std::vector<uint8_t> is_trusted_; // 1 for id_photo/admin, 0 for cabin
 };

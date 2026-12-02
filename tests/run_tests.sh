@@ -201,6 +201,21 @@ g++ -std=c++17 -Isrc \
     -o "$OUT/test_call_tracker" && "$OUT/test_call_tracker" || fail=1
 
 echo ""
+echo "== Face quality & portrait crop =="
+g++ -std=c++17 -Isrc $(pkg-config --cflags opencv4) \
+    tests/test_face_quality.cpp src/face_quality.cpp \
+    $(pkg-config --libs opencv4) \
+    -o "$OUT/test_face_quality" && "$OUT/test_face_quality" || fail=1
+
+echo ""
+echo "== Resident self-enrollment guardrails =="
+g++ -std=c++17 -Isrc \
+    tests/test_resident_self_enroll.cpp src/resident_self_enroll.cpp \
+    src/match_engine.cpp src/log/logger.cpp \
+    -lpthread \
+    -o "$OUT/test_resident_self_enroll" && "$OUT/test_resident_self_enroll" || fail=1
+
+echo ""
 echo "== Trip assembler =="
 g++ -std=c++17 -Isrc $(pkg-config --cflags opencv4) \
     tests/test_trip_assembler.cpp src/trip_assembler.cpp src/elevator_state.cpp \

@@ -110,6 +110,23 @@ int main() {
               "ambiguous best vs runner-up below 0.05 margin does not assign either visitor");
     }
 
+    // Quality-weighted centroid check: create visitor from two vectors at cos ~0.80 around [0,0,1,0]
+    // with higher weight on [0,0,1,0]; subsequent query at the exact weighted centroid must yield
+    // similarity ~1.0 (higher than either individual sample alone).
+    {
+        VisitorGallery g2(cfg);
+        auto           s_high = make_vec_sample(0.0f, 0.0f, 0.98f, 0.20f, 0.90f);
+        auto           s_low  = make_vec_sample(0.0f, 0.0f, 0.98f, -0.20f, 0.30f);
+        auto           c_res  = g2.resolve({s_high, s_low}, 8000, nullptr);
+        CHECK(c_res.resolved && c_res.created_new, "centroid visitor created");
+
+        // Weighted sum: 0.90*(0.98, 0.20) + 0.30*(0.98, -0.20) = (1.176, 0.12) -> ~ (0.9948, 0.1015).
+        auto q_centroid = make_vec_sample(0.0f, 0.0f, 1.176f, 0.12f, 0.85f);
+        auto m_res      = g2.resolve({q_centroid, q_centroid}, 9000, nullptr);
+        CHECK(m_res.resolved && !m_res.created_new && m_res.similarity > 0.999f,
+              "stored visitor vector is the quality-weighted normalized centroid");
+    }
+
     std::printf("\n[test_visitor_gallery] %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

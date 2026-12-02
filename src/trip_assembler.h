@@ -19,7 +19,7 @@ struct FaceSample {
     float                     quality           = 0.0f;
     std::int64_t              best_resident_id  = -1;
     float                     best_resident_sim = -1.0f;
-    std::vector<std::uint8_t> crop_bgr_112;
+    std::vector<std::uint8_t> crop_bgr_112; // BGR crop buffer (crop_w x crop_h x 3, up to 256x256)
     int                       crop_w       = 0;
     int                       crop_h       = 0;
     double                    timestamp_ms = 0.0;
@@ -96,8 +96,9 @@ public:
     void on_resident_confirmed(int track_id, std::int64_t resident_id, float similarity,
                                double now_ms);
 
-    // Caller can check this before cloning an aligned 112x112 face crop.
-    bool wants_crop_for_track(int track_id, float quality) const;
+    // Caller can check these before capturing a portrait crop or running opportunistic recog.
+    bool  wants_crop_for_track(int track_id, float quality) const;
+    float best_sample_quality_for_track(int track_id) const;
     void on_face_sample(int track_id, FaceSample sample, double now_ms);
 
     void on_car_calls_mask(std::uint16_t current_mask, bool valid);

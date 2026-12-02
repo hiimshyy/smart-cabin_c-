@@ -358,7 +358,7 @@ std::string TrafficLogWriter::maybe_save_face_jpeg(const PassengerTripRecord& tr
     const std::string out_path = sub_dir + "/" + trip.trip_key + ".jpg";
     cv::Mat           img(best->crop_h, best->crop_w, CV_8UC3,
                           const_cast<std::uint8_t*>(best->crop_bgr_112.data()));
-    std::vector<int>  params = {cv::IMWRITE_JPEG_QUALITY, 90};
+    std::vector<int>  params = {cv::IMWRITE_JPEG_QUALITY, 92};
     if (!cv::imwrite(out_path, img, params)) return {};
     ::chmod(out_path.c_str(), 0600);
     face_images_saved_.fetch_add(1);

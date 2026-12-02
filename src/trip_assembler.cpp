@@ -123,6 +123,28 @@ bool TripAssembler::wants_crop_for_track(int track_id, float quality) const {
     return true;
 }
 
+float TripAssembler::best_sample_quality_for_track(int track_id) const {
+    auto best_in = [](const std::vector<FaceSample>& list) {
+        float best = -1.0f;
+        for (const auto& s : list) {
+            if (s.quality > best) best = s.quality;
+        }
+        return best;
+    };
+    const auto oit = track_to_occupant_.find(track_id);
+    if (oit != track_to_occupant_.end()) {
+        const auto tit = open_trips_.find(oit->second);
+        if (tit != open_trips_.end()) {
+            return best_in(tit->second.record.face_samples);
+        }
+    }
+    const auto pit = pending_by_track_.find(track_id);
+    if (pit != pending_by_track_.end()) {
+        return best_in(pit->second.samples);
+    }
+    return -1.0f;
+}
+
 void TripAssembler::on_resident_confirmed(int track_id, std::int64_t resident_id, float similarity,
                                           double now_ms) {
     if (track_id < 0 || resident_id < 0) return;

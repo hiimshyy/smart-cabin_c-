@@ -36,6 +36,7 @@
 
 #include <opencv2/core.hpp>
 #include <opencv2/highgui.hpp>
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/videoio.hpp>
 
@@ -45,6 +46,7 @@
 #include "detection.h"
 #include "face_align.h"
 #include "face_db.h"
+#include "face_quality.h"
 #include "face_recog.h"
 #include "face_track_assoc.h"
 #include "interaction.h"
@@ -54,6 +56,7 @@
 #include "resident_catalog.h"
 #include "resident_db.h"
 #include "resident_reconcile.h"
+#include "resident_self_enroll.h"
 #include "scrfd_post.h"
 #include "yolo_post.h"
 
@@ -341,6 +344,8 @@ int main(int argc, char** argv) {
     std::atomic<std::uint64_t>            door_session{0};
     std::map<int64_t, Resident>           resident_by_id; // id -> metadata for overlay
     bool                                  use_resident_db = false;
+    ResidentSelfEnroller                  self_enroller;
+    std::string                           resident_cabin_faces_dir;
 
     if (cfg.recog_model_path) {
         recognizer = new FaceRecognizer(cfg.recog_model_path, cfg.recog_dim, cfg.recog_rgb);
@@ -356,6 +361,11 @@ int main(int argc, char** argv) {
 
         // Prefer the operational SQLite path when --resident-db is given.
         if (cfg.resident_db_path) {
+            const std::string db_str(cfg.resident_db_path);
+            const std::size_t slash = db_str.find_last_of('/');
+            resident_cabin_faces_dir =
+                (slash == std::string::npos ? std::string(".") : db_str.substr(0, slash)) +
+                "/resident_cabin_faces";
             if (!resident_db.open(cfg.resident_db_path)) {
                 LOG_ERROR("db", "failed to open resident DB %s", cfg.resident_db_path);
                 delete recognizer;
@@ -1313,16 +1323,90 @@ int main(int argc, char** argv) {
 
                 if (adaptive && !linked_track) continue;
 
+                // Opportunistic early re-sample for unknown tracks when a much sharper,
+                // frontal face appears (minimum 300 ms spacing so blurry frames cost zero NPU).
+                FaceQualityResult fq;
+                bool              fq_evaluated      = false;
+                bool              self_enroll_probe = false;
+                if (!need_recog && traffic_enabled && use_resident_db && linked_track &&
+                    linked_track->identity.resident_id < 0 &&
+                    (linked_track->identity.last_recognition_attempt_ms < 0.0 ||
+                     tracker_frame.timestamp_ms -
+                             linked_track->identity.last_recognition_attempt_ms >=
+                         300.0)) {
+                    fq           = evaluate_face_quality(frame, fd);
+                    fq_evaluated = true;
+                    const float best_q =
+                        trip_assembler->best_sample_quality_for_track(linked_track->id);
+                    if (fq.accepted && (best_q < 0.0f || fq.quality > best_q + 0.08f)) {
+                        need_recog          = true;
+                        face_labels[f].stat = 'r';
+                    }
+                } else if (!need_recog && use_resident_db && linked_track &&
+                           linked_track->identity.latched &&
+                           linked_track->identity.resident_id >= 0 &&
+                           self_enroller.can_probe_track(linked_track->id,
+                                                         linked_track->identity.resident_id,
+                                                         tracker_frame.timestamp_ms)) {
+                    fq           = evaluate_face_quality(frame, fd);
+                    fq_evaluated = true;
+                    if (fq.accepted && fq.quality >= self_enroller.config().min_quality) {
+                        self_enroll_probe = true;
+                        need_recog        = true;
+                        self_enroller.mark_track_probed(linked_track->id,
+                                                        tracker_frame.timestamp_ms);
+                    }
+                }
+
                 if (!need_recog) continue;
 
                 align_face_112(frame, fd.landmarks, aligned);
                 if (aligned.empty()) {
-                    face_labels[f].stat = 'A';
+                    if (!self_enroll_probe) face_labels[f].stat = 'A';
                     continue;
                 }
                 ++recog_runs;
                 if (!recognizer->extract(aligned, emb)) {
-                    face_labels[f].stat = 'E';
+                    if (!self_enroll_probe) face_labels[f].stat = 'E';
+                    continue;
+                }
+
+                auto maybe_self_enroll = [&](int64_t target_rid) {
+                    if (!use_resident_db || target_rid < 0 || match_engine.vector_count() == 0) {
+                        return;
+                    }
+                    if (!self_enroller.can_probe_resident(target_rid, tracker_frame.timestamp_ms)) {
+                        return;
+                    }
+                    if (!fq_evaluated) {
+                        fq           = evaluate_face_quality(frame, fd);
+                        fq_evaluated = true;
+                    }
+                    if (!fq.accepted || fq.quality < self_enroller.config().min_quality) {
+                        return;
+                    }
+                    const SelfEnrollMatchStats st = match_engine.evaluate_for_self_enroll(emb);
+                    if (!self_enroller.try_accept(target_rid, st, fq.quality,
+                                                  tracker_frame.timestamp_ms)) {
+                        return;
+                    }
+                    CabinEmbeddingRequest req;
+                    req.resident_id            = target_rid;
+                    req.cabin_id               = cfg.cabin_id;
+                    req.quality_score          = fq.quality;
+                    req.max_cabin_embeddings   = self_enroller.config().max_cabin_embeddings;
+                    req.replace_quality_margin = self_enroller.config().replace_quality_margin;
+                    req.vector                 = emb;
+                    req.cabin_faces_dir        = resident_cabin_faces_dir;
+                    cv::Mat        portrait    = extract_portrait_crop(frame, fd, 256);
+                    const cv::Mat& src_crop    = portrait.empty() ? aligned : portrait;
+                    std::vector<int> jpg_params = {cv::IMWRITE_JPEG_QUALITY, 92};
+                    cv::imencode(".jpg", src_crop, req.jpeg_bytes, jpg_params);
+                    resident_db.enqueue_cabin_embedding(std::move(req));
+                };
+
+                if (self_enroll_probe) {
+                    maybe_self_enroll(linked_track->identity.resident_id);
                     continue;
                 }
 
@@ -1389,30 +1473,42 @@ int main(int argc, char** argv) {
                                                          ? refreshed->identity.display_name
                                                          : "unknown";
                         face_labels[f].sim         = refreshed->identity.similarity;
+                        if (refreshed->identity.latched && rid >= 0 &&
+                            refreshed->identity.resident_id == rid) {
+                            maybe_self_enroll(rid);
+                        }
                     }
                     if (traffic_enabled && use_resident_db &&
                         (rid < 0 || cfg.traffic_save_faces == TrafficSaveFaces::All)) {
-                        FaceSample fs;
-                        fs.embedding = emb;
-                        fs.quality =
-                            fd.score * std::min(1.0f, std::max(0.0f, fd.x2 - fd.x1) / 80.0f);
-                        if (rid < 0) {
-                            fs.best_resident_id  = best_rid;
-                            fs.best_resident_sim = best_sim;
+                        if (!fq_evaluated) {
+                            fq           = evaluate_face_quality(frame, fd);
+                            fq_evaluated = true;
                         }
-                        if (trip_assembler->wants_crop_for_track(linked_track->id, fs.quality)) {
-                            fs.crop_w               = aligned.cols;
-                            fs.crop_h               = aligned.rows;
-                            const std::size_t bytes = aligned.total() * aligned.elemSize();
-                            if (aligned.isContinuous()) {
-                                fs.crop_bgr_112.assign(aligned.data, aligned.data + bytes);
-                            } else {
-                                cv::Mat cont = aligned.clone();
-                                fs.crop_bgr_112.assign(cont.data, cont.data + bytes);
+                        if (fq.accepted) {
+                            FaceSample fs;
+                            fs.embedding = emb;
+                            fs.quality   = fq.quality;
+                            if (rid < 0) {
+                                fs.best_resident_id  = best_rid;
+                                fs.best_resident_sim = best_sim;
                             }
+                            if (trip_assembler->wants_crop_for_track(linked_track->id,
+                                                                     fs.quality)) {
+                                cv::Mat        portrait = extract_portrait_crop(frame, fd, 256);
+                                const cv::Mat& src_crop = portrait.empty() ? aligned : portrait;
+                                fs.crop_w               = src_crop.cols;
+                                fs.crop_h               = src_crop.rows;
+                                const std::size_t bytes = src_crop.total() * src_crop.elemSize();
+                                if (src_crop.isContinuous()) {
+                                    fs.crop_bgr_112.assign(src_crop.data, src_crop.data + bytes);
+                                } else {
+                                    cv::Mat cont = src_crop.clone();
+                                    fs.crop_bgr_112.assign(cont.data, cont.data + bytes);
+                                }
+                            }
+                            trip_assembler->on_face_sample(linked_track->id, std::move(fs),
+                                                           tracker_frame.timestamp_ms);
                         }
-                        trip_assembler->on_face_sample(linked_track->id, std::move(fs),
-                                                       tracker_frame.timestamp_ms);
                     }
                 }
             }

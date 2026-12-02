@@ -118,15 +118,16 @@ VisitorResolveResult VisitorGallery::resolve(const std::vector<FaceSample>& samp
         return res;
     }
 
-    // 2. Recompute normalized centroid of kept samples and pick best quality sample.
+    // 2. Recompute quality-weighted normalized centroid of kept samples and track best quality.
     std::fill(centroid.begin(), centroid.end(), 0.0f);
     std::size_t best_sample_idx = 0;
     for (std::size_t i = 0; i < kept.size(); ++i) {
         if (kept[i].quality > kept[best_sample_idx].quality) {
             best_sample_idx = i;
         }
+        const float w = std::max(kept[i].quality, 0.05f);
         for (int d = 0; d < config_.dim; ++d) {
-            centroid[static_cast<std::size_t>(d)] += kept[i].vec[static_cast<std::size_t>(d)];
+            centroid[static_cast<std::size_t>(d)] += w * kept[i].vec[static_cast<std::size_t>(d)];
         }
     }
     if (!normalize_vec(centroid)) return res;
@@ -177,12 +178,12 @@ VisitorResolveResult VisitorGallery::resolve(const std::vector<FaceSample>& samp
         if (static_cast<int>(slots.size()) < config_.max_embeddings_per_visitor) {
             std::int64_t new_emb_id = next_synthetic_emb_id_++;
             if (db && db->is_open()) {
-                if (!db->record_visitor_observation(best_vid, seen_ms, &best_sample.vec,
+                if (!db->record_visitor_observation(best_vid, seen_ms, &centroid,
                                                     best_sample.quality, -1, new_emb_id)) {
                     return res;
                 }
             }
-            append_slot(best_vid, new_emb_id, best_sample.quality, best_sample.vec);
+            append_slot(best_vid, new_emb_id, best_sample.quality, centroid);
         } else {
             // Find lowest-quality embedding slot for this visitor.
             std::size_t min_pos = 0;
@@ -196,25 +197,25 @@ VisitorResolveResult VisitorGallery::resolve(const std::vector<FaceSample>& samp
             std::int64_t      emb_id         = emb_ids_[slot_idx];
             if (db && db->is_open()) {
                 if (!db->record_visitor_observation(best_vid, seen_ms,
-                                                    should_replace ? &best_sample.vec : nullptr,
+                                                    should_replace ? &centroid : nullptr,
                                                     best_sample.quality, emb_id, emb_id)) {
                     return res;
                 }
             }
             if (should_replace) {
                 float* dst = flat_.data() + slot_idx * static_cast<std::size_t>(config_.dim);
-                std::copy(best_sample.vec.begin(), best_sample.vec.end(), dst);
+                std::copy(centroid.begin(), centroid.end(), dst);
                 emb_qualities_[slot_idx] = best_sample.quality;
             }
         }
         return res;
     }
 
-    // Create new visitor
+    // Create new visitor using the quality-weighted trip centroid.
     std::int64_t new_vid = -1;
     std::int64_t new_eid = -1;
     if (db && db->is_open()) {
-        if (!db->create_visitor(seen_ms, best_sample.vec, best_sample.quality, new_vid, new_eid)) {
+        if (!db->create_visitor(seen_ms, centroid, best_sample.quality, new_vid, new_eid)) {
             return res;
         }
         next_synthetic_visitor_id_ = std::max(next_synthetic_visitor_id_, new_vid + 1);
@@ -223,7 +224,7 @@ VisitorResolveResult VisitorGallery::resolve(const std::vector<FaceSample>& samp
         new_vid = next_synthetic_visitor_id_++;
         new_eid = next_synthetic_emb_id_++;
     }
-    append_slot(new_vid, new_eid, best_sample.quality, best_sample.vec);
+    append_slot(new_vid, new_eid, best_sample.quality, centroid);
     res.resolved    = true;
     res.created_new = true;
     res.visitor_id  = new_vid;

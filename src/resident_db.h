@@ -60,6 +60,17 @@ struct MatchEvent {
     int         latency_ms     = 0;
 };
 
+struct CabinEmbeddingRequest {
+    int64_t              resident_id            = -1;
+    int                  cabin_id               = 1;
+    float                quality_score          = 0.0f;
+    int                  max_cabin_embeddings   = 5;
+    float                replace_quality_margin = 0.05f;
+    std::vector<float>   vector;          // L2-normalized embedding
+    std::vector<uint8_t> jpeg_bytes;      // optional pre-encoded 256x256 portrait JPEG
+    std::string          cabin_faces_dir; // e.g. db/resident_cabin_faces
+};
+
 // Raw one-to-one mapping of a `cabins` row (spec cabin-runtime-config). This is
 // the DB row as stored (camera_urls is the raw JSON string); resolution +
 // validation into effective runtime config happens in cabin_config.{h,cpp}.
@@ -170,6 +181,9 @@ public:
     void log_event(const MatchEvent& ev);
     // Queue "last_seen_at = now, match_count += 1" for a resident.
     void touch_resident(int64_t resident_id);
+    // Queue a self-supervised source='cabin' embedding (+ optional portrait JPEG)
+    // for bounded non-blocking persistence on the background writer thread.
+    void enqueue_cabin_embedding(CabinEmbeddingRequest req);
 
     // ---- Phase 2 write API (enroll_faces / add_person) ----------------
     // These run synchronously on the caller thread (enroll tools are offline).
@@ -218,9 +232,10 @@ public:
 private:
     // Background writer plumbing --------------------------------------
     struct WriteJob {
-        enum class Kind { Event, Touch } kind;
-        MatchEvent event;            // valid when kind == Event
-        int64_t    resident_id = -1; // valid when kind == Touch
+        enum class Kind { Event, Touch, CabinEmbedding } kind;
+        MatchEvent            event;            // valid when kind == Event
+        int64_t               resident_id = -1; // valid when kind == Touch
+        CabinEmbeddingRequest cabin_emb;        // valid when kind == CabinEmbedding
     };
     void writer_loop();
     void flush_jobs(std::vector<WriteJob>& jobs);

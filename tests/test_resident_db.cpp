@@ -239,6 +239,67 @@ int main(int argc, char** argv) {
         std::remove((v3_path + "-shm").c_str());
     }
 
+    // ---- Async self-enrolled cabin embeddings (cap=5, quality replacement, portrait file) ----
+    {
+        std::string se_path = "/tmp/test_resident_self_enroll_db.db";
+        std::string se_dir  = "/tmp/test_resident_cabin_faces";
+        std::remove(se_path.c_str());
+        std::remove((se_path + "-wal").c_str());
+        std::remove((se_path + "-shm").c_str());
+
+        ResidentDB sedb;
+        CHECK(sedb.open(se_path, schema, true), "open self-enroll test DB with writer");
+        int64_t rid = sedb.upsert_resident("Test Resident", 5, 0);
+        CHECK(rid > 0, "insert resident for self-enroll test");
+        CHECK(sedb.add_embedding(rid, "id_photo", std::vector<float>(4, 0.5f)),
+              "insert trusted id_photo embedding");
+
+        // Enqueue 6 cabin embeddings with max_cabin_embeddings=5:
+        // First 5 fill all 5 cabin slots (qualities 0.76..0.80); 6th (0.95) replaces lowest (0.76).
+        for (int i = 0; i < 6; ++i) {
+            CabinEmbeddingRequest req;
+            req.resident_id            = rid;
+            req.cabin_id               = 2;
+            req.quality_score          = (i < 5) ? (0.76f + 0.01f * i) : 0.95f;
+            req.max_cabin_embeddings   = 5;
+            req.replace_quality_margin = 0.05f;
+            req.vector                 = {1.0f, 0.0f, 0.0f, 0.0f};
+            req.jpeg_bytes             = {0xFF, 0xD8, 0xFF, 0xE0, static_cast<uint8_t>(i)};
+            req.cabin_faces_dir        = se_dir;
+            sedb.enqueue_cabin_embedding(std::move(req));
+        }
+        // A 7th low-quality sample (0.78 < 0.77 + 0.05) must NOT replace any slot.
+        {
+            CabinEmbeddingRequest req;
+            req.resident_id            = rid;
+            req.cabin_id               = 2;
+            req.quality_score          = 0.78f;
+            req.max_cabin_embeddings   = 5;
+            req.replace_quality_margin = 0.05f;
+            req.vector                 = {0.0f, 1.0f, 0.0f, 0.0f};
+            sedb.enqueue_cabin_embedding(std::move(req));
+        }
+        sedb.close(); // flushes async queue cleanly
+
+        CHECK(query_ll(se_path, "SELECT COUNT(*) FROM embeddings WHERE source='id_photo';") == 1,
+              "id_photo embedding untouched by cabin self-enroll");
+        CHECK(query_ll(se_path, "SELECT COUNT(*) FROM embeddings WHERE source='cabin';") == 5,
+              "cabin embeddings capped at 5 slots");
+        CHECK(query_ll(se_path,
+                       "SELECT COUNT(*) FROM embeddings WHERE source='cabin' AND quality_score > 0.90;") == 1,
+              "6th high-quality sample replaced lowest cabin slot");
+        int64_t any_eid = query_ll(se_path, "SELECT id FROM embeddings WHERE source='cabin' LIMIT 1;");
+        std::string jpg_path =
+            se_dir + "/" + std::to_string(rid) + "/emb_" + std::to_string(any_eid) + ".jpg";
+        std::FILE* fp = std::fopen(jpg_path.c_str(), "rb");
+        CHECK(fp != nullptr, "portrait JPEG written for cabin embedding");
+        if (fp) std::fclose(fp);
+
+        std::remove(se_path.c_str());
+        std::remove((se_path + "-wal").c_str());
+        std::remove((se_path + "-shm").c_str());
+    }
+
     std::printf("\n[test_resident_db] %d checks, %d failed\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
