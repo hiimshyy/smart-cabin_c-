@@ -91,14 +91,19 @@ def list_photos(
     ext_clean = (ext or "all").lower()
     kind_clean = (kind or "all").lower()
 
-    # Map visitor_id -> cluster_id and cluster metadata so gallery tiles show rich cluster pills.
+    # Map visitor_id -> cluster_id and linked_resident_id -> cluster_id for gallery cluster pills.
     vid_to_cid: Dict[int, int] = {}
     for cid, vids in store.get_all_cluster_members().items():
         for v in vids:
             vid_to_cid[v] = cid
-    cluster_info_map: Dict[int, Dict[str, Any]] = {
-        int(c["cluster_id"]): c for c in store.list_cluster_options()
-    }
+    cluster_info_map: Dict[int, Dict[str, Any]] = {}
+    rid_to_cid: Dict[int, int] = {}
+    for c in store.list_cluster_options():
+        cid_int = int(c["cluster_id"])
+        cluster_info_map[cid_int] = c
+        lrid = c.get("linked_resident_id")
+        if lrid is not None and int(lrid) not in rid_to_cid:
+            rid_to_cid[int(lrid)] = cid_int
 
     filtered: List[Dict[str, Any]] = []
     with open_readonly_sqlite(traffic_db_path) as conn:
@@ -169,7 +174,11 @@ def list_photos(
         fp = str(r["face_image"])
         m = img_metrics.get(fp)
         vid = int(r["visitor_id"]) if r.get("visitor_id") is not None else None
+        rid_val = int(r["resident_id"]) if r.get("resident_id") is not None else None
+        ikind_val = str(r["identity_kind"] or "unidentified")
         cid = vid_to_cid.get(vid) if vid is not None else None
+        if cid is None and ikind_val == "resident" and rid_val is not None:
+            cid = rid_to_cid.get(rid_val)
         cinfo = cluster_info_map.get(cid) if cid is not None else None
         items.append(
             {
@@ -239,6 +248,14 @@ def empty_trash(
     paths_to_unlink: set[str] = set()
 
     try:
+        trip_cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(passenger_trips);").fetchall()
+        }
+        clear_trip_sql = (
+            "UPDATE passenger_trips SET face_image = NULL, face_embedding = NULL WHERE trip_key = ?;"
+            if "face_embedding" in trip_cols
+            else "UPDATE passenger_trips SET face_image = NULL WHERE trip_key = ?;"
+        )
         with conn:
             for tk in trip_keys:
                 row = conn.execute(
@@ -250,10 +267,7 @@ def empty_trash(
                         candidate_vids.add(int(row["visitor_id"]))
                     if row["face_image"]:
                         paths_to_check.add(str(row["face_image"]))
-                cur = conn.execute(
-                    "UPDATE passenger_trips SET face_image = NULL WHERE trip_key = ?;",
-                    (tk,),
-                )
+                cur = conn.execute(clear_trip_sql, (tk,))
                 cleared_trips += int(cur.rowcount)
 
             for fp in paths_to_check:
@@ -568,6 +582,112 @@ def detach_trips_to_visitors(
         "keep_vids": sorted(keep_vids),
         "unidentified_trips": unidentified_trips,
         "reassigned_trips": reassigned_trips,
+    }
+
+
+def detach_resident_trips_to_visitors(
+    traffic_db_path: str | Path,
+    resident_id: int,
+    selected_trip_keys: Iterable[str],
+    fallback_target_vid: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Detach mis-recognized resident trips out of resident_id into visitor/unidentified rows.
+
+    - Trip WITH persisted face_embedding -> creates a new active visitor + visitor_embeddings row
+      and updates passenger_trips (identity_kind='visitor', resident_id=NULL, visitor_id=new_vid).
+    - Trip WITHOUT face_embedding:
+      * If fallback_target_vid is set (Move): reassigns directly to fallback_target_vid.
+      * Otherwise (Split): marks identity_kind='unidentified', resident_id=NULL, visitor_id=NULL.
+    """
+    keys = [str(k) for k in dict.fromkeys(selected_trip_keys) if k]
+    if not keys:
+        return {"created_vids": [], "reassigned_trips": [], "unidentified_trips": []}
+
+    created_vids: List[int] = []
+    reassigned_trips: List[str] = []
+    unidentified_trips: List[str] = []
+
+    conn = sqlite3.connect(str(Path(traffic_db_path).resolve()), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
+    try:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(passenger_trips);").fetchall()}
+        if "identity_kind" not in cols or "resident_id" not in cols:
+            return {"created_vids": [], "reassigned_trips": [], "unidentified_trips": []}
+        has_emb = "face_embedding" in cols
+        has_qual = "face_quality" in cols
+        sel_emb = "face_embedding" if has_emb else "NULL AS face_embedding"
+        sel_qual = "face_quality" if has_qual else "NULL AS face_quality"
+        touched_vids: set[int] = set()
+
+        with conn:
+            for tk in keys:
+                row = conn.execute(
+                    f"SELECT trip_key, identity_kind, resident_id, entered_at_ms, {sel_qual}, {sel_emb} "
+                    "FROM passenger_trips WHERE trip_key = ?;",
+                    (tk,),
+                ).fetchone()
+                if (
+                    row is None
+                    or str(row["identity_kind"] or "") != "resident"
+                    or row["resident_id"] is None
+                    or int(row["resident_id"]) != int(resident_id)
+                ):
+                    continue
+                ent_ms = int(row["entered_at_ms"] or 0)
+                emb_blob = row["face_embedding"]
+                if emb_blob is not None and len(emb_blob) > 0:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO visitors (first_seen_ms, last_seen_ms, trip_count, status)
+                        VALUES (?, ?, 1, 'active');
+                        """,
+                        (ent_ms, ent_ms),
+                    )
+                    new_vid = int(cur.lastrowid)
+                    q_val = float(row["face_quality"]) if row["face_quality"] is not None else 0.75
+                    conn.execute(
+                        """
+                        INSERT INTO visitor_embeddings (visitor_id, vector, quality, created_at_ms)
+                        VALUES (?, ?, ?, ?);
+                        """,
+                        (new_vid, emb_blob, q_val, ent_ms),
+                    )
+                    conn.execute(
+                        "UPDATE passenger_trips "
+                        "SET identity_kind = 'visitor', resident_id = NULL, visitor_id = ? "
+                        "WHERE trip_key = ?;",
+                        (new_vid, tk),
+                    )
+                    created_vids.append(new_vid)
+                    touched_vids.add(new_vid)
+                elif fallback_target_vid is not None:
+                    conn.execute(
+                        "UPDATE passenger_trips "
+                        "SET identity_kind = 'visitor', resident_id = NULL, visitor_id = ? "
+                        "WHERE trip_key = ?;",
+                        (int(fallback_target_vid), tk),
+                    )
+                    reassigned_trips.append(tk)
+                    touched_vids.add(int(fallback_target_vid))
+                else:
+                    conn.execute(
+                        "UPDATE passenger_trips "
+                        "SET identity_kind = 'unidentified', resident_id = NULL, visitor_id = NULL "
+                        "WHERE trip_key = ?;",
+                        (tk,),
+                    )
+                    unidentified_trips.append(tk)
+            for tv in sorted(touched_vids):
+                _recompute_visitor_trip_stats(conn, tv)
+    finally:
+        conn.close()
+
+    return {
+        "created_vids": sorted(created_vids),
+        "reassigned_trips": reassigned_trips,
+        "unidentified_trips": unidentified_trips,
     }
 
 

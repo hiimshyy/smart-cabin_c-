@@ -76,7 +76,9 @@ CREATE TABLE IF NOT EXISTS passenger_trips (
     face_image              TEXT,
     face_det_score          REAL,
     face_sharpness          REAL,
-    face_px                 INTEGER
+    face_px                 INTEGER,
+    face_quality            REAL,
+    face_embedding          BLOB
 );
 
 CREATE TABLE IF NOT EXISTS car_calls (

@@ -15,6 +15,8 @@
 - [x] **1.4** Nối API `POST /api/residents/sync-linked-cabin`, trả `resident_eval` trong `GET /api/benchmark` (`tools/people_ui/server.py`), thêm nút **Xem trước / Đồng bộ mẫu cabin** ở tab **Cư dân** và bảng **Resident Benchmark** ở tab **Benchmark FAR/FRR** (`index.html`, `app.js`).
 - [x] **1.5** Điều chỉnh `ResidentSelfEnrollConfig::min_trusted_sim` từ `0.55f` → `0.45f` trong `src/resident_self_enroll.h`.
 - [x] **1.6** Bổ sung unit test cho Phase 1 trong `tests/test_people_ui.py` (Impostor Guard chặn mẫu gần người lạ / cư dân khác, `dry_run`, batch sync, `resident_eval` benchmark — **14/14 PASS**).
+- [x] **1.7** Nâng cấp màn hình **Xem trước đồng bộ cabin** thành thẻ đối chiếu trực quan: đọc chỉ-đọc ảnh gốc `id_photo` từ `/home/orangepi/faces` qua `/id-faces/...` (`--id-faces-dir`), hiển thị 1 ảnh gốc dạng avatar ngay trong `div.resident-card-head` cạnh tên cư dân, gộp nút thành **"Xem trước & Đồng bộ mẫu cabin"**, có checkbox chọn/bỏ chọn từng ảnh, nút Thùng rác, mục thu gọn ảnh bị Impostor Guard chặn kèm lý do (chỉ xem), và nạp chọn lọc qua `selected_keys_by_resident` (**16/16 PASS**).
+- [x] **1.8** Gom thống nhất các chuyến đã nhận diện thành công (`identity_kind = 'resident'`) vào Tab *Mọi người* (`ensure_resident_clusters` tự tạo cụm `verified = 1` cho cư dân chưa có cụm và gộp ảnh vào cụm sẵn có, gắn nhãn `Tự nhận diện · sim`, liên kết cụm trên Tab *Kho ảnh*, bảo toàn khi recluster, và hỗ trợ Tách/Chuyển cụm để sửa ảnh nhận nhầm — **17/17 PASS**).
 
 ---
 
@@ -29,6 +31,7 @@
   - Dọn `recog_acc` khi track hết hạn hoặc cư dân bị hot-reload/invalidate.
 - [x] **2.4** Cập nhật `Makefile` (compile `src/track_recog_accumulator.cpp`) và viết unit test C++ `tests/test_track_recog_accumulator.cpp` (**15/15 PASS**), đăng ký vào `tests/run_tests.sh`.
 - [x] **2.5** Biên dịch `make -j4` sạch lỗi, chạy toàn bộ bộ test C++ (`tests/run_tests.sh`) và Python (`tests/test_people_ui.py` **14/14 PASS**).
+- [x] **2.6** Thu thập khung hình sắc nét nhất + lưu `face_quality`/`face_embedding` trên `passenger_trips` cho cả chuyến đã nhận diện là cư dân (`identity_kind = 'resident'`, chế độ `--traffic-save-faces all`), và nối vào `batch_promote_linked_residents` (qua Impostor Guard + Diversity Gate + loại ảnh trong Thùng rác) để mọi cư dân đều làm dày được tập mẫu cabin (C++ `test_traffic_log_writer` + Python `test_people_ui.py` **15/15 PASS**).
 
 ### Kết quả Dry-Run thực tế trước khi bật sản xuất (`2026-12-03`)
 - `batch_promote_linked_residents` trên 10 cư dân liên kết: đề xuất nạp **+14 mẫu cabin an toàn** (tổng `1 → 15` mẫu cabin), **Impostor Guard đã chặn 8 mẫu rủi ro gần người lạ**.

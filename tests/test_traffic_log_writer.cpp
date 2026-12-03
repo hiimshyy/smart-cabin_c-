@@ -216,17 +216,102 @@ void test_disk_guard_and_face_jpeg_permissions(const std::string& schema_path,
         sqlite3_stmt* qst = nullptr;
         if (sqlite3_prepare_v2(
                 raw_db,
-                "SELECT face_det_score, face_sharpness, face_px FROM passenger_trips "
+                "SELECT face_det_score, face_sharpness, face_px, face_quality, "
+                "length(face_embedding) FROM passenger_trips "
                 "WHERE trip_key='tr-okdisk';",
                 -1, &qst, nullptr) == SQLITE_OK &&
             sqlite3_step(qst) == SQLITE_ROW) {
             const double dscore = sqlite3_column_double(qst, 0);
             const double sharp  = sqlite3_column_double(qst, 1);
             const int    fpx    = sqlite3_column_int(qst, 2);
-            CHECK(dscore > 0.88 && dscore < 0.90 && sharp > 420.0 && fpx == 132,
-                  "face_det_score, face_sharpness, and face_px persisted to passenger_trips");
+            const double fqual  = sqlite3_column_double(qst, 3);
+            const int    ebytes = sqlite3_column_int(qst, 4);
+            CHECK(dscore > 0.88 && dscore < 0.90 && sharp > 420.0 && fpx == 132 &&
+                      fqual > 0.94 && ebytes == static_cast<int>(4 * sizeof(float)),
+                  "face_det_score, face_sharpness, face_px, face_quality, and face_embedding "
+                  "persisted to passenger_trips");
         } else {
             CHECK(false, "query face metadata from passenger_trips");
+        }
+        if (qst) sqlite3_finalize(qst);
+        sqlite3_close(raw_db);
+    }
+}
+
+void test_resident_trip_saves_png_and_embedding_when_save_all(const std::string& schema_path,
+                                                              const std::string& base_dir) {
+    const std::string db_path   = base_dir + "/resident_all.db";
+    const std::string faces_dir = base_dir + "/resident_faces";
+
+    TrafficLogWriterConfig cfg;
+    cfg.db_path         = db_path;
+    cfg.schema_sql_path = schema_path;
+    cfg.face_dir        = faces_dir;
+    cfg.save_faces      = TrafficSaveFaces::All;
+    cfg.visitor_reid    = true;
+    cfg.recog_dim       = 4;
+    cfg.free_space_fn   = [](const std::string&, std::uint64_t& free_bytes) {
+        free_bytes = 8000ULL * 1024ULL * 1024ULL;
+        return true;
+    };
+
+    TrafficLogWriter writer(cfg);
+    CHECK(writer.start(), "resident save-all writer starts");
+
+    TripAssemblerOutput out;
+    PassengerTripRecord tr;
+    tr.trip_key      = "tr-res-1";
+    tr.cabin_id      = 2;
+    tr.entered_at_ms = 9000.0;
+    tr.exited_at_ms  = 9500.0;
+    tr.identity_kind = "resident";
+    tr.resident_id   = 6;
+    tr.identity_sim  = 0.51f;
+    tr.confidence    = "high";
+
+    auto low_s = make_sample(4, 1.0f, 0.0f, 0.55f, true);
+    low_s.sharpness = 110.0f;
+    low_s.face_px   = 112;
+    auto hi_s = make_sample(4, 0.0f, 1.0f, 0.91f, true);
+    hi_s.det_score = 0.93f;
+    hi_s.sharpness = 340.0f;
+    hi_s.face_px   = 168;
+    tr.face_samples.push_back(std::move(low_s));
+    tr.face_samples.push_back(std::move(hi_s));
+
+    out.completed_trips.push_back(std::move(tr));
+    writer.enqueue_assembler_output(out);
+    writer.close();
+
+    sqlite3* raw_db = nullptr;
+    if (sqlite3_open(db_path.c_str(), &raw_db) == SQLITE_OK) {
+        sqlite3_stmt* qst = nullptr;
+        if (sqlite3_prepare_v2(
+                raw_db,
+                "SELECT identity_kind, resident_id, face_image, face_quality, face_sharpness, "
+                "face_px, face_embedding FROM passenger_trips WHERE trip_key='tr-res-1';",
+                -1, &qst, nullptr) == SQLITE_OK &&
+            sqlite3_step(qst) == SQLITE_ROW) {
+            const char*  kind_c = reinterpret_cast<const char*>(sqlite3_column_text(qst, 0));
+            const int    rid    = sqlite3_column_int(qst, 1);
+            const char*  img_c  = reinterpret_cast<const char*>(sqlite3_column_text(qst, 2));
+            const double fqual  = sqlite3_column_double(qst, 3);
+            const double sharp  = sqlite3_column_double(qst, 4);
+            const int    fpx    = sqlite3_column_int(qst, 5);
+            const void*  blob   = sqlite3_column_blob(qst, 6);
+            const int    ebytes = sqlite3_column_bytes(qst, 6);
+            std::string  img    = img_c ? img_c : "";
+            float        v1     = 0.0f;
+            if (blob && ebytes == static_cast<int>(4 * sizeof(float))) {
+                const float* fv = reinterpret_cast<const float*>(blob);
+                v1              = fv[1];
+            }
+            CHECK(kind_c && std::string(kind_c) == "resident" && rid == 6 && !img.empty() &&
+                      img.size() > 4 && img.substr(img.size() - 4) == ".png" && fqual > 0.90 &&
+                      sharp > 339.0 && fpx == 168 && v1 > 0.99f,
+                  "resident trip saves sharpest PNG, quality, and matching embedding blob");
+        } else {
+            CHECK(false, "query resident trip face_embedding row");
         }
         if (qst) sqlite3_finalize(qst);
         sqlite3_close(raw_db);
@@ -243,6 +328,7 @@ int main(int argc, char** argv) {
 
     test_queue_overflow_and_flush_on_close(schema_path, base_dir);
     test_disk_guard_and_face_jpeg_permissions(schema_path, base_dir);
+    test_resident_trip_saves_png_and_embedding_when_save_all(schema_path, base_dir);
 
     const std::string rm_cmd = "rm -rf '" + base_dir + "'";
     std::system(rm_cmd.c_str());

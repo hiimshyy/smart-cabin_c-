@@ -346,6 +346,7 @@ int main(int argc, char** argv) {
     std::map<int64_t, Resident>           resident_by_id; // id -> metadata for overlay
     bool                                  use_resident_db = false;
     ResidentSelfEnroller                  self_enroller;
+    std::map<int, double>                 resident_sample_probe_ms;
     TrackRecogConfig                      track_recog_cfg;
     track_recog_cfg.match_margin          = cfg.match_margin;
     track_recog_cfg.min_confirm_hits      = cfg.min_confirm_hits;
@@ -1341,11 +1342,11 @@ int main(int argc, char** argv) {
                     need_recog          = true;
                     face_labels[f].stat = 'r';
                 } else if (!need_recog && traffic_enabled && use_resident_db && linked_track &&
-                    linked_track->identity.resident_id < 0 &&
-                    (linked_track->identity.last_recognition_attempt_ms < 0.0 ||
-                     tracker_frame.timestamp_ms -
-                             linked_track->identity.last_recognition_attempt_ms >=
-                         300.0)) {
+                           linked_track->identity.resident_id < 0 &&
+                           (linked_track->identity.last_recognition_attempt_ms < 0.0 ||
+                            tracker_frame.timestamp_ms -
+                                    linked_track->identity.last_recognition_attempt_ms >=
+                                300.0)) {
                     fq           = evaluate_face_quality(frame, fd);
                     fq_evaluated = true;
                     const float best_q =
@@ -1356,17 +1357,50 @@ int main(int argc, char** argv) {
                     }
                 } else if (!need_recog && use_resident_db && linked_track &&
                            linked_track->identity.latched &&
-                           linked_track->identity.resident_id >= 0 &&
-                           self_enroller.can_probe_track(linked_track->id,
-                                                         linked_track->identity.resident_id,
-                                                         tracker_frame.timestamp_ms)) {
-                    fq           = evaluate_face_quality(frame, fd);
-                    fq_evaluated = true;
-                    if (fq.accepted && fq.quality >= self_enroller.config().min_quality) {
-                        self_enroll_probe = true;
-                        need_recog        = true;
-                        self_enroller.mark_track_probed(linked_track->id,
-                                                        tracker_frame.timestamp_ms);
+                           linked_track->identity.resident_id >= 0) {
+                    const bool can_self_enroll = self_enroller.can_probe_track(
+                        linked_track->id, linked_track->identity.resident_id,
+                        tracker_frame.timestamp_ms);
+                    bool can_resident_sample = false;
+                    if (traffic_enabled && cfg.traffic_save_faces == TrafficSaveFaces::All) {
+                        const auto pit = resident_sample_probe_ms.find(linked_track->id);
+                        can_resident_sample =
+                            (pit == resident_sample_probe_ms.end()) ||
+                            (tracker_frame.timestamp_ms - pit->second >= 400.0);
+                    }
+                    if (can_self_enroll || can_resident_sample) {
+                        fq           = evaluate_face_quality(frame, fd);
+                        fq_evaluated = true;
+                        const bool trigger_self_enroll =
+                            can_self_enroll && fq.accepted &&
+                            fq.quality >= self_enroller.config().min_quality;
+                        bool trigger_resident_sample = false;
+                        if (can_resident_sample && fq.accepted) {
+                            const float best_q =
+                                trip_assembler->best_sample_quality_for_track(linked_track->id);
+                            trigger_resident_sample =
+                                (best_q < 0.0f || fq.quality > best_q + 0.08f);
+                        }
+                        if (trigger_self_enroll || trigger_resident_sample) {
+                            self_enroll_probe = true;
+                            need_recog        = true;
+                            if (trigger_self_enroll) {
+                                self_enroller.mark_track_probed(linked_track->id,
+                                                                tracker_frame.timestamp_ms);
+                            }
+                            if (trigger_resident_sample) {
+                                resident_sample_probe_ms[linked_track->id] =
+                                    tracker_frame.timestamp_ms;
+                                if (resident_sample_probe_ms.size() > 128) {
+                                    auto oldest = resident_sample_probe_ms.begin();
+                                    for (auto it = resident_sample_probe_ms.begin();
+                                         it != resident_sample_probe_ms.end(); ++it) {
+                                        if (it->second < oldest->second) oldest = it;
+                                    }
+                                    resident_sample_probe_ms.erase(oldest);
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -1417,8 +1451,46 @@ int main(int argc, char** argv) {
                     resident_db.enqueue_cabin_embedding(std::move(req));
                 };
 
+                auto record_traffic_face_sample = [&](int64_t matched_rid, int64_t best_cand_rid,
+                                                      float best_cand_sim) {
+                    if (!linked_track || !traffic_enabled || !use_resident_db) return;
+                    if (matched_rid >= 0 && cfg.traffic_save_faces != TrafficSaveFaces::All) return;
+                    if (!fq_evaluated) {
+                        fq           = evaluate_face_quality(frame, fd);
+                        fq_evaluated = true;
+                    }
+                    if (!fq.accepted) return;
+                    FaceSample fs;
+                    fs.embedding = emb;
+                    fs.quality   = fq.quality;
+                    fs.det_score = fd.score;
+                    fs.sharpness = fq.sharpness;
+                    fs.face_px   = static_cast<int>(std::lround(fq.min_dim_px));
+                    if (matched_rid < 0) {
+                        fs.best_resident_id  = best_cand_rid;
+                        fs.best_resident_sim = best_cand_sim;
+                    }
+                    if (trip_assembler->wants_crop_for_track(linked_track->id, fs.quality)) {
+                        cv::Mat        portrait = extract_portrait_crop(frame, fd, 512, 2.0f);
+                        const cv::Mat& src_crop = portrait.empty() ? aligned : portrait;
+                        fs.crop_w               = src_crop.cols;
+                        fs.crop_h               = src_crop.rows;
+                        const std::size_t bytes = src_crop.total() * src_crop.elemSize();
+                        if (src_crop.isContinuous()) {
+                            fs.crop_bgr_112.assign(src_crop.data, src_crop.data + bytes);
+                        } else {
+                            cv::Mat cont = src_crop.clone();
+                            fs.crop_bgr_112.assign(cont.data, cont.data + bytes);
+                        }
+                    }
+                    trip_assembler->on_face_sample(linked_track->id, std::move(fs),
+                                                   tracker_frame.timestamp_ms);
+                };
+
                 if (self_enroll_probe) {
-                    maybe_self_enroll(linked_track->identity.resident_id);
+                    const int64_t latched_rid = linked_track->identity.resident_id;
+                    maybe_self_enroll(latched_rid);
+                    record_traffic_face_sample(latched_rid, -1, -1.0f);
                     continue;
                 }
 
@@ -1534,41 +1606,7 @@ int main(int argc, char** argv) {
                             maybe_self_enroll(rid);
                         }
                     }
-                    if (traffic_enabled && use_resident_db &&
-                        (rid < 0 || cfg.traffic_save_faces == TrafficSaveFaces::All)) {
-                        if (!fq_evaluated) {
-                            fq           = evaluate_face_quality(frame, fd);
-                            fq_evaluated = true;
-                        }
-                        if (fq.accepted) {
-                            FaceSample fs;
-                            fs.embedding = emb;
-                            fs.quality   = fq.quality;
-                            fs.det_score = fd.score;
-                            fs.sharpness = fq.sharpness;
-                            fs.face_px   = static_cast<int>(std::lround(fq.min_dim_px));
-                            if (rid < 0) {
-                                fs.best_resident_id  = best_rid;
-                                fs.best_resident_sim = best_sim;
-                            }
-                            if (trip_assembler->wants_crop_for_track(linked_track->id,
-                                                                     fs.quality)) {
-                                cv::Mat portrait = extract_portrait_crop(frame, fd, 512, 2.0f);
-                                const cv::Mat& src_crop = portrait.empty() ? aligned : portrait;
-                                fs.crop_w               = src_crop.cols;
-                                fs.crop_h               = src_crop.rows;
-                                const std::size_t bytes = src_crop.total() * src_crop.elemSize();
-                                if (src_crop.isContinuous()) {
-                                    fs.crop_bgr_112.assign(src_crop.data, src_crop.data + bytes);
-                                } else {
-                                    cv::Mat cont = src_crop.clone();
-                                    fs.crop_bgr_112.assign(cont.data, cont.data + bytes);
-                                }
-                            }
-                            trip_assembler->on_face_sample(linked_track->id, std::move(fs),
-                                                           tracker_frame.timestamp_ms);
-                        }
-                    }
+                    record_traffic_face_sample(rid, best_rid, best_sim);
                 }
             }
             t_recog_total = now_ms() - r0;

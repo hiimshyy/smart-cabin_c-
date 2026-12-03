@@ -224,6 +224,8 @@ bool TrafficDB::open(const std::string& db_path, const std::string& schema_sql_p
         "ALTER TABLE passenger_trips ADD COLUMN face_det_score REAL;",
         "ALTER TABLE passenger_trips ADD COLUMN face_sharpness REAL;",
         "ALTER TABLE passenger_trips ADD COLUMN face_px INTEGER;",
+        "ALTER TABLE passenger_trips ADD COLUMN face_quality REAL;",
+        "ALTER TABLE passenger_trips ADD COLUMN face_embedding BLOB;",
     };
     for (const char* stmt : kTripMetaAlters) {
         std::string alter_err;
@@ -407,8 +409,8 @@ bool TrafficDB::insert_batch(const TrafficWriteBatch& batch, std::string* error_
             "suggested_resident_sim, called_floor, call_state, call_register_confirmed, "
             "car_calls_mask, rides, boarded_stop_key, alighted_stop_key, hall_call_key, "
             "car_call_key, confidence, flags, face_image, face_det_score, face_sharpness, "
-            "face_px) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);";
+            "face_px, face_quality, face_embedding) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);";
         if (sqlite3_prepare_v2(db_, sql, -1, st.put(), nullptr) != SQLITE_OK) {
             return fail_tx(sqlite3_errmsg(db_));
         }
@@ -443,6 +445,14 @@ bool TrafficDB::insert_batch(const TrafficWriteBatch& batch, std::string* error_
             bind_opt_float_nonneg(st.get(), 25, t.face_det_score);
             bind_opt_float_nonneg(st.get(), 26, t.face_sharpness);
             bind_opt_int(st.get(), 27, t.face_px, t.face_px > 0);
+            bind_opt_float_nonneg(st.get(), 28, t.face_quality);
+            if (!t.face_embedding.empty()) {
+                sqlite3_bind_blob(st.get(), 29, t.face_embedding.data(),
+                                  static_cast<int>(t.face_embedding.size() * sizeof(float)),
+                                  SQLITE_TRANSIENT);
+            } else {
+                sqlite3_bind_null(st.get(), 29);
+            }
             if (sqlite3_step(st.get()) != SQLITE_DONE) return fail_tx(sqlite3_errmsg(db_));
         }
     }

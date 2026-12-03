@@ -270,6 +270,164 @@ def load_active_visitors(
     return valid
 
 
+def load_resident_trips_by_resident(
+    traffic_db_path: str | Path,
+    trashed_trip_keys: Optional[Iterable[str]] = None,
+) -> Dict[int, List[Dict[str, Any]]]:
+    """Load non-trashed recognized resident trips with saved face_image grouped by resident_id."""
+    if not traffic_db_path or not os.path.isfile(str(traffic_db_path)):
+        return {}
+    trashed = {str(k) for k in (trashed_trip_keys or ())}
+    by_res: Dict[int, List[Dict[str, Any]]] = {}
+    with open_readonly_sqlite(traffic_db_path) as conn:
+        cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(passenger_trips);").fetchall()
+        }
+        if "identity_kind" not in cols or "resident_id" not in cols:
+            return {}
+        sel_det = "face_det_score" if "face_det_score" in cols else "NULL AS face_det_score"
+        sel_shp = "face_sharpness" if "face_sharpness" in cols else "NULL AS face_sharpness"
+        sel_fpx = "face_px" if "face_px" in cols else "NULL AS face_px"
+        sel_qual = "face_quality" if "face_quality" in cols else "NULL AS face_quality"
+        sel_sim = "identity_sim" if "identity_sim" in cols else "NULL AS identity_sim"
+        for row in conn.execute(
+            f"""
+            SELECT trip_key, resident_id, entered_at_ms, exited_at_ms,
+                   floor_in, floor_out, {sel_sim}, face_image,
+                   {sel_det}, {sel_shp}, {sel_fpx}, {sel_qual}
+            FROM passenger_trips
+            WHERE identity_kind = 'resident'
+              AND resident_id IS NOT NULL
+              AND face_image IS NOT NULL AND face_image != ''
+            ORDER BY entered_at_ms DESC, trip_key DESC;
+            """
+        ):
+            tk = str(row["trip_key"] or "")
+            if not tk or tk in trashed:
+                continue
+            rid = int(row["resident_id"])
+            by_res.setdefault(rid, []).append(dict(row))
+    return by_res
+
+
+def ensure_resident_clusters(
+    traffic_db_path: str | Path,
+    resident_db_path: str | Path,
+    store: PeopleStore,
+) -> Dict[int, List[Dict[str, Any]]]:
+    """Ensure every resident with saved resident-trip photos has a cluster in PeopleStore.
+
+    - If a resident already has a linked cluster, keeps that cluster_id intact.
+    - If a resident has no cluster yet (e.g. always recognized directly as resident),
+      creates a verified=1 person linked to that resident and a cluster row (member_count=0).
+    - Removes stale resident-only clusters (member_count=0) whose resident photos were all
+      trashed/detached.
+    """
+    trashed_keys = store.get_trashed_trip_keys()
+    trashed_imgs = {
+        str(t["face_image"]) for t in store.get_trashed_photos() if t.get("face_image")
+    }
+    res_trips = load_resident_trips_by_resident(traffic_db_path, trashed_trip_keys=trashed_keys)
+
+    residents, _, _ = load_active_residents(resident_db_path) if resident_db_path else ([], None, [])
+    res_by_id = {int(r["id"]): r for r in residents}
+    people_map = store.get_people()
+    opts = store.list_cluster_options()
+    clusters_by_pid: Dict[int, Dict[str, Any]] = {}
+    for o in opts:
+        pid = o.get("person_id")
+        if pid is not None and int(pid) not in clusters_by_pid:
+            clusters_by_pid[int(pid)] = o
+
+    # Clean up stale 0-member resident-only clusters that no longer have any resident photos.
+    for o in opts:
+        if int(o.get("member_count") or 0) != 0:
+            continue
+        lrid = o.get("linked_resident_id")
+        if lrid is None or int(lrid) not in res_trips:
+            store.delete_cluster(int(o["cluster_id"]))
+            pid = o.get("person_id")
+            if pid is not None:
+                clusters_by_pid.pop(int(pid), None)
+
+    if not res_trips:
+        return {}
+
+    changed = False
+    for rid, trips in sorted(res_trips.items()):
+        if not trips:
+            continue
+        existing_person = store.find_person_by_resident_id(rid)
+        if existing_person is not None:
+            pid = int(existing_person["id"])
+        else:
+            if res_by_id and rid not in res_by_id:
+                continue
+            rname = res_by_id[rid]["name"] if rid in res_by_id else f"Cư dân #{rid}"
+            pid = store.create_or_update_person(
+                person_id=None,
+                display_name=rname,
+                linked_resident_id=rid,
+                verified=True,
+            )
+            people_map = store.get_people()
+            changed = True
+
+        existing_cluster = clusters_by_pid.get(pid)
+        if existing_cluster is None or int(existing_cluster.get("member_count") or 0) == 0:
+            cid = (
+                int(existing_cluster["cluster_id"])
+                if existing_cluster is not None
+                else store.next_cluster_id()
+            )
+            best_trip = max(
+                trips,
+                key=lambda t: (
+                    float(t.get("face_quality") if t.get("face_quality") is not None else 0.0),
+                    float(t.get("face_sharpness") if t.get("face_sharpness") is not None else 0.0),
+                    int(t.get("entered_at_ms") or 0),
+                ),
+            )
+            cover_img = str(best_trip.get("face_image") or "")
+            pinfo = people_map.get(pid)
+            if pinfo:
+                ov_cover = str(pinfo.get("cover_image_override") or "")
+                if ov_cover and os.path.isfile(ov_cover) and ov_cover not in trashed_imgs:
+                    cover_img = ov_cover
+            first_ms = min(int(t.get("entered_at_ms") or 0) for t in trips)
+            last_ms = max(int(t.get("entered_at_ms") or 0) for t in trips)
+            cov_q = (
+                float(best_trip["face_quality"])
+                if best_trip.get("face_quality") is not None
+                else 0.8
+            )
+            row = {
+                "cluster_id": cid,
+                "person_id": pid,
+                "member_count": 0,
+                "trip_count": len(trips),
+                "avg_sim": 1.0,
+                "cover_visitor_id": None,
+                "cover_image": cover_img,
+                "cover_quality": round(cov_q, 4),
+                "top_floor_out": _mode_floor(trips, "floor_out"),
+                "top_floor_in": _mode_floor(trips, "floor_in"),
+                "first_seen_ms": first_ms,
+                "last_seen_ms": last_ms,
+            }
+            need_write = existing_cluster is None or (
+                int(existing_cluster.get("trip_count") or 0) != row["trip_count"]
+                or str(existing_cluster.get("cover_image") or "") != row["cover_image"]
+            )
+            if need_write:
+                store.upsert_cluster_snapshot(cid, row, [])
+                changed = True
+
+    if changed:
+        store.sync_cluster_meta_counts()
+    return res_trips
+
+
 def load_active_residents(
     resident_db_path: str | Path, dim: int = 512
 ) -> Tuple[List[Dict[str, Any]], np.ndarray, List[int]]:

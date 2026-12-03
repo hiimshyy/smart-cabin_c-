@@ -338,6 +338,13 @@ std::string TrafficLogWriter::maybe_save_face_jpeg(PassengerTripRecord& trip) {
         if (best_meta->det_score >= 0.0f) trip.face_det_score = best_meta->det_score;
         if (best_meta->sharpness >= 0.0f) trip.face_sharpness = best_meta->sharpness;
         if (best_meta->face_px > 0) trip.face_px = best_meta->face_px;
+        if (best_meta->quality >= 0.0f) trip.face_quality = best_meta->quality;
+        if (!best_meta->embedding.empty() &&
+            (config_.save_faces == TrafficSaveFaces::All ||
+             (config_.save_faces == TrafficSaveFaces::Visitors &&
+              trip.identity_kind != "resident"))) {
+            trip.face_embedding = best_meta->embedding;
+        }
     }
 
     if (config_.save_faces == TrafficSaveFaces::Off || !allow_face_saves_ ||
@@ -360,6 +367,8 @@ std::string TrafficLogWriter::maybe_save_face_jpeg(PassengerTripRecord& trip) {
     if (best->det_score >= 0.0f) trip.face_det_score = best->det_score;
     if (best->sharpness >= 0.0f) trip.face_sharpness = best->sharpness;
     if (best->face_px > 0) trip.face_px = best->face_px;
+    if (best->quality >= 0.0f) trip.face_quality = best->quality;
+    if (!best->embedding.empty()) trip.face_embedding = best->embedding;
 
     const std::size_t expected_bytes =
         static_cast<std::size_t>(best->crop_w) * static_cast<std::size_t>(best->crop_h) * 3u;

@@ -46,8 +46,13 @@ Luồng lọc ứng viên cho cư dân `R`:
 - Quét tất cả bản ghi `people` có `verified = 1 AND linked_resident_id IS NOT NULL` trong `db/people_labels.db`.
 - Lấy toàn bộ `visitor_id` hiện thuộc cụm của người đó (kết hợp `visitor_overrides` và `cluster_members`).
 - Chạy `promote_visitors_to_resident(..., max_add=max_per_resident, max_total_cabin=max_total_cabin, diversity_max_sim=0.82, impostor_guard=True, dry_run=dry_run)` dùng chung `visitors` & `stranger_mat` đã nạp 1 lần để tốc độ < 100ms.
-- Endpoint mới `POST /api/residents/sync-linked-cabin`: nhận `{dry_run, max_per_resident, max_total_cabin, max_other_resident_sim, max_stranger_sim}`.
-- Trên tab **Cư dân (`residents.db`)**: thêm 2 nút **`Xem trước đồng bộ cabin`** (`dry_run: true`) và **`Đồng bộ mẫu cabin (Impostor Guard)`** (`dry_run: false`) kèm hộp hiển thị kết quả từng cư dân.
+- Endpoint mới `POST /api/residents/sync-linked-cabin`: nhận `{dry_run, max_per_resident, max_total_cabin, max_other_resident_sim, max_stranger_sim, selected_keys_by_resident?}`.
+- Trên tab **Cư dân (`residents.db`)**:
+  - Đọc chỉ-đọc ảnh đăng ký gốc `id_photo` từ `/home/orangepi/faces` (theo cấu trúc `floor_*/<ext_id>/` của `face_core.js`, cấu hình được qua `--id-faces-dir`, phục vụ an toàn qua `/id-faces/...` chặn path traversal và file ngoài ảnh) để hiển thị trên từng thẻ cư dân và làm chuẩn đối chiếu.
+  - Màn hình **Xem trước đồng bộ cabin** hiển thị **thẻ đối chiếu trực quan từng cư dân**: bên trái là ảnh `id_photo` gốc + ảnh `cabin` hiện có; bên phải là lưới ảnh ứng viên sắp thêm (kèm nguồn `Cụm visitor` / `Lượt cư dân`, điểm `Q`, `khớp`), có checkbox chọn/bỏ chọn từng ảnh, nút **Thùng rác** cho ảnh lỗi, mục thu gọn **"Ảnh bị Impostor Guard chặn (N)"** chỉ xem kèm lý do chặn cụ thể, và nút **"Xác nhận nạp X ảnh đã chọn"** gửi `selected_keys_by_resident` (backend vẫn chạy lại đầy đủ Impostor Guard + Diversity Gate trước khi ghi).
+- **Gom thống nhất ảnh lượt nhận diện cư dân (`identity_kind = 'resident'`) vào Tab *Mọi người***:
+  - `ensure_resident_clusters()` ([clustering.py](file:///home/orangepi/face_recog_app/tools/people_ui/clustering.py)) tự động đồng bộ mỗi khi mở/làm mới Tab *Mọi người*, *Kho ảnh*, *Nạp khách mới* hoặc *Phân cụm lại*: cư dân chưa có cụm (như `#6`, `#10`) tự được tạo cụm `verified = 1` gắn sẵn `linked_resident_id`; cư dân đã có cụm (như `#14`, `#16`) được gộp thẳng toàn bộ ảnh lượt `resident` (có nhãn `Tự nhận diện · sim`) vào chung 1 cụm.
+  - Hỗ trợ đầy đủ đặt Cover, Cắt ảnh, Thùng rác, và **Tách cụm / Chuyển cụm** (`detach_resident_trips_to_visitors` trong [photo_ops.py](file:///home/orangepi/face_recog_app/tools/people_ui/photo_ops.py)) để sửa ngay nếu app C++ nhận diện nhầm người lạ thành cư dân.
 
 ### 2.3. Resident Identification Benchmark trong `tools/people_ui/benchmark.py`
 - Thêm hàm `compute_resident_id_benchmark(traffic_db_path, resident_db_path, store, thresholds=..., margin=0.06)`:
@@ -99,8 +104,14 @@ Phương thức chính:
   - Khi `resident_db` hot-reload xóa/sửa cư dân (`invalidate_residents`): đồng thời gọi `recog_acc.reset_track(tid)` cho các track bị ảnh hưởng.
 - Thêm cờ CLI `--match-margin <float>` (mặc định `0.06f`) và `--min-confirm-hits <int>` (mặc định `2`) trong `AppConfig` (`src/app_config.h/.cpp`) để dễ tinh chỉnh trong tuần giám sát mà không cần biên dịch lại.
 
-### 3.3. Cập nhật `ResidentSelfEnrollConfig`
+### 3.3. Cập nhật `ResidentSelfEnrollConfig` & Thu thập Ảnh/Embedding Chuyến Cư dân (`2026-12-03`)
 - Hạ `min_trusted_sim` từ `0.55f` xuống `0.45f` trong [resident_self_enroll.h](file:///home/orangepi/face_recog_app/src/resident_self_enroll.h#L10) để cư dân sau khi đã được xác nhận 2-hit + multi-frame fusion có thể tự tích lũy thêm các góc PNG 512px mới.
+- **Thu thập khung hình sắc nét nhất & lưu `face_embedding` cho cả chuyến cư dân (`identity_kind = 'resident'`)**:
+  - Trước đây: khi cư dân đã `latched`, vòng lặp chính ngừng lấy mẫu khung nét hơn (nên nhiều chuyến không có ảnh hoặc dính khung mờ lúc mới bước vào cửa), và `TrafficLogWriter` vứt bỏ vector `embedding` của chuyến `resident` sau khi lưu PNG — khiến nút **Đồng bộ mẫu cabin** không thấy được các ảnh `Cư dân #...` trong Tab *Kho ảnh* (đặc biệt với cư dân hay được nhận diện thẳng, không tạo cụm visitor).
+  - Cải tiến:
+    1. Trong [main.cpp](file:///home/orangepi/face_recog_app/src/main.cpp): khi `traffic_save_faces == All`, các track cư dân đã `latched` vẫn được kiểm tra chất lượng CPU định kỳ mỗi `400 ms` và chỉ trích NPU thêm khi xuất hiện khung nét hơn (`fq.quality > best_q + 0.08f`, hoặc chuyến chưa có mẫu nào), đồng thời nạp cả cho `TripAssembler` (lấy PNG 512px sắc nét nhất) lẫn `maybe_self_enroll`.
+    2. Trong [traffic_schema.sql](file:///home/orangepi/face_recog_app/db/traffic_schema.sql), [trip_assembler.h](file:///home/orangepi/face_recog_app/src/trip_assembler.h), [traffic_db.cpp](file:///home/orangepi/face_recog_app/src/traffic_db.cpp), [traffic_log_writer.cpp](file:///home/orangepi/face_recog_app/src/traffic_log_writer.cpp): thêm cột `face_quality REAL` và `face_embedding BLOB` (forward-migration idempotent trên `passenger_trips`) lưu đúng vector 512-d ứng với ảnh PNG đã lưu.
+    3. Trong [resident_store.py](file:///home/orangepi/face_recog_app/tools/people_ui/resident_store.py) & [photo_ops.py](file:///home/orangepi/face_recog_app/tools/people_ui/photo_ops.py): `batch_promote_linked_residents` gộp thêm ứng viên từ các chuyến `identity_kind = 'resident'` chưa bị xóa thùng rác có `face_embedding` + `face_image` (`identity_sim >= 0.42`), vẫn đi qua đủ Diversity Gate + Impostor Guard + trần cabin; khi xóa vĩnh viễn ảnh trong thùng rác cũng xóa sạch `face_embedding = NULL`.
 
 ---
 

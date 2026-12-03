@@ -383,11 +383,14 @@ class TestPeopleHttpApi(unittest.TestCase):
         self.traffic_sha = _sha256(self.paths["traffic_db"])
         self.resident_sha = _sha256(self.paths["resident_db"])
 
+        self.id_faces_dir = Path(self.tmp.name) / "id_faces"
+        self.id_faces_dir.mkdir(parents=True, exist_ok=True)
         self.ctx = PeopleAppContext(
             traffic_db=self.paths["traffic_db"],
             resident_db=self.paths["resident_db"],
             labels_db=self.paths["labels_db"],
             faces_dir=self.paths["faces_dir"],
+            id_faces_dir=self.id_faces_dir,
             auth_user="admin",
             auth_password="secret-password",
             initial_threshold=0.48,
@@ -746,21 +749,27 @@ class TestPeopleHttpApi(unittest.TestCase):
             body={"visitor_ids": [3, 4], "target_cluster_id": cid_a2},
         )
         self.assertEqual(code, 200)
-        self.assertEqual(json.loads(raw)["recluster"]["cluster_count"], 3)
+        # 3 visitor clusters ({1,2,3,4}, {5,6}, {7}) + 1 auto-created resident cluster (res 10)
+        self.assertEqual(json.loads(raw)["recluster"]["cluster_count"], 4)
         code, raw, _ = self._req("/api/clusters?min_trips=1")
         merged_cluster = max(json.loads(raw)["items"], key=lambda c: c["member_count"])
         self.assertEqual(merged_cluster["member_count"], 4)
         self.assertEqual(merged_cluster["trip_count"], 8)  # 5 + 3
 
-        # Also move singleton {7} into that merged cluster -> 2 clusters total ({1,2,3,4,7} and {5,6}).
-        cid_7 = next(c["cluster_id"] for c in json.loads(raw)["items"] if c["trip_count"] == 1)
+        # Also move singleton {7} into that merged cluster -> 3 clusters total
+        # ({1,2,3,4,7}, {5,6}, and resident #10's cluster).
+        cid_7 = next(
+            c["cluster_id"]
+            for c in json.loads(raw)["items"]
+            if c["trip_count"] == 1 and c["member_count"] == 1
+        )
         code, raw, _ = self._req(
             f"/api/clusters/{cid_7}/move",
             method="POST",
             body={"visitor_ids": [7], "target_cluster_id": merged_cluster["cluster_id"]},
         )
         self.assertEqual(code, 200)
-        self.assertEqual(json.loads(raw)["recluster"]["cluster_count"], 2)
+        self.assertEqual(json.loads(raw)["recluster"]["cluster_count"], 3)
 
         # 5. Lossless PNG crop + validation of tiny crop rejection
         code, raw, _ = self._req(
@@ -1420,6 +1429,383 @@ class TestPeopleHttpApi(unittest.TestCase):
         self.assertGreaterEqual(reval["cabin_embeddings"], 1)
         self.assertTrue(len(reval["rows_current"]) > 0)
 
+        self.resident_sha = _sha256(self.paths["resident_db"])
+
+    def test_sync_cabin_includes_resident_trip_embeddings_with_guards(self) -> None:
+        # Resident 20 has NO linked cluster in Tab Moi nguoi, only recognized resident trips
+        # in passenger_trips with persisted face_embedding + PNG portrait.
+        e2 = np.zeros(512, dtype=np.float32)
+        e2[2] = 1.0
+        # Distinct cabin angle for Resident 20 (cos ~0.70 with e2, orthogonal to Resident 10 / strangers).
+        e2_cabin = np.zeros(512, dtype=np.float32)
+        e2_cabin[2] = 0.70
+        e2_cabin[40] = float(np.sqrt(1.0 - 0.70**2))
+        # Risky resident trip vector too close to Resident 10 (e0) -> MUST be blocked by Impostor Guard.
+        e_risky = np.zeros(512, dtype=np.float32)
+        e_risky[0] = 0.65
+        e_risky[2] = float(np.sqrt(1.0 - 0.65**2))
+
+        with sqlite3.connect(self.paths["resident_db"]) as conn:
+            conn.execute(
+                "INSERT INTO residents (id, name, home_floor, secondary_floor, role, active) "
+                "VALUES (20, 'Resident Gamma', 8, -1, 'resident', 1);"
+            )
+            conn.execute(
+                "INSERT INTO embeddings (resident_id, source, dim, vector) "
+                "VALUES (20, 'id_photo', 512, ?);",
+                (e2.tobytes(),),
+            )
+
+        day_dir = Path(self.paths["faces_dir"]) / "2026-12-03"
+        day_dir.mkdir(parents=True, exist_ok=True)
+        good_png = day_dir / "res20-good.png"
+        risky_png = day_dir / "res20-risky.png"
+        lowsim_png = day_dir / "res20-lowsim.png"
+        trashed_png = day_dir / "res20-trash.png"
+        for p in (good_png, risky_png, lowsim_png, trashed_png):
+            p.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+        with sqlite3.connect(self.paths["traffic_db"]) as conn:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(passenger_trips);").fetchall()}
+            if "face_quality" not in cols:
+                conn.execute("ALTER TABLE passenger_trips ADD COLUMN face_quality REAL;")
+            if "face_embedding" not in cols:
+                conn.execute("ALTER TABLE passenger_trips ADD COLUMN face_embedding BLOB;")
+            base_ms = 1796270000000
+            conn.execute(
+                "INSERT INTO passenger_trips (trip_key, entered_at_ms, identity_kind, "
+                "resident_id, identity_sim, face_image, face_quality, face_embedding) "
+                "VALUES ('tr-res20-good', ?, 'resident', 20, 0.52, ?, 0.88, ?);",
+                (base_ms, str(good_png), e2_cabin.tobytes()),
+            )
+            conn.execute(
+                "INSERT INTO passenger_trips (trip_key, entered_at_ms, identity_kind, "
+                "resident_id, identity_sim, face_image, face_quality, face_embedding) "
+                "VALUES ('tr-res20-risky', ?, 'resident', 20, 0.55, ?, 0.90, ?);",
+                (base_ms + 1000, str(risky_png), e_risky.tobytes()),
+            )
+            conn.execute(
+                "INSERT INTO passenger_trips (trip_key, entered_at_ms, identity_kind, "
+                "resident_id, identity_sim, face_image, face_quality, face_embedding) "
+                "VALUES ('tr-res20-lowsim', ?, 'resident', 20, 0.35, ?, 0.95, ?);",
+                (base_ms + 2000, str(lowsim_png), e2_cabin.tobytes()),
+            )
+            conn.execute(
+                "INSERT INTO passenger_trips (trip_key, entered_at_ms, identity_kind, "
+                "resident_id, identity_sim, face_image, face_quality, face_embedding) "
+                "VALUES ('tr-res20-trash', ?, 'resident', 20, 0.60, ?, 0.96, ?);",
+                (base_ms + 3000, str(trashed_png), e2_cabin.tobytes()),
+            )
+
+        # Trash 'tr-res20-trash' -> MUST NOT be promoted.
+        code, _, _ = self._req(
+            "/api/photos/trash", method="POST", body={"trip_keys": ["tr-res20-trash"]}
+        )
+        self.assertEqual(code, 200)
+
+        # Sync cabin -> Resident 20 gets ONLY tr-res20-good (+1); tr-res20-risky blocked by Impostor Guard;
+        # tr-res20-lowsim skipped (<0.42); tr-res20-trash skipped (trashed).
+        code, raw, _ = self._req(
+            "/api/residents/sync-linked-cabin",
+            method="POST",
+            body={"dry_run": False, "max_per_resident": 6},
+        )
+        self.assertEqual(code, 200)
+        res = json.loads(raw)
+        self.assertEqual(res["residents_processed"], 1)
+        self.assertEqual(res["added"], 1)
+        self.assertEqual(res["added_from_resident_trips"], 1)
+        self.assertEqual(res["skipped_impostor_resident"], 1)
+        item20 = res["items"][0]
+        self.assertEqual(item20["resident_id"], 20)
+        self.assertEqual(item20["selected_trip_keys"], ["tr-res20-good"])
+
+        # Permanently emptying Trash also clears face_embedding on passenger_trips.
+        code, _, _ = self._req("/api/photos/empty-trash", method="POST", body={})
+        self.assertEqual(code, 200)
+        with sqlite3.connect(self.paths["traffic_db"]) as conn:
+            row = conn.execute(
+                "SELECT face_image, face_embedding FROM passenger_trips WHERE trip_key = 'tr-res20-trash';"
+            ).fetchone()
+            self.assertIsNone(row[0])
+            self.assertIsNone(row[1])
+
+        self.traffic_sha = _sha256(self.paths["traffic_db"])
+        self.resident_sha = _sha256(self.paths["resident_db"])
+
+    def test_visual_sync_preview_id_photos_and_selective_apply(self) -> None:
+        # 1. Seed id_photo files under face_core layout (floor_8/RES_20/photo.jpg) + a non-image secret.txt.
+        e2 = np.zeros(512, dtype=np.float32)
+        e2[2] = 1.0
+        e2_a = np.zeros(512, dtype=np.float32)
+        e2_a[2] = 0.70
+        e2_a[41] = float(np.sqrt(1.0 - 0.70**2))
+        e2_b = np.zeros(512, dtype=np.float32)
+        e2_b[2] = 0.68
+        e2_b[42] = float(np.sqrt(1.0 - 0.68**2))
+        e_blocked = np.zeros(512, dtype=np.float32)
+        e_blocked[0] = 0.60  # close to Resident 10 -> Impostor Guard MUST block
+        e_blocked[2] = float(np.sqrt(1.0 - 0.60**2))
+
+        with sqlite3.connect(self.paths["resident_db"]) as conn:
+            conn.execute(
+                "INSERT INTO residents (id, name, home_floor, secondary_floor, role, ext_id, active) "
+                "VALUES (20, 'Resident Visual', 8, -1, 'resident', 'RES_20', 1);"
+            )
+            conn.execute(
+                "INSERT INTO embeddings (resident_id, source, dim, vector) "
+                "VALUES (20, 'id_photo', 512, ?);",
+                (e2.tobytes(),),
+            )
+
+        id_folder = self.id_faces_dir / "floor_8" / "RES_20"
+        id_folder.mkdir(parents=True, exist_ok=True)
+        (id_folder / "id_front.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 16)
+        (id_folder / "secret.txt").write_text("do not serve", encoding="utf-8")
+
+        # 2. Verify /api/residents/detail exposes id_photo_urls, /id-faces serves JPEG, blocks .txt and traversal.
+        code, raw, _ = self._req("/api/residents/detail")
+        self.assertEqual(code, 200)
+        res20 = next(r for r in json.loads(raw)["items"] if r["id"] == 20)
+        self.assertEqual(res20["id_photo_urls"], ["/id-faces/floor_8/RES_20/id_front.jpg"])
+
+        code, img_raw, _ = self._req("/id-faces/floor_8/RES_20/id_front.jpg")
+        self.assertEqual(code, 200)
+        self.assertTrue(img_raw.startswith(b"\xff\xd8\xff"))
+        code, _, _ = self._req("/id-faces/floor_8/RES_20/secret.txt")
+        self.assertEqual(code, 403)
+        code, _, _ = self._req("/id-faces/..%2Fresidents.db")
+        self.assertEqual(code, 403)
+
+        # 3. Seed 2 safe resident trips + 1 Impostor-Guard-blocked resident trip for Resident 20.
+        day_dir = Path(self.paths["faces_dir"]) / "2026-12-03"
+        day_dir.mkdir(parents=True, exist_ok=True)
+        p_a = day_dir / "vis-a.png"
+        p_b = day_dir / "vis-b.png"
+        p_blk = day_dir / "vis-blk.png"
+        for p in (p_a, p_b, p_blk):
+            p.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+        with sqlite3.connect(self.paths["traffic_db"]) as conn:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(passenger_trips);").fetchall()}
+            if "face_quality" not in cols:
+                conn.execute("ALTER TABLE passenger_trips ADD COLUMN face_quality REAL;")
+            if "face_embedding" not in cols:
+                conn.execute("ALTER TABLE passenger_trips ADD COLUMN face_embedding BLOB;")
+            base_ms = 1796280000000
+            conn.execute(
+                "INSERT INTO passenger_trips (trip_key, entered_at_ms, identity_kind, "
+                "resident_id, identity_sim, face_image, face_quality, face_embedding) "
+                "VALUES ('tr-vis-a', ?, 'resident', 20, 0.54, ?, 0.92, ?);",
+                (base_ms, str(p_a), e2_a.tobytes()),
+            )
+            conn.execute(
+                "INSERT INTO passenger_trips (trip_key, entered_at_ms, identity_kind, "
+                "resident_id, identity_sim, face_image, face_quality, face_embedding) "
+                "VALUES ('tr-vis-b', ?, 'resident', 20, 0.51, ?, 0.86, ?);",
+                (base_ms + 1000, str(p_b), e2_b.tobytes()),
+            )
+            conn.execute(
+                "INSERT INTO passenger_trips (trip_key, entered_at_ms, identity_kind, "
+                "resident_id, identity_sim, face_image, face_quality, face_embedding) "
+                "VALUES ('tr-vis-blk', ?, 'resident', 20, 0.50, ?, 0.95, ?);",
+                (base_ms + 2000, str(p_blk), e_blocked.tobytes()),
+            )
+
+        # 4. Dry-run preview returns visual URLs, candidate_keys, and blocked conflict info.
+        code, raw, _ = self._req(
+            "/api/residents/sync-linked-cabin",
+            method="POST",
+            body={"dry_run": True, "max_per_resident": 6},
+        )
+        self.assertEqual(code, 200)
+        dry = json.loads(raw)
+        self.assertEqual(dry["added"], 2)
+        it20 = dry["items"][0]
+        self.assertEqual(it20["resident_name"], "Resident Visual")
+        self.assertEqual(it20["id_photo_urls"], ["/id-faces/floor_8/RES_20/id_front.jpg"])
+        sel_keys = [c["candidate_key"] for c in it20["selected_candidates"]]
+        self.assertEqual(sel_keys, ["t:tr-vis-a", "t:tr-vis-b"])
+        self.assertTrue(all(c["image_url"].startswith("/faces/") for c in it20["selected_candidates"]))
+        self.assertEqual(len(it20["blocked_candidates"]), 1)
+        blk = it20["blocked_candidates"][0]
+        self.assertEqual(blk["candidate_key"], "t:tr-vis-blk")
+        self.assertEqual(blk["reason"], "other_resident")
+        self.assertEqual(blk["conflict_id"], 10)
+        self.assertTrue(blk["image_url"].startswith("/faces/"))
+
+        # 5. Selective apply: select ONLY tr-vis-b (unchecking tr-vis-a) AND try smuggling tr-vis-blk.
+        # Only tr-vis-b must be added; tr-vis-blk MUST remain blocked by Impostor Guard!
+        code, raw, _ = self._req(
+            "/api/residents/sync-linked-cabin",
+            method="POST",
+            body={
+                "dry_run": False,
+                "max_per_resident": 6,
+                "selected_keys_by_resident": {"20": ["t:tr-vis-b", "t:tr-vis-blk"]},
+            },
+        )
+        self.assertEqual(code, 200)
+        applied = json.loads(raw)
+        self.assertEqual(applied["added"], 1)
+        self.assertEqual(applied["skipped_impostor_resident"], 1)
+        self.assertEqual(applied["items"][0]["selected_trip_keys"], ["tr-vis-b"])
+
+        self.traffic_sha = _sha256(self.paths["traffic_db"])
+        self.resident_sha = _sha256(self.paths["resident_db"])
+
+    def test_resident_trip_clusters_unify_preserve_recluster_split_and_move(self) -> None:
+        # 1. Link cluster {1,2} to existing Resident 10, and add Resident 20 (NO visitor cluster).
+        e2 = np.zeros(512, dtype=np.float32)
+        e2[2] = 1.0
+        e_wrong = np.zeros(512, dtype=np.float32)
+        e_wrong[77] = 1.0
+        with sqlite3.connect(self.paths["resident_db"]) as conn:
+            conn.execute(
+                "INSERT INTO residents (id, name, home_floor, secondary_floor, role, active) "
+                "VALUES (20, 'Resident Direct', 9, -1, 'resident', 1);"
+            )
+            conn.execute(
+                "INSERT INTO embeddings (resident_id, source, dim, vector) "
+                "VALUES (20, 'id_photo', 512, ?);",
+                (e2.tobytes(),),
+            )
+
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        clusters = json.loads(raw)["items"]
+        cid_10 = next(c["cluster_id"] for c in clusters if c["trip_count"] == 5)
+        cid_34 = next(c["cluster_id"] for c in clusters if c["trip_count"] == 3)
+        code, _, _ = self._req(
+            f"/api/clusters/{cid_10}/label",
+            method="POST",
+            body={"display_name": "Alpha", "linked_resident_id": 10, "verified": True},
+        )
+        self.assertEqual(code, 200)
+
+        day_dir = Path(self.paths["faces_dir"]) / "2026-12-03"
+        day_dir.mkdir(parents=True, exist_ok=True)
+        p_r20_1 = day_dir / "r20-1.png"
+        p_r20_2 = day_dir / "r20-2.png"
+        p_r10_1 = day_dir / "r10-1.png"
+        for p in (p_r20_1, p_r20_2, p_r10_1):
+            p.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+        with sqlite3.connect(self.paths["traffic_db"]) as conn:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(passenger_trips);").fetchall()}
+            if "face_quality" not in cols:
+                conn.execute("ALTER TABLE passenger_trips ADD COLUMN face_quality REAL;")
+            if "face_embedding" not in cols:
+                conn.execute("ALTER TABLE passenger_trips ADD COLUMN face_embedding BLOB;")
+            base_ms = 1796290000000
+            # Resident 20: 1 older photo without embedding + 1 new photo WITH embedding.
+            conn.execute(
+                "INSERT INTO passenger_trips (trip_key, entered_at_ms, identity_kind, "
+                "resident_id, identity_sim, floor_in, floor_out, face_image) "
+                "VALUES ('tr-r20-old', ?, 'resident', 20, 0.53, 9, 1, ?);",
+                (base_ms, str(p_r20_1)),
+            )
+            conn.execute(
+                "INSERT INTO passenger_trips (trip_key, entered_at_ms, identity_kind, "
+                "resident_id, identity_sim, floor_in, floor_out, face_image, face_quality, face_embedding) "
+                "VALUES ('tr-r20-emb', ?, 'resident', 20, 0.46, 5, 1, ?, 0.89, ?);",
+                (base_ms + 1000, str(p_r20_2), e_wrong.tobytes()),
+            )
+            # Resident 10 (already has cluster cid_10): 1 older resident photo without embedding.
+            conn.execute(
+                "INSERT INTO passenger_trips (trip_key, entered_at_ms, identity_kind, "
+                "resident_id, identity_sim, floor_in, floor_out, face_image) "
+                "VALUES ('tr-r10-res', ?, 'resident', 10, 0.58, 1, 5, ?);",
+                (base_ms + 2000, str(p_r10_1)),
+            )
+
+        # 2. GET /api/clusters auto-creates verified=1 cluster for Resident 20 and unifies Resident 10.
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        self.assertEqual(code, 200)
+        items = json.loads(raw)["items"]
+        res20_clusters = [c for c in items if c.get("linked_resident_id") == 20]
+        res10_clusters = [c for c in items if c.get("linked_resident_id") == 10]
+        self.assertEqual(len(res20_clusters), 1)
+        self.assertEqual(len(res10_clusters), 1)
+        c20 = res20_clusters[0]
+        cid_20 = c20["cluster_id"]
+        self.assertEqual(c20["verified"], 1)
+        self.assertEqual(c20["display_name"], "Resident Direct")
+        self.assertEqual(c20["trip_count"], 2)
+        self.assertEqual(res10_clusters[0]["cluster_id"], cid_10)
+        self.assertEqual(res10_clusters[0]["trip_count"], 6)  # 5 visitor + 1 resident
+
+        # 3. Detail modal includes is_resident_trip photos, and Tab Kho anh links cluster_id!
+        code, raw, _ = self._req(f"/api/clusters/{cid_20}")
+        self.assertEqual(code, 200)
+        d20 = json.loads(raw)
+        self.assertEqual({p["trip_key"] for p in d20["photos"]}, {"tr-r20-old", "tr-r20-emb"})
+        self.assertTrue(all(p["is_resident_trip"] for p in d20["photos"]))
+
+        code, raw, _ = self._req("/api/photos?kind=resident")
+        self.assertEqual(code, 200)
+        gal_map = {p["trip_key"]: p for p in json.loads(raw)["items"]}
+        self.assertEqual(gal_map["tr-r20-old"]["cluster_id"], cid_20)
+        self.assertEqual(gal_map["tr-r10-res"]["cluster_id"], cid_10)
+
+        # Set-cover works on resident trip photo.
+        code, _, _ = self._req(
+            f"/api/clusters/{cid_20}/set-cover",
+            method="POST",
+            body={"trip_key": "tr-r20-old"},
+        )
+        self.assertEqual(code, 200)
+
+        # 4. Recluster preserves Resident 20's resident-only verified cluster.
+        code, _, _ = self._req("/api/recluster", method="POST", body={})
+        self.assertEqual(code, 200)
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        items_after = json.loads(raw)["items"]
+        c20_after = next(c for c in items_after if c.get("linked_resident_id") == 20)
+        cid_20 = c20_after["cluster_id"]
+        self.assertEqual(c20_after["verified"], 1)
+        self.assertEqual(c20_after["trip_count"], 2)
+
+        # 5. Split mis-recognized resident trip WITH embedding (tr-r20-emb) -> creates new visitor cluster!
+        code, raw, _ = self._req(
+            f"/api/clusters/{cid_20}/split",
+            method="POST",
+            body={"trip_keys": ["tr-r20-emb"]},
+        )
+        self.assertEqual(code, 200)
+        sp = json.loads(raw)
+        self.assertEqual(sp["stay_cluster_id"], cid_20)
+        self.assertIsNotNone(sp["new_cluster_id"])
+        code, raw, _ = self._req(f"/api/clusters/{cid_20}")
+        self.assertEqual([p["trip_key"] for p in json.loads(raw)["photos"]], ["tr-r20-old"])
+
+        # 6. Move mis-recognized resident trip WITHOUT embedding (tr-r10-res) into cid_34!
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        all_now = json.loads(raw)["items"]
+        cid_10_now = next(c["cluster_id"] for c in all_now if c.get("linked_resident_id") == 10)
+        cid_34_now = next(
+            c["cluster_id"]
+            for c in all_now
+            if c.get("linked_resident_id") is None and c["trip_count"] == 3
+        )
+        code, raw, _ = self._req(
+            f"/api/clusters/{cid_10_now}/move",
+            method="POST",
+            body={"trip_keys": ["tr-r10-res"], "target_cluster_id": cid_34_now},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["reassigned_trips"], 1)
+        code, raw, _ = self._req(f"/api/clusters/{cid_34_now}")
+        self.assertIn("tr-r10-res", [p["trip_key"] for p in json.loads(raw)["photos"]])
+        with sqlite3.connect(self.paths["traffic_db"]) as conn:
+            row = conn.execute(
+                "SELECT identity_kind, resident_id, visitor_id FROM passenger_trips "
+                "WHERE trip_key = 'tr-r10-res';"
+            ).fetchone()
+            self.assertEqual(row[0], "visitor")
+            self.assertIsNone(row[1])
+            self.assertIsNotNone(row[2])
+
+        self.traffic_sha = _sha256(self.paths["traffic_db"])
         self.resident_sha = _sha256(self.paths["resident_db"])
 
 

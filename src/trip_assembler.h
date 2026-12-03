@@ -64,6 +64,8 @@ struct PassengerTripRecord {
     float                   face_det_score = -1.0f;
     float                   face_sharpness = -1.0f;
     int                     face_px        = 0;
+    float                   face_quality   = -1.0f;
+    std::vector<float>      face_embedding;
     std::vector<FaceSample> face_samples;
 };
 

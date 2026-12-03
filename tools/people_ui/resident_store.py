@@ -9,10 +9,12 @@ Strictly scoped:
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sqlite3
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import quote
 
 import numpy as np
 
@@ -22,6 +24,112 @@ from .clustering import (
     load_active_visitors,
     open_readonly_sqlite,
 )
+
+_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+
+def _safe_folder_token(raw: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]", "_", str(raw or "").strip())
+
+
+def _safe_floor_token(raw: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]", "", str(raw or "").strip())
+
+
+def _to_face_url(face_image: Optional[str], faces_dir: Optional[str | Path]) -> Optional[str]:
+    if not face_image or not faces_dir:
+        return None
+    raw = Path(face_image)
+    root = Path(faces_dir).resolve()
+    try:
+        candidate = raw.resolve() if raw.is_absolute() else (root / raw).resolve()
+        rel = candidate.relative_to(root)
+        return "/faces/" + quote(rel.as_posix(), safe="/")
+    except (ValueError, OSError):
+        return None
+
+
+def find_resident_id_photo_urls(
+    id_faces_dir: Optional[str | Path],
+    ext_id: str,
+    home_floor_label: str = "",
+    max_photos: int = 6,
+) -> List[str]:
+    """Discover read-only registered id_photo URLs under id_faces_dir (face_core layout)."""
+    if not id_faces_dir or not ext_id:
+        return []
+    root = Path(id_faces_dir).resolve()
+    if not root.is_dir():
+        return []
+    safe_ext = _safe_folder_token(ext_id)
+    if not safe_ext:
+        return []
+
+    candidate_dirs: List[Path] = []
+    seen_dirs: set[Path] = set()
+
+    def _add_dir(d: Path) -> None:
+        try:
+            rd = d.resolve()
+            rd.relative_to(root)
+        except (ValueError, OSError):
+            return
+        if rd.is_dir() and rd not in seen_dirs:
+            seen_dirs.add(rd)
+            candidate_dirs.append(rd)
+
+    safe_fl = _safe_floor_token(home_floor_label)
+    if safe_fl and safe_fl != "-":
+        _add_dir(root / f"floor_{safe_fl}" / safe_ext)
+    try:
+        for entry in sorted(root.iterdir()):
+            if entry.is_dir() and entry.name.startswith("floor_"):
+                _add_dir(entry / safe_ext)
+    except OSError:
+        pass
+    _add_dir(root / safe_ext)
+
+    urls: List[str] = []
+    seen_files: set[Path] = set()
+    for d in candidate_dirs:
+        try:
+            files = sorted(d.iterdir())
+        except OSError:
+            continue
+        for f in files:
+            if len(urls) >= max_photos:
+                return urls
+            if f.suffix.lower() not in _IMAGE_EXTS:
+                continue
+            try:
+                rf = f.resolve()
+                if not rf.is_file() or rf in seen_files:
+                    continue
+                rel = rf.relative_to(root)
+            except (ValueError, OSError):
+                continue
+            seen_files.add(rf)
+            urls.append("/id-faces/" + quote(rel.as_posix(), safe="/"))
+    return urls
+
+
+def _candidate_key_and_trip(cand: Dict[str, Any]) -> Tuple[str, str, Optional[int], Optional[str]]:
+    if cand.get("source_kind") == "resident_trip":
+        tk = str(cand.get("trip_key") or "")
+        return (f"t:{tk}", "resident_trip", None, tk or None)
+    vid = int(cand["visitor_id"])
+    cover_img = cand.get("cover_image")
+    cover_tk: Optional[str] = None
+    for t in cand.get("trips") or []:
+        if cover_img and t.get("face_image") == cover_img:
+            cover_tk = str(t.get("trip_key") or "") or None
+            break
+    if cover_tk is None:
+        for t in cand.get("trips") or []:
+            if t.get("face_image"):
+                cover_tk = str(t.get("trip_key") or "") or None
+                break
+    return (f"v:{vid}", "visitor_cluster", vid, cover_tk)
 
 
 def _connect_rw(resident_db_path: str | Path) -> sqlite3.Connection:
@@ -50,8 +158,9 @@ def _find_cabin_face_url(cabin_faces_dir: Path, resident_id: int, emb_id: int) -
 def list_residents_with_cabin_embeddings(
     resident_db_path: str | Path,
     cabin_faces_dir: str | Path,
+    id_faces_dir: Optional[str | Path] = None,
 ) -> List[Dict[str, Any]]:
-    """Return active residents along with id_photo/admin/cabin counts and cabin samples."""
+    """Return active residents along with id_photo/admin/cabin counts and photo thumbnails."""
     p = Path(resident_db_path)
     if not p.exists():
         return []
@@ -79,6 +188,9 @@ def list_residents_with_cabin_embeddings(
             r["id_photo_count"] = 0
             r["admin_count"] = 0
             r["cabin_count"] = 0
+            r["id_photo_urls"] = find_resident_id_photo_urls(
+                id_faces_dir, str(r.get("ext_id") or ""), r["home_floor_label"]
+            )
             r["cabin_embeddings"] = []
             by_id[int(r["id"])] = r
             residents.append(r)
@@ -122,17 +234,18 @@ def list_residents_with_cabin_embeddings(
     return residents
 
 
-def _collect_verified_stranger_vectors(
+def _collect_verified_stranger_vectors_with_meta(
     store: Any,
     visitors: Dict[int, Dict[str, Any]],
     exclude_resident_id: int,
-) -> np.ndarray:
-    """Return stacked L2-normalized vectors for all verified=1 people NOT linked to exclude_resident_id."""
+) -> Tuple[np.ndarray, List[Dict[str, Any]]]:
+    """Return (stacked L2-normalized vectors, parallel metadata) for verified=1 people NOT linked to exclude_resident_id."""
     if store is None:
-        return np.zeros((0, 512), dtype=np.float32)
+        return np.zeros((0, 512), dtype=np.float32), []
     people_map = store.get_people()
     verified_map = store.get_verified_cluster_map()
     vecs: List[np.ndarray] = []
+    meta: List[Dict[str, Any]] = []
     for pid, info in verified_map.items():
         p = people_map.get(pid)
         if not p or int(p.get("verified") or 0) != 1:
@@ -140,13 +253,92 @@ def _collect_verified_stranger_vectors(
         lrid = p.get("linked_resident_id")
         if lrid is not None and int(lrid) == int(exclude_resident_id):
             continue
+        disp = str(p.get("display_name") or "").strip()
         for vid in info.get("visitor_ids", []):
             vinfo = visitors.get(vid)
             if not vinfo:
                 continue
             for emb in vinfo.get("embeddings", []):
                 vecs.append(emb)
-    return np.stack(vecs, axis=0) if vecs else np.zeros((0, 512), dtype=np.float32)
+                meta.append(
+                    {
+                        "person_id": int(pid),
+                        "linked_resident_id": int(lrid) if lrid is not None else None,
+                        "display_name": disp,
+                    }
+                )
+    mat = np.stack(vecs, axis=0) if vecs else np.zeros((0, 512), dtype=np.float32)
+    return mat, meta
+
+
+def _collect_verified_stranger_vectors(
+    store: Any,
+    visitors: Dict[int, Dict[str, Any]],
+    exclude_resident_id: int,
+) -> np.ndarray:
+    """Return stacked L2-normalized vectors for all verified=1 people NOT linked to exclude_resident_id."""
+    mat, _ = _collect_verified_stranger_vectors_with_meta(store, visitors, exclude_resident_id)
+    return mat
+
+
+def _load_resident_trip_candidates(
+    traffic_db_path: str | Path,
+    trashed_trip_keys: Optional[set[str]] = None,
+    min_identity_sim: float = 0.42,
+    dim: int = 512,
+) -> Dict[int, List[Dict[str, Any]]]:
+    """Load non-trashed recognized resident trips that persisted face_embedding + face_image."""
+    if not traffic_db_path or not os.path.isfile(str(traffic_db_path)):
+        return {}
+    trashed = trashed_trip_keys or set()
+    by_res: Dict[int, List[Dict[str, Any]]] = {}
+    conn = open_readonly_sqlite(traffic_db_path)
+    try:
+        cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(passenger_trips);").fetchall()
+        }
+        if "face_embedding" not in cols or "identity_kind" not in cols or "resident_id" not in cols:
+            return {}
+        has_q = "face_quality" in cols
+        sel_q = "face_quality" if has_q else "NULL AS face_quality"
+        rows = conn.execute(
+            f"""
+            SELECT trip_key, resident_id, identity_sim, face_image, {sel_q}, face_embedding,
+                   entered_at_ms
+            FROM passenger_trips
+            WHERE identity_kind = 'resident'
+              AND resident_id IS NOT NULL
+              AND face_embedding IS NOT NULL
+              AND face_image IS NOT NULL AND face_image != ''
+            ORDER BY entered_at_ms DESC;
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+
+    for row in rows:
+        tk = str(row["trip_key"] or "")
+        if not tk or tk in trashed:
+            continue
+        if row["identity_sim"] is not None and float(row["identity_sim"]) < min_identity_sim:
+            continue
+        vec = _decode_vec(row["face_embedding"], expected_dim=dim)
+        if vec is None:
+            continue
+        rid = int(row["resident_id"])
+        q = float(row["face_quality"]) if row["face_quality"] is not None else 0.5
+        by_res.setdefault(rid, []).append(
+            {
+                "source_kind": "resident_trip",
+                "trip_key": tk,
+                "visitor_id": -1,
+                "rep_vec": vec,
+                "cover_quality": q,
+                "trip_count": 1,
+                "cover_image": str(row["face_image"]),
+            }
+        )
+    return by_res
 
 
 def promote_visitors_to_resident(
@@ -166,8 +358,12 @@ def promote_visitors_to_resident(
     max_stranger_sim: float = 0.42,
     dry_run: bool = False,
     preloaded_visitors: Optional[Dict[int, Dict[str, Any]]] = None,
+    extra_candidates: Optional[List[Dict[str, Any]]] = None,
+    faces_dir: Optional[str | Path] = None,
+    id_faces_dir: Optional[str | Path] = None,
+    allowed_candidate_keys: Optional[set[str]] = None,
 ) -> Dict[str, Any]:
-    """Promote selected visitor embeddings into residents.db as source='cabin'.
+    """Promote selected visitor or resident-trip embeddings into residents.db as source='cabin'.
 
     When impostor_guard=True, rejects any candidate vector that is too close to
     another active resident (>= max_other_resident_sim) or to any verified
@@ -175,7 +371,8 @@ def promote_visitors_to_resident(
     """
     rid = int(resident_id)
     vids = [int(v) for v in dict.fromkeys(visitor_ids)]
-    if not vids:
+    extras = list(extra_candidates or [])
+    if not vids and not extras:
         raise ValueError("visitor_ids_required")
 
     visitors = (
@@ -190,25 +387,38 @@ def promote_visitors_to_resident(
             ),
         )
     )
-    candidates = [visitors[v] for v in vids if v in visitors]
+    candidates = [visitors[v] for v in vids if v in visitors] + extras
+    if allowed_candidate_keys is not None:
+        candidates = [c for c in candidates if _candidate_key_and_trip(c)[0] in allowed_candidate_keys]
     if not candidates:
         raise ValueError("no_valid_visitors_found")
 
     # Prefer highest quality & trip_count candidates first.
     candidates.sort(
-        key=lambda x: (x["cover_quality"], x["trip_count"], -x["visitor_id"]),
+        key=lambda x: (
+            float(x.get("cover_quality", 0.0)),
+            int(x.get("trip_count", 1)),
+            -int(x.get("visitor_id", 0)),
+            str(x.get("trip_key", "")),
+        ),
         reverse=True,
     )
 
-    stranger_mat = (
-        _collect_verified_stranger_vectors(labels_store, visitors, exclude_resident_id=rid)
-        if (impostor_guard and labels_store is not None)
-        else np.zeros((0, dim), dtype=np.float32)
-    )
+    if impostor_guard and labels_store is not None:
+        stranger_mat, stranger_meta = _collect_verified_stranger_vectors_with_meta(
+            labels_store, visitors, exclude_resident_id=rid
+        )
+    else:
+        stranger_mat = np.zeros((0, dim), dtype=np.float32)
+        stranger_meta = []
 
     root_dir = Path(cabin_faces_dir).resolve()
     added_ids: List[int] = []
     selected_vids: List[int] = []
+    selected_trip_keys: List[str] = []
+    selected_candidates: List[Dict[str, Any]] = []
+    blocked_candidates: List[Dict[str, Any]] = []
+    selected_count = 0
     pending_copies: List[tuple[int, str]] = []
     skipped_dup = 0
     skipped_cap = 0
@@ -217,32 +427,61 @@ def promote_visitors_to_resident(
 
     conn = _connect_rw(resident_db_path) if not dry_run else open_readonly_sqlite(resident_db_path)
     try:
+        res_cols = {r["name"] for r in conn.execute("PRAGMA table_info(residents);").fetchall()}
+        sel_sec = "secondary_floor" if "secondary_floor" in res_cols else "-1 AS secondary_floor"
+        sel_ext = "COALESCE(ext_id, '') AS ext_id" if "ext_id" in res_cols else "'' AS ext_id"
         r_row = conn.execute(
-            "SELECT id FROM residents WHERE id = ? AND active = 1;", (rid,)
+            f"SELECT id, name, home_floor, {sel_sec}, {sel_ext} FROM residents WHERE id = ? AND active = 1;",
+            (rid,),
         ).fetchone()
         if r_row is None:
             raise KeyError(f"resident_not_found:{rid}")
 
+        res_name = str(r_row["name"] or f"#{rid}")
+        home_floor_label = format_floor_label(r_row["home_floor"])
+        secondary_floor_label = format_floor_label(r_row["secondary_floor"])
+        id_photo_urls = find_resident_id_photo_urls(
+            id_faces_dir, str(r_row["ext_id"] or ""), home_floor_label
+        )
+
+        res_names_by_id: Dict[int, str] = {}
+        for nr in conn.execute("SELECT id, name FROM residents WHERE active = 1;"):
+            res_names_by_id[int(nr["id"])] = str(nr["name"] or f"#{int(nr['id'])}")
+
+        initial_own_vecs: List[np.ndarray] = []
         existing_vecs: List[np.ndarray] = []
         other_res_vecs: List[np.ndarray] = []
+        other_res_ids: List[int] = []
         existing_cabin_count = 0
+        id_photo_count = 0
+        cabin_photo_urls: List[str] = []
         for row in conn.execute(
             """
-            SELECT e.resident_id, e.source, e.vector
+            SELECT e.id, e.resident_id, e.source, e.vector
             FROM embeddings e
             JOIN residents r ON r.id = e.resident_id
-            WHERE r.active = 1;
+            WHERE r.active = 1
+            ORDER BY e.id DESC;
             """
         ):
             vec = _decode_vec(row["vector"], expected_dim=dim)
             if vec is None:
                 continue
-            if int(row["resident_id"]) == rid:
-                if str(row["source"] or "") == "cabin":
+            row_rid = int(row["resident_id"])
+            if row_rid == rid:
+                src = str(row["source"] or "")
+                if src == "cabin":
                     existing_cabin_count += 1
+                    curl = _find_cabin_face_url(root_dir, rid, int(row["id"]))
+                    if curl and len(cabin_photo_urls) < 6:
+                        cabin_photo_urls.append(curl)
+                elif src == "id_photo":
+                    id_photo_count += 1
+                initial_own_vecs.append(vec)
                 existing_vecs.append(vec)
             else:
                 other_res_vecs.append(vec)
+                other_res_ids.append(row_rid)
 
         other_res_mat = (
             np.stack(other_res_vecs, axis=0)
@@ -251,14 +490,23 @@ def promote_visitors_to_resident(
         )
 
         def _process_candidates() -> None:
-            nonlocal skipped_dup, skipped_cap, skipped_imp_res, skipped_imp_stranger
+            nonlocal selected_count, skipped_dup, skipped_cap, skipped_imp_res, skipped_imp_stranger
             for cand in candidates:
-                if len(selected_vids) >= max_add:
+                ckey, src_kind, vid_val, cover_tk = _candidate_key_and_trip(cand)
+                img_url = _to_face_url(cand.get("cover_image"), faces_dir)
+                q_val = round(float(cand.get("cover_quality", 0.0)), 3)
+                vec: np.ndarray = cand["rep_vec"].astype(np.float32, copy=False)
+                own_sim = (
+                    round(max(float(np.dot(vec, ev)) for ev in initial_own_vecs), 3)
+                    if initial_own_vecs
+                    else None
+                )
+
+                if selected_count >= max_add:
                     break
-                if existing_cabin_count + len(selected_vids) >= max_total_cabin:
+                if existing_cabin_count + selected_count >= max_total_cabin:
                     skipped_cap += 1
                     continue
-                vec: np.ndarray = cand["rep_vec"].astype(np.float32, copy=False)
                 if existing_vecs:
                     sims = [float(np.dot(vec, ev)) for ev in existing_vecs]
                     if max(sims) >= diversity_max_sim:
@@ -266,17 +514,78 @@ def promote_visitors_to_resident(
                         continue
                 if impostor_guard:
                     if other_res_mat.shape[0] > 0:
-                        max_other = float(np.max(other_res_mat @ vec))
+                        other_scores = other_res_mat @ vec
+                        best_idx = int(np.argmax(other_scores))
+                        max_other = float(other_scores[best_idx])
                         if max_other >= max_other_resident_sim:
                             skipped_imp_res += 1
+                            crid = other_res_ids[best_idx]
+                            blocked_candidates.append(
+                                {
+                                    "candidate_key": ckey,
+                                    "source_kind": src_kind,
+                                    "visitor_id": vid_val,
+                                    "trip_key": cover_tk,
+                                    "image_url": img_url,
+                                    "quality": q_val,
+                                    "own_sim": own_sim,
+                                    "reason": "other_resident",
+                                    "conflict_id": crid,
+                                    "conflict_label": f"Cư dân #{crid} ({res_names_by_id.get(crid, '#' + str(crid))})",
+                                    "conflict_sim": round(max_other, 3),
+                                }
+                            )
                             continue
                     if stranger_mat.shape[0] > 0:
-                        max_str = float(np.max(stranger_mat @ vec))
+                        str_scores = stranger_mat @ vec
+                        best_idx = int(np.argmax(str_scores))
+                        max_str = float(str_scores[best_idx])
                         if max_str >= max_stranger_sim:
                             skipped_imp_stranger += 1
+                            smeta = stranger_meta[best_idx]
+                            s_lrid = smeta.get("linked_resident_id")
+                            if s_lrid is not None:
+                                clabel = f"Cư dân #{s_lrid} ({res_names_by_id.get(s_lrid, '#' + str(s_lrid))})"
+                                cid_val = int(s_lrid)
+                            else:
+                                pid_val = int(smeta["person_id"])
+                                disp = smeta.get("display_name") or f"Người #{pid_val}"
+                                clabel = f"Người lạ #{pid_val} ({disp})"
+                                cid_val = pid_val
+                            blocked_candidates.append(
+                                {
+                                    "candidate_key": ckey,
+                                    "source_kind": src_kind,
+                                    "visitor_id": vid_val,
+                                    "trip_key": cover_tk,
+                                    "image_url": img_url,
+                                    "quality": q_val,
+                                    "own_sim": own_sim,
+                                    "reason": "stranger",
+                                    "conflict_id": cid_val,
+                                    "conflict_label": clabel,
+                                    "conflict_sim": round(max_str, 3),
+                                }
+                            )
                             continue
 
-                selected_vids.append(int(cand["visitor_id"]))
+                selected_count += 1
+                if src_kind == "resident_trip":
+                    selected_trip_keys.append(str(cover_tk or ""))
+                else:
+                    selected_vids.append(int(vid_val))
+                selected_candidates.append(
+                    {
+                        "candidate_key": ckey,
+                        "source_kind": src_kind,
+                        "visitor_id": vid_val,
+                        "trip_key": cover_tk,
+                        "image_url": img_url,
+                        "quality": q_val,
+                        "own_sim": own_sim,
+                        "trip_count": int(cand.get("trip_count", 1)),
+                    }
+                )
                 existing_vecs.append(vec)
                 if not dry_run:
                     cur = conn.execute(
@@ -304,7 +613,7 @@ def promote_visitors_to_resident(
             with conn:
                 _process_candidates()
 
-        total_cabin = existing_cabin_count + len(selected_vids)
+        total_cabin = existing_cabin_count + selected_count
     finally:
         conn.close()
 
@@ -336,8 +645,18 @@ def promote_visitors_to_resident(
         "ok": True,
         "dry_run": dry_run,
         "resident_id": rid,
-        "added": len(selected_vids),
+        "resident_name": res_name,
+        "home_floor_label": home_floor_label,
+        "secondary_floor_label": secondary_floor_label,
+        "id_photo_count": id_photo_count,
+        "id_photo_urls": id_photo_urls,
+        "cabin_photo_urls": cabin_photo_urls,
+        "added": selected_count,
         "selected_visitor_ids": selected_vids,
+        "selected_trip_keys": selected_trip_keys,
+        "selected_candidates": selected_candidates,
+        "blocked_candidates": blocked_candidates,
+        "added_from_resident_trips": len(selected_trip_keys),
         "skipped_duplicate": skipped_dup,
         "skipped_cap": skipped_cap,
         "skipped_impostor_resident": skipped_imp_res,
@@ -358,17 +677,29 @@ def batch_promote_linked_residents(
     diversity_max_sim: float = 0.82,
     max_other_resident_sim: float = 0.38,
     max_stranger_sim: float = 0.42,
+    min_resident_trip_sim: float = 0.42,
     dry_run: bool = False,
     dim: int = 512,
+    faces_dir: Optional[str | Path] = None,
+    id_faces_dir: Optional[str | Path] = None,
+    selected_keys_by_resident: Optional[Dict[int, List[str]]] = None,
 ) -> Dict[str, Any]:
-    """Batch-promote diverse, impostor-guarded cabin samples for all verified linked residents."""
+    """Batch-promote diverse, impostor-guarded cabin samples for verified linked residents
+    and recognized resident trips that persisted face_embedding + face_image."""
     people_map = labels_store.get_people()
     verified_map = labels_store.get_verified_cluster_map()
+    trashed = labels_store.get_trashed_trip_keys()
     visitors = load_active_visitors(
         traffic_db_path,
         min_quality=0.0,
         dim=dim,
-        trashed_trip_keys=labels_store.get_trashed_trip_keys(),
+        trashed_trip_keys=trashed,
+    )
+    res_trip_cands = _load_resident_trip_candidates(
+        traffic_db_path,
+        trashed_trip_keys=trashed,
+        min_identity_sim=min_resident_trip_sim,
+        dim=dim,
     )
 
     # Group verified visitor_ids by linked_resident_id.
@@ -387,16 +718,31 @@ def batch_promote_linked_residents(
     totals = {
         "residents_processed": 0,
         "added": 0,
+        "added_from_resident_trips": 0,
         "skipped_duplicate": 0,
         "skipped_cap": 0,
         "skipped_impostor_resident": 0,
         "skipped_impostor_stranger": 0,
     }
 
-    for rid in sorted(vids_by_res.keys()):
-        vids = [v for v in dict.fromkeys(vids_by_res[rid]) if v in visitors]
-        if not vids:
+    norm_sel: Optional[Dict[int, set[str]]] = None
+    if selected_keys_by_resident is not None:
+        norm_sel = {
+            int(k): {str(x) for x in (v or []) if x}
+            for k, v in selected_keys_by_resident.items()
+        }
+
+    all_rids = sorted(set(vids_by_res.keys()) | set(res_trip_cands.keys()))
+    for rid in all_rids:
+        vids = [v for v in dict.fromkeys(vids_by_res.get(rid, [])) if v in visitors]
+        extras = res_trip_cands.get(rid, [])
+        if not vids and not extras:
             continue
+        allowed_keys: Optional[set[str]] = None
+        if norm_sel is not None:
+            allowed_keys = norm_sel.get(rid, set())
+            if not allowed_keys:
+                continue
         try:
             res = promote_visitors_to_resident(
                 resident_db_path=resident_db_path,
@@ -415,11 +761,16 @@ def batch_promote_linked_residents(
                 max_stranger_sim=max_stranger_sim,
                 dry_run=dry_run,
                 preloaded_visitors=visitors,
+                extra_candidates=extras,
+                faces_dir=faces_dir,
+                id_faces_dir=id_faces_dir,
+                allowed_candidate_keys=allowed_keys,
             )
         except (KeyError, ValueError):
             continue
         totals["residents_processed"] += 1
         totals["added"] += res["added"]
+        totals["added_from_resident_trips"] += res["added_from_resident_trips"]
         totals["skipped_duplicate"] += res["skipped_duplicate"]
         totals["skipped_cap"] += res["skipped_cap"]
         totals["skipped_impostor_resident"] += res["skipped_impostor_resident"]

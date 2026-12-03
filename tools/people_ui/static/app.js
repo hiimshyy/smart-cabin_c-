@@ -420,13 +420,20 @@
         const delBtn = tk
           ? `<button type="button" class="btn btn-danger btn-xs" data-act-trash="${esc(tk)}" title="Chuyển vào Thùng rác">🗑</button>`
           : "";
+        const vidAttr = p.visitor_id != null ? String(p.visitor_id) : "";
+        const headLine = p.is_resident_trip
+          ? `<strong><span class="pill pill-ok" style="font-size:10px;padding:1px 5px">Tự nhận diện${p.identity_sim != null ? " · " + p.identity_sim : ""}</span> ${esc(p.floor_in_label)}→${esc(p.floor_out_label)}</strong>`
+          : `<strong>V#${p.visitor_id} · ${esc(p.floor_in_label)}→${esc(p.floor_out_label)}</strong>`;
+        const subLine = p.is_resident_trip
+          ? `<span>${fmtTime(p.entered_at_ms)}</span>`
+          : `<span>${fmtTime(p.entered_at_ms)} · cos ${p.sim_to_cover}</span>`;
         return `
-          <div class="photo-tile" data-vid="${p.visitor_id}" data-tk="${esc(tk)}">
-            <input type="checkbox" class="photo-check" data-vid="${p.visitor_id}" data-tk="${esc(tk)}" />
+          <div class="photo-tile" data-vid="${esc(vidAttr)}" data-tk="${esc(tk)}">
+            <input type="checkbox" class="photo-check" data-vid="${esc(vidAttr)}" data-tk="${esc(tk)}" />
             ${img}
             <div class="photo-cap">
-              <strong>V#${p.visitor_id} · ${esc(p.floor_in_label)}→${esc(p.floor_out_label)}</strong>
-              <span>${fmtTime(p.entered_at_ms)} · cos ${p.sim_to_cover}</span>
+              ${headLine}
+              ${subLine}
               ${metaExtra ? `<span>${esc(metaExtra)}</span>` : ""}
               <div class="tile-actions">${coverBtn}${cropBtn}${splitBtn}${delBtn}</div>
             </div>
@@ -439,9 +446,12 @@
       state.selectedSplitVisitors.clear();
       $$("#detail-photos .photo-tile").forEach((tile) => {
         const tk = tile.dataset.tk;
-        const vid = Number(tile.dataset.vid);
-        const sel = tk ? state.selectedTripKeys.has(tk) : state.selectedSplitVisitors.has(vid);
-        if (sel) state.selectedSplitVisitors.add(vid);
+        const hasVid = tile.dataset.vid !== "";
+        const vid = hasVid ? Number(tile.dataset.vid) : null;
+        const sel = tk
+          ? state.selectedTripKeys.has(tk)
+          : (vid !== null && state.selectedSplitVisitors.has(vid));
+        if (sel && vid !== null && vid > 0) state.selectedSplitVisitors.add(vid);
         tile.classList.toggle("selected", sel);
         const cb = tile.querySelector(".photo-check");
         if (cb) cb.checked = sel;
@@ -454,11 +464,12 @@
       tile.addEventListener("click", (e) => {
         if (e.target.closest("button")) return;
         const tk = tile.dataset.tk;
-        const vid = Number(tile.dataset.vid);
+        const hasVid = tile.dataset.vid !== "";
+        const vid = hasVid ? Number(tile.dataset.vid) : null;
         if (tk) {
           if (state.selectedTripKeys.has(tk)) state.selectedTripKeys.delete(tk);
           else state.selectedTripKeys.add(tk);
-        } else {
+        } else if (vid !== null && vid > 0) {
           if (state.selectedSplitVisitors.has(vid)) state.selectedSplitVisitors.delete(vid);
           else state.selectedSplitVisitors.add(vid);
         }
@@ -727,7 +738,12 @@
         const extCls = p.ext === "png" ? "png" : "";
         let kindTag = "";
         if (p.identity_kind === "resident") {
-          kindTag = `<span class="pill pill-blue">Cư dân #${p.resident_id ?? "?"}</span>`;
+          const cLbl = p.cluster_name ? ` · ${esc(p.cluster_name)}` : "";
+          const vMark = p.cluster_verified ? " ✓" : "";
+          const cBtn = p.cluster_id
+            ? `<button type="button" class="pill pill-blue pill-link" data-gal-open-cid="${p.cluster_id}" title="Mở chi tiết cụm #${p.cluster_id}">C#${p.cluster_id}${cLbl}${vMark}</button>`
+            : "";
+          kindTag = `${cBtn}<span class="pill pill-ok">Cư dân #${p.resident_id ?? "?"}</span>`;
         } else if (p.cluster_id) {
           const cLbl = p.cluster_name ? ` · ${esc(p.cluster_name)}` : "";
           const vMark = p.cluster_verified ? " ✓" : "";
@@ -1170,6 +1186,10 @@
     }
     host.innerHTML = items
       .map((r) => {
+        const idUrl = (r.id_photo_urls || [])[0] || "";
+        const idAvatarHtml = idUrl
+          ? `<img class="resident-id-avatar" loading="lazy" src="${esc(idUrl)}" alt="id_photo" title="Ảnh gốc đăng ký (id_photo)" />`
+          : "";
         const samples = r.cabin_embeddings || [];
         const samplesHtml = samples.length
           ? `<div class="cabin-samples">${samples
@@ -1195,10 +1215,13 @@
         return `
           <article class="resident-card">
             <div class="resident-card-head">
-              <div>
-                <h3>#${r.id} ${esc(r.name)}</h3>
-                <div class="muted" style="font-size:12px">
-                  Tầng ${esc(r.home_floor_label)}/${esc(r.secondary_floor_label)} · ${esc(r.role || "staff")} · Khớp: ${r.match_count || 0} lần
+              <div class="resident-card-title">
+                ${idAvatarHtml}
+                <div>
+                  <h3>#${r.id} ${esc(r.name)}</h3>
+                  <div class="muted" style="font-size:12px">
+                    Tầng ${esc(r.home_floor_label)}/${esc(r.secondary_floor_label)} · ${esc(r.role || "staff")} · Khớp: ${r.match_count || 0} lần
+                  </div>
                 </div>
               </div>
               <div class="person-tags" style="margin:0">
@@ -1776,9 +1799,294 @@
     }
   };
 
-  async function runSyncLinkedCabin(dryRun) {
+  function countSelectedSyncKeys() {
+    let n = 0;
+    if (!state.syncSelectedKeys) return 0;
+    for (const s of state.syncSelectedKeys.values()) n += s.size;
+    return n;
+  }
+
+  function updateSyncPreviewConfirmBtn() {
+    const btn = $("#btn-sync-confirm-selected");
+    const cntEl = $("#sync-selected-count");
+    const total = countSelectedSyncKeys();
+    if (cntEl) cntEl.textContent = String(total);
+    if (btn) {
+      btn.disabled = total === 0;
+      btn.textContent = `Xác nhận nạp ${total} ảnh đã chọn`;
+    }
+  }
+
+  function renderSyncReport(res) {
+    const reportEl = $("#residents-sync-report");
+    const isDry = Boolean(res.dry_run);
+    const items = res.items || [];
+    const totalBlocked =
+      (res.skipped_impostor_resident || 0) + (res.skipped_impostor_stranger || 0);
+    const modeTitle = isDry
+      ? "Xem trước đồng bộ mẫu cabin (chưa ghi DB)"
+      : "Đã đồng bộ mẫu cabin vào residents.db";
+    const fromTripsSuffix =
+      res.added_from_resident_trips > 0
+        ? ` (gồm ${res.added_from_resident_trips} từ lượt cư dân)`
+        : "";
+
+    if (isDry) {
+      state.syncPreview = res;
+      state.syncSelectedKeys = new Map();
+      for (const it of items) {
+        const s = new Set();
+        for (const c of it.selected_candidates || []) {
+          if (c.candidate_key) s.add(c.candidate_key);
+        }
+        state.syncSelectedKeys.set(Number(it.resident_id), s);
+      }
+    }
+
+    const cardsHtml = items
+      .map((it) => {
+        const rid = Number(it.resident_id);
+        const selSet = isDry && state.syncSelectedKeys ? state.syncSelectedKeys.get(rid) || new Set() : null;
+        const idUrls = it.id_photo_urls || [];
+        const cabinUrls = it.cabin_photo_urls || [];
+        const cands = it.selected_candidates || [];
+        const blocked = it.blocked_candidates || [];
+
+        const idThumbUrl = idUrls[0] || "";
+        const idThumbsHtml = idThumbUrl
+          ? `<div class="sync-ref-sub">Ảnh gốc đăng ký</div>
+             <div class="sync-ref-thumbs"><img class="sync-ref-thumb is-id" loading="lazy" src="${esc(idThumbUrl)}" alt="id_photo" /></div>`
+          : `<div class="sync-ref-sub">Chưa thấy file ảnh gốc trên đĩa (<code>id_photo: ${it.id_photo_count || 0}</code>)</div>`;
+
+        const cabinThumbsHtml = cabinUrls.length
+          ? `<div class="sync-ref-sub">Ảnh cabin hiện có (${cabinUrls.length})</div>
+             <div class="sync-ref-thumbs">${cabinUrls
+               .map((u) => `<img class="sync-ref-thumb" loading="lazy" src="${esc(u)}" alt="cabin" />`)
+               .join("")}</div>`
+          : "";
+
+        const candsHtml = cands.length
+          ? `<div class="sync-cand-grid">${cands
+              .map((c) => {
+                const ckey = c.candidate_key || "";
+                const checked = !isDry || (selSet && selSet.has(ckey));
+                const srcBadge =
+                  c.source_kind === "resident_trip"
+                    ? `<span class="pill pill-ok" style="font-size:10px;padding:1px 6px">Lượt cư dân</span>`
+                    : `<span class="pill pill-blue" style="font-size:10px;padding:1px 6px">Cụm visitor</span>`;
+                const trashBtn =
+                  isDry && c.trip_key
+                    ? `<button class="btn btn-danger btn-xs" data-sync-trash-tk="${esc(c.trip_key)}" data-sync-trash-rid="${rid}" data-sync-trash-key="${esc(ckey)}" title="Chuyển ảnh này vào Thùng rác để lần sau không hiện lại">Thùng rác</button>`
+                    : "";
+                return `
+                  <div class="sync-cand-tile ${checked ? "" : "unchecked"}" data-sync-tile="${esc(ckey)}" data-sync-rid="${rid}">
+                    ${
+                      isDry
+                        ? `<input type="checkbox" class="sync-cand-check" data-sync-chk-rid="${rid}" data-sync-chk-key="${esc(ckey)}" ${checked ? "checked" : ""} />`
+                        : ""
+                    }
+                    ${
+                      c.image_url
+                        ? `<img class="sync-cand-img" loading="lazy" src="${esc(c.image_url)}" alt="" data-sync-img-rid="${rid}" data-sync-img-key="${esc(ckey)}" />`
+                        : `<div class="cabin-sample-empty" style="height:116px">Không ảnh</div>`
+                    }
+                    <div class="sync-cand-meta">
+                      <div>${srcBadge}</div>
+                      <div class="muted">Q ${c.quality != null ? c.quality : "-"} · khớp ${c.own_sim != null ? c.own_sim : "-"}</div>
+                      ${trashBtn}
+                    </div>
+                  </div>
+                `;
+              })
+              .join("")}</div>`
+          : `<div class="muted" style="font-size:12px">Không có ảnh ứng viên mới đạt chuẩn (trùng góc: ${it.skipped_duplicate || 0}, chặn Impostor Guard: ${(it.skipped_impostor_resident || 0) + (it.skipped_impostor_stranger || 0)}).</div>`;
+
+        const blockedHtml = blocked.length
+          ? `<details class="sync-blocked-details">
+              <summary>Ảnh bị Impostor Guard chặn (${blocked.length}) — chỉ xem (không cho ép nạp)</summary>
+              <div class="sync-cand-grid">
+                ${blocked
+                  .map(
+                    (b) => `
+                    <div class="sync-cand-tile is-blocked">
+                      ${
+                        b.image_url
+                          ? `<img class="sync-cand-img" loading="lazy" src="${esc(b.image_url)}" alt="" />`
+                          : `<div class="cabin-sample-empty" style="height:116px">Không ảnh</div>`
+                      }
+                      <div class="sync-cand-meta">
+                        <div class="sync-cand-reason">Gần ${esc(b.conflict_label || "người khác")} (${b.conflict_sim})</div>
+                        <div class="muted">Khớp cư dân này: ${b.own_sim != null ? b.own_sim : "-"} · Q ${b.quality != null ? b.quality : "-"}</div>
+                      </div>
+                    </div>
+                  `
+                  )
+                  .join("")}
+              </div>
+            </details>`
+          : "";
+
+        return `
+          <div class="sync-res-card">
+            <div class="sync-res-grid">
+              <div class="sync-res-ref">
+                <div style="font-weight:700">#${rid} ${esc(it.resident_name || "#" + rid)}</div>
+                <div class="muted" style="font-size:11.5px;margin-top:2px">
+                  Tầng ${esc(it.home_floor_label || "-")}/${esc(it.secondary_floor_label || "-")} · thêm <strong>+${it.added}</strong> (tổng cabin: ${it.total_cabin})
+                </div>
+                ${idThumbsHtml}
+                ${cabinThumbsHtml}
+              </div>
+              <div class="sync-res-cands">
+                <div style="font-size:12px;font-weight:600;margin-bottom:8px">
+                  ${isDry ? `Ảnh ứng viên sắp thêm (${cands.length})` : `Ảnh vừa nạp vào cabin (${cands.length})`}
+                </div>
+                ${candsHtml}
+                ${blockedHtml}
+              </div>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    const dryActionsHtml = isDry
+      ? `<div class="sync-preview-actions">
+          <button id="btn-sync-select-all" class="btn btn-ghost btn-xs">Chọn tất cả</button>
+          <button id="btn-sync-clear-all" class="btn btn-ghost btn-xs">Bỏ chọn</button>
+          <button id="btn-sync-confirm-selected" class="btn btn-ok btn-sm">Xác nhận nạp ${res.added} ảnh đã chọn</button>
+          <button id="btn-sync-close" class="btn btn-ghost btn-xs">Đóng</button>
+        </div>`
+      : `<div class="sync-preview-actions">
+          <button id="btn-sync-close" class="btn btn-ghost btn-xs">Đóng</button>
+        </div>`;
+
+    reportEl.innerHTML = `
+      <div class="sync-preview-head">
+        <div>
+          <strong>${modeTitle}</strong>
+          <div class="muted" style="font-size:12px;margin-top:2px">
+            ${res.residents_processed} cư dân · ${isDry ? `đang chọn <strong id="sync-selected-count">${res.added}</strong>/${res.added}` : `+${res.added}`} mẫu${fromTripsSuffix} · chặn Impostor Guard: ${totalBlocked}
+          </div>
+        </div>
+        ${dryActionsHtml}
+      </div>
+      ${
+        cardsHtml
+          ? `<div class="sync-res-list">${cardsHtml}</div>`
+          : `<div class="muted">Chưa có cụm verified hoặc lượt cư dân nào có ảnh ứng viên để đồng bộ.</div>`
+      }
+    `;
+    reportEl.classList.remove("hidden");
+
+    const closeBtn = $("#btn-sync-close");
+    if (closeBtn) {
+      closeBtn.onclick = () => reportEl.classList.add("hidden");
+    }
+
+    if (isDry) {
+      updateSyncPreviewConfirmBtn();
+
+      const toggleKey = (rid, ckey, checked) => {
+        if (!state.syncSelectedKeys.has(rid)) state.syncSelectedKeys.set(rid, new Set());
+        const s = state.syncSelectedKeys.get(rid);
+        if (checked) s.add(ckey);
+        else s.delete(ckey);
+        const tile = reportEl.querySelector(
+          `.sync-cand-tile[data-sync-rid="${rid}"][data-sync-tile="${CSS.escape(ckey)}"]`
+        );
+        if (tile) tile.classList.toggle("unchecked", !checked);
+        updateSyncPreviewConfirmBtn();
+      };
+
+      reportEl.querySelectorAll(".sync-cand-check").forEach((chk) => {
+        chk.onchange = () => {
+          toggleKey(Number(chk.dataset.syncChkRid), chk.dataset.syncChkKey, chk.checked);
+        };
+      });
+      reportEl.querySelectorAll(".sync-cand-img[data-sync-img-key]").forEach((img) => {
+        img.onclick = () => {
+          const rid = Number(img.dataset.syncImgRid);
+          const ckey = img.dataset.syncImgKey;
+          const chk = reportEl.querySelector(
+            `.sync-cand-check[data-sync-chk-rid="${rid}"][data-sync-chk-key="${CSS.escape(ckey)}"]`
+          );
+          if (chk) {
+            chk.checked = !chk.checked;
+            toggleKey(rid, ckey, chk.checked);
+          }
+        };
+      });
+
+      const selAllBtn = $("#btn-sync-select-all");
+      if (selAllBtn) {
+        selAllBtn.onclick = () => {
+          reportEl.querySelectorAll(".sync-cand-check").forEach((chk) => {
+            chk.checked = true;
+            toggleKey(Number(chk.dataset.syncChkRid), chk.dataset.syncChkKey, true);
+          });
+        };
+      }
+      const clrAllBtn = $("#btn-sync-clear-all");
+      if (clrAllBtn) {
+        clrAllBtn.onclick = () => {
+          reportEl.querySelectorAll(".sync-cand-check").forEach((chk) => {
+            chk.checked = false;
+            toggleKey(Number(chk.dataset.syncChkRid), chk.dataset.syncChkKey, false);
+          });
+        };
+      }
+
+      const confirmBtn = $("#btn-sync-confirm-selected");
+      if (confirmBtn) {
+        confirmBtn.onclick = async () => {
+          const totalSel = countSelectedSyncKeys();
+          if (totalSel === 0) return;
+          const selectedMap = {};
+          for (const [rid, s] of state.syncSelectedKeys.entries()) {
+            if (s.size > 0) selectedMap[String(rid)] = Array.from(s);
+          }
+          if (
+            !window.confirm(
+              `Nạp ${totalSel} ảnh cabin bạn đã xác nhận vào db/residents.db?\n` +
+                "App nhận diện C++ sẽ tự động nạp lại sau vài giây."
+            )
+          ) {
+            return;
+          }
+          await runSyncLinkedCabin(false, selectedMap);
+        };
+      }
+
+      reportEl.querySelectorAll("[data-sync-trash-tk]").forEach((btn) => {
+        btn.onclick = async (ev) => {
+          ev.stopPropagation();
+          const tk = btn.dataset.syncTrashTk;
+          if (!tk) return;
+          if (!window.confirm("Chuyển ảnh ứng viên này vào Thùng rác (lần sau sẽ không đề xuất nữa)?")) {
+            return;
+          }
+          btn.disabled = true;
+          try {
+            await api("/api/photos/trash", {
+              method: "POST",
+              body: JSON.stringify({ trip_keys: [tk] }),
+            });
+            toast("Đã chuyển ảnh vào Thùng rác — đang cập nhật lại xem trước...");
+            await runSyncLinkedCabin(true);
+          } catch (err) {
+            btn.disabled = false;
+            toast(`Lỗi chuyển Thùng rác: ${err.message}`);
+          }
+        };
+      });
+    }
+  }
+
+  async function runSyncLinkedCabin(dryRun, selectedKeysByResident = null) {
     if (
       !dryRun &&
+      !selectedKeysByResident &&
       !window.confirm(
         "Đồng bộ mẫu góc cabin (có Impostor Guard lọc mẫu gần người lạ & cư dân khác) vào db/residents.db cho tất cả cư dân đã liên kết verified?\n" +
           "App nhận diện C++ sẽ tự động nạp lại sau vài giây."
@@ -1786,42 +2094,19 @@
     ) {
       return;
     }
-    const reportEl = $("#residents-sync-report");
     try {
+      const payload = { dry_run: dryRun, max_per_resident: 6 };
+      if (selectedKeysByResident) {
+        payload.selected_keys_by_resident = selectedKeysByResident;
+      }
       const res = await api("/api/residents/sync-linked-cabin", {
         method: "POST",
-        body: JSON.stringify({ dry_run: dryRun, max_per_resident: 6 }),
+        body: JSON.stringify(payload),
       });
-      const modeTitle = dryRun ? "Xem trước đồng bộ mẫu cabin (chưa ghi DB)" : "Đã đồng bộ mẫu cabin vào residents.db";
-      const rowsHtml = (res.items || [])
-        .map(
-          (it) =>
-            `<tr>
-              <td>#${it.resident_id}</td>
-              <td><strong>+${it.added}</strong> (tổng cabin: ${it.total_cabin})</td>
-              <td>${it.skipped_duplicate}</td>
-              <td>${it.skipped_impostor_resident} cư dân / ${it.skipped_impostor_stranger} người lạ</td>
-            </tr>`
-        )
-        .join("");
-      reportEl.innerHTML = `
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-          <strong>${modeTitle}</strong>
-          <span class="muted">${res.residents_processed} cư dân · +${res.added} mẫu · chặn Impostor Guard: ${res.skipped_impostor_resident + res.skipped_impostor_stranger}</span>
-        </div>
-        ${
-          rowsHtml
-            ? `<table>
-                <thead><tr><th>Resident ID</th><th>Mẫu cabin thêm</th><th>Trùng góc</th><th>Chặn bởi Impostor Guard</th></tr></thead>
-                <tbody>${rowsHtml}</tbody>
-              </table>`
-            : `<div class="muted">Chưa có cụm verified nào liên kết với cư dân.</div>`
-        }
-      `;
-      reportEl.classList.remove("hidden");
+      renderSyncReport(res);
       toast(
         dryRun
-          ? `Xem trước: sẽ thêm ${res.added} mẫu cabin cho ${res.residents_processed} cư dân`
+          ? `Xem trước: ${res.added} ảnh ứng viên cho ${res.residents_processed} cư dân`
           : `Đã nạp ${res.added} mẫu cabin an toàn vào residents.db`
       );
       if (!dryRun) await loadResidentsDetail();
@@ -1831,7 +2116,6 @@
   }
 
   $("#btn-sync-cabin-preview").onclick = () => runSyncLinkedCabin(true);
-  $("#btn-sync-cabin-apply").onclick = () => runSyncLinkedCabin(false);
   $("#btn-reload-residents").onclick = loadResidentsDetail;
   $("#btn-reload-suggestions").onclick = loadSuggestions;
   $("#btn-run-bench").onclick = loadBenchmark;
