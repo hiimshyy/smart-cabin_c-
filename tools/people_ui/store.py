@@ -878,6 +878,16 @@ class PeopleStore:
                 out.setdefault(int(row["cluster_id"]), []).append(int(row["visitor_id"]))
         return out
 
+    def get_all_clusters_brief(self) -> Dict[int, Dict[str, Any]]:
+        out: Dict[int, Dict[str, Any]] = {}
+        with self._connect() as conn:
+            for row in conn.execute(
+                "SELECT cluster_id, person_id, member_count, trip_count, last_seen_ms "
+                "FROM clusters ORDER BY cluster_id;"
+            ):
+                out[int(row["cluster_id"])] = dict(row)
+        return out
+
     def find_person_by_resident_id(self, resident_id: int) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:
             row = conn.execute(

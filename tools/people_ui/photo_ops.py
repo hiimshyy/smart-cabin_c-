@@ -58,12 +58,13 @@ def lookup_trips_by_keys(
             r["name"] for r in conn.execute("PRAGMA table_info(passenger_trips);").fetchall()
         }
         sel_res = "resident_id" if "resident_id" in cols else "NULL AS resident_id"
+        sel_kind = "identity_kind" if "identity_kind" in cols else "'visitor' AS identity_kind"
         chunk_size = 500
         for i in range(0, len(keys), chunk_size):
             chunk = keys[i : i + chunk_size]
             ph = ",".join("?" for _ in chunk)
             for row in conn.execute(
-                f"SELECT trip_key, visitor_id, {sel_res}, face_image "
+                f"SELECT trip_key, {sel_kind}, visitor_id, {sel_res}, entered_at_ms, face_image "
                 f"FROM passenger_trips WHERE trip_key IN ({ph});",
                 chunk,
             ):
@@ -90,11 +91,14 @@ def list_photos(
     ext_clean = (ext or "all").lower()
     kind_clean = (kind or "all").lower()
 
-    # Map visitor_id -> cluster_id so gallery tiles can jump to or show cluster context.
+    # Map visitor_id -> cluster_id and cluster metadata so gallery tiles show rich cluster pills.
     vid_to_cid: Dict[int, int] = {}
     for cid, vids in store.get_all_cluster_members().items():
         for v in vids:
             vid_to_cid[v] = cid
+    cluster_info_map: Dict[int, Dict[str, Any]] = {
+        int(c["cluster_id"]): c for c in store.list_cluster_options()
+    }
 
     filtered: List[Dict[str, Any]] = []
     with open_readonly_sqlite(traffic_db_path) as conn:
@@ -127,9 +131,16 @@ def list_photos(
                 continue
 
             ikind = str(row["identity_kind"] or "unidentified")
-            if not trashed_only and kind_clean in ("visitor", "resident", "unidentified"):
-                if ikind != kind_clean:
-                    continue
+            vid_val = int(row["visitor_id"]) if row["visitor_id"] is not None else None
+            if not trashed_only:
+                if kind_clean == "unclustered":
+                    if ikind == "resident":
+                        continue
+                    if vid_val is not None and vid_val in vid_to_cid:
+                        continue
+                elif kind_clean in ("visitor", "resident", "unidentified"):
+                    if ikind != kind_clean:
+                        continue
 
             fp = str(row["face_image"])
             if ext_clean == "png" and not fp.lower().endswith(".png"):
@@ -158,6 +169,8 @@ def list_photos(
         fp = str(r["face_image"])
         m = img_metrics.get(fp)
         vid = int(r["visitor_id"]) if r.get("visitor_id") is not None else None
+        cid = vid_to_cid.get(vid) if vid is not None else None
+        cinfo = cluster_info_map.get(cid) if cid is not None else None
         items.append(
             {
                 "trip_key": str(r["trip_key"]),
@@ -166,7 +179,9 @@ def list_photos(
                     int(r["resident_id"]) if r.get("resident_id") is not None else None
                 ),
                 "visitor_id": vid,
-                "cluster_id": vid_to_cid.get(vid) if vid is not None else None,
+                "cluster_id": cid,
+                "cluster_name": (cinfo.get("display_name") or "") if cinfo else "",
+                "cluster_verified": int(cinfo.get("verified") or 0) if cinfo else 0,
                 "entered_at_ms": int(r["entered_at_ms"] or 0),
                 "floor_in_label": format_floor_label(r.get("floor_in")),
                 "floor_out_label": format_floor_label(r.get("floor_out")),
@@ -554,3 +569,127 @@ def detach_trips_to_visitors(
         "unidentified_trips": unidentified_trips,
         "reassigned_trips": reassigned_trips,
     }
+
+
+def trips_have_any_embedding(
+    traffic_db_path: str | Path,
+    trip_keys: Iterable[str],
+    trashed_trip_keys: Optional[Iterable[str]] = None,
+) -> bool:
+    """Return True if at least one selected non-resident trip can yield a visitor with embedding."""
+    keys = [str(k) for k in set(trip_keys) if k]
+    if not keys:
+        return False
+    trashed = {str(k) for k in (trashed_trip_keys or ())}
+    with open_readonly_sqlite(traffic_db_path) as conn:
+        cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(passenger_trips);").fetchall()
+        }
+        sel_kind = "identity_kind" if "identity_kind" in cols else "'visitor' AS identity_kind"
+        ph = ",".join("?" for _ in keys)
+        sel_rows = [
+            dict(r)
+            for r in conn.execute(
+                f"SELECT trip_key, {sel_kind}, visitor_id, entered_at_ms "
+                f"FROM passenger_trips WHERE trip_key IN ({ph});",
+                keys,
+            )
+        ]
+        by_vid: Dict[int, List[Dict[str, Any]]] = {}
+        for r in sel_rows:
+            if str(r.get("identity_kind") or "") == "resident":
+                continue
+            if r.get("visitor_id") is not None:
+                by_vid.setdefault(int(r["visitor_id"]), []).append(r)
+        if not by_vid:
+            return False
+
+        for vid, srows in by_vid.items():
+            # Active visitor check
+            vrow = conn.execute(
+                "SELECT status FROM visitors WHERE id = ?;", (vid,)
+            ).fetchone()
+            if not vrow or vrow["status"] != "active":
+                continue
+            emb_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM visitor_embeddings WHERE visitor_id = ?;", (vid,)
+                ).fetchone()[0]
+            )
+            if emb_cnt == 0:
+                continue
+            # If all visible photo trips of vid are selected, old vid is reused directly -> has emb!
+            all_photo_tks = {
+                str(r["trip_key"])
+                for r in conn.execute(
+                    "SELECT trip_key FROM passenger_trips "
+                    "WHERE visitor_id = ? AND face_image IS NOT NULL AND face_image != '';",
+                    (vid,),
+                )
+                if str(r["trip_key"]) not in trashed
+            }
+            sel_tks = {str(r["trip_key"]) for r in srows}
+            if not all_photo_tks or sel_tks >= all_photo_tks:
+                return True
+            # Partial selection: check if at least one selected trip has an exact-ms embedding.
+            for r in srows:
+                has_exact = conn.execute(
+                    "SELECT 1 FROM visitor_embeddings "
+                    "WHERE visitor_id = ? AND created_at_ms = ? LIMIT 1;",
+                    (vid, int(r["entered_at_ms"])),
+                ).fetchone()
+                if has_exact is not None:
+                    return True
+    return False
+
+
+def attach_unidentified_trips_to_visitor(
+    traffic_db_path: str | Path,
+    trip_keys: Iterable[str],
+    target_vid: int,
+) -> List[str]:
+    """Attach unidentified (visitor_id IS NULL) trips to an existing visitor without fake vectors."""
+    keys = [str(k) for k in dict.fromkeys(trip_keys) if k]
+    if not keys:
+        return []
+    conn = sqlite3.connect(str(Path(traffic_db_path).resolve()), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
+    attached: List[str] = []
+    try:
+        cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(passenger_trips);").fetchall()
+        }
+        has_kind = "identity_kind" in cols
+        with conn:
+            for tk in keys:
+                if has_kind:
+                    row = conn.execute(
+                        "SELECT identity_kind, visitor_id FROM passenger_trips WHERE trip_key = ?;",
+                        (tk,),
+                    ).fetchone()
+                    if not row or row["visitor_id"] is not None or row["identity_kind"] == "resident":
+                        continue
+                    conn.execute(
+                        "UPDATE passenger_trips SET visitor_id = ?, identity_kind = 'visitor' "
+                        "WHERE trip_key = ?;",
+                        (int(target_vid), tk),
+                    )
+                else:
+                    row = conn.execute(
+                        "SELECT visitor_id FROM passenger_trips WHERE trip_key = ?;",
+                        (tk,),
+                    ).fetchone()
+                    if not row or row["visitor_id"] is not None:
+                        continue
+                    conn.execute(
+                        "UPDATE passenger_trips SET visitor_id = ? WHERE trip_key = ?;",
+                        (int(target_vid), tk),
+                    )
+                attached.append(tk)
+            if attached:
+                _recompute_visitor_trip_stats(conn, int(target_vid))
+    finally:
+        conn.close()
+    return attached

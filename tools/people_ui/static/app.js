@@ -6,6 +6,7 @@
     clusters: [],
     allClusterOptions: [],
     moveHighlightIdx: -1,
+    galHighlightIdx: -1,
     total: 0,
     residents: [],
     merges: [],
@@ -296,8 +297,12 @@
   async function loadAllClusterOptions() {
     const data = await api("/api/clusters/options");
     state.allClusterOptions = data.items || [];
-    const totalOthers = Math.max(0, state.allClusterOptions.length - 1);
-    $("#move-target-search").placeholder = `Tìm cụm đích trong ${totalOthers} cụm (tên, #ID)...`;
+    const totalAll = state.allClusterOptions.length;
+    const totalOthers = Math.max(0, totalAll - 1);
+    const moveIn = $("#move-target-search");
+    if (moveIn) moveIn.placeholder = `Tìm cụm đích trong ${totalOthers} cụm (tên, #ID)...`;
+    const galIn = $("#gal-target-search");
+    if (galIn) galIn.placeholder = `Tìm cụm đích trong ${totalAll} cụm (tên, #ID)...`;
   }
 
   async function openDetail(clusterId) {
@@ -359,6 +364,9 @@
   function friendlyApiError(msg) {
     if (msg === "split_must_leave_at_least_one_photo" || msg === "split_must_leave_at_least_one_member") {
       return "Phải chừa lại ít nhất 1 ảnh trong cụm cũ";
+    }
+    if (msg === "no_embedding_for_new_cluster") {
+      return "Ảnh unidentified chưa có vector nhận diện nên chỉ có thể gán vào cụm có sẵn";
     }
     return msg;
   }
@@ -558,6 +566,100 @@
 
   // ---- TAB: PHOTO GALLERY & TRASH -----------------------------------------
 
+  function updateGalClusterBtns() {
+    const n = state.selectedGalleryKeys.size;
+    const hasTarget = Boolean($("#gal-target-cluster").value);
+    const btnAssign = $("#btn-gal-assign");
+    const btnCreate = $("#btn-gal-create");
+    if (btnAssign) {
+      btnAssign.disabled = n === 0 || !hasTarget;
+      btnAssign.textContent = n > 0 ? `→ Gán ${n} ảnh vào cụm đích` : "→ Gán vào cụm đích";
+    }
+    if (btnCreate) {
+      btnCreate.disabled = n === 0;
+      btnCreate.textContent = n > 0 ? `+ Tạo cụm mới (${n} ảnh)` : "+ Tạo cụm mới";
+    }
+  }
+
+  function setGalTarget(opt) {
+    const hidden = $("#gal-target-cluster");
+    const input = $("#gal-target-search");
+    const clearBtn = $("#gal-target-clear");
+    if (!opt) {
+      hidden.value = "";
+      input.value = "";
+      clearBtn.classList.add("hidden");
+    } else {
+      const lbl = opt.display_name || opt.linked_resident_name || `Người #${opt.cluster_id}`;
+      hidden.value = String(opt.cluster_id);
+      input.value = `#${opt.cluster_id} ${lbl} (${opt.trip_count} lượt)`;
+      clearBtn.classList.remove("hidden");
+    }
+    $("#gal-target-dropdown").classList.add("hidden");
+    state.galHighlightIdx = -1;
+    updateGalClusterBtns();
+  }
+
+  function filterGalOptions(queryText) {
+    const raw = normSearch(queryText);
+    const digitsOnly = raw.replace(/^#/, "");
+    const list = state.allClusterOptions;
+    if (!raw) return list;
+    return list.filter((c) => {
+      const idStr = String(c.cluster_id);
+      if (digitsOnly && /^\d+$/.test(digitsOnly)) {
+        if (idStr === digitsOnly || idStr.startsWith(digitsOnly)) return true;
+      }
+      const lbl = normSearch(c.display_name || c.linked_resident_name || `nguoi #${idStr}`);
+      return lbl.includes(raw) || `#${idStr}`.includes(raw) || idStr.includes(raw);
+    });
+  }
+
+  function renderGalDropdown(queryText) {
+    const dd = $("#gal-target-dropdown");
+    const matches = filterGalOptions(queryText);
+    const MAX_SHOW = 150;
+    const shown = matches.slice(0, MAX_SHOW);
+    if (!shown.length) {
+      dd.innerHTML = `<div class="move-picker-empty">Không tìm thấy cụm nào phù hợp</div>`;
+      dd.classList.remove("hidden");
+      return;
+    }
+    const itemsHtml = shown
+      .map((c, idx) => {
+        const lbl = c.display_name || c.linked_resident_name || `Người #${c.cluster_id}`;
+        const vMark = c.verified ? " ✓" : "";
+        const hidMark = c.hidden ? " [ẩn]" : "";
+        const thumb = c.cover_url
+          ? `<img loading="lazy" src="${esc(imgSrc(c.cover_url))}" alt="" />`
+          : `<span class="mp-noimg">#</span>`;
+        const cls = idx === state.galHighlightIdx ? "move-picker-item active" : "move-picker-item";
+        return `
+          <div class="${cls}" role="option" data-gp-cid="${c.cluster_id}">
+            ${thumb}
+            <span class="mp-label"><strong>#${c.cluster_id}</strong> ${esc(lbl)}${vMark}${hidMark}</span>
+            <span class="mp-meta">${c.trip_count} lượt</span>
+          </div>
+        `;
+      })
+      .join("");
+    const footHtml =
+      matches.length > MAX_SHOW
+        ? `<div class="move-picker-empty">Hiển thị ${MAX_SHOW} / ${matches.length} cụm — gõ tên hoặc #ID để lọc nhanh</div>`
+        : "";
+    dd.innerHTML = itemsHtml + footHtml;
+    dd.classList.remove("hidden");
+
+    dd.querySelectorAll("[data-gp-cid]").forEach((el) => {
+      el.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        const cid = Number(el.dataset.gpCid);
+        const found = state.allClusterOptions.find((x) => Number(x.cluster_id) === cid);
+        if (found) setGalTarget(found);
+      });
+    });
+  }
+
   async function loadPhotos() {
     const kindVal = $("#photo-kind").value;
     const isTrash = kindVal === "trash";
@@ -574,7 +676,10 @@
       limit: String(state.photoLimit),
       offset: String(offset),
     });
-    const data = await api(`/api/photos?${params}`);
+    const [data] = await Promise.all([
+      api(`/api/photos?${params}`),
+      loadAllClusterOptions(),
+    ]);
     state.photos = data.items || [];
     state.photoTotal = data.total || 0;
     state.selectedGalleryKeys.clear();
@@ -586,6 +691,9 @@
   function renderPhotoGallery(isTrash, trashedTotal) {
     const host = $("#photo-gallery");
     $("#photo-count").textContent = `Hiển thị ${state.photos.length} / ${state.photoTotal} ảnh`;
+
+    const clusterBar = $("#gallery-cluster-bar");
+    if (clusterBar) clusterBar.classList.toggle("hidden", isTrash);
 
     const btnTrash = $("#btn-photo-trash-sel");
     const btnRestore = $("#btn-photo-restore-sel");
@@ -602,6 +710,7 @@
       btnTrash.textContent = n > 0 ? `🗑 Xóa ${n} ảnh vào Thùng rác` : "🗑 Xóa vào Thùng rác";
       btnRestore.disabled = n === 0;
       btnRestore.textContent = n > 0 ? `↩ Khôi phục ${n} ảnh` : "↩ Khôi phục đã chọn";
+      updateGalClusterBtns();
     };
     updateSelBtns();
 
@@ -616,12 +725,22 @@
     host.innerHTML = state.photos
       .map((p) => {
         const extCls = p.ext === "png" ? "png" : "";
-        const kindTag =
-          p.identity_kind === "resident"
-            ? `<span class="pill pill-blue">Cư dân #${p.resident_id ?? "?"}</span>`
-            : p.identity_kind === "visitor"
-            ? `<span class="pill">V#${p.visitor_id ?? "?"}${p.cluster_id ? ` · C#${p.cluster_id}` : ""}</span>`
-            : `<span class="pill">unidentified</span>`;
+        let kindTag = "";
+        if (p.identity_kind === "resident") {
+          kindTag = `<span class="pill pill-blue">Cư dân #${p.resident_id ?? "?"}</span>`;
+        } else if (p.cluster_id) {
+          const cLbl = p.cluster_name ? ` · ${esc(p.cluster_name)}` : "";
+          const vMark = p.cluster_verified ? " ✓" : "";
+          kindTag =
+            `<button type="button" class="pill pill-blue pill-link" data-gal-open-cid="${p.cluster_id}" title="Mở chi tiết cụm #${p.cluster_id}">C#${p.cluster_id}${cLbl}${vMark}</button>` +
+            `<span class="pill">V#${p.visitor_id ?? "?"}</span>`;
+        } else {
+          const srcPill =
+            p.identity_kind === "visitor"
+              ? `<span class="pill">V#${p.visitor_id ?? "?"}</span>`
+              : `<span class="pill">unidentified</span>`;
+          kindTag = `<span class="pill pill-warn">Chưa phân cụm</span>${srcPill}`;
+        }
         const dimTxt = p.image_width && p.image_height ? `${p.image_width}×${p.image_height}` : "";
         const sharpTxt = p.sharpness != null ? `nét ${Math.round(p.sharpness)}` : "";
         const detTxt = p.det_score != null ? `det ${Number(p.det_score).toFixed(2)}` : "";
@@ -671,6 +790,13 @@
         else state.selectedGalleryKeys.add(tk);
         syncGal();
       });
+    });
+
+    $$("#photo-gallery [data-gal-open-cid]").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        openDetail(Number(btn.dataset.galOpenCid));
+      };
     });
 
     $$("#photo-gallery [data-gal-crop]").forEach((btn) => {
@@ -1185,6 +1311,43 @@
     toast("Đang tải bản sao lưu people_labels.db...");
   };
 
+  $("#btn-sync-new").onclick = async () => {
+    const btn = $("#btn-sync-new");
+    btn.disabled = true;
+    btn.textContent = "Đang nạp...";
+    try {
+      const res = await api("/api/sync-new-visitors", {
+        method: "POST",
+        body: JSON.stringify({
+          threshold: Number($("#thr-slider").value),
+          min_sharpness: Number($("#min-sharpness").value || 0),
+          min_quality: Number($("#min-quality").value || 0),
+          min_det_score: Number($("#min-det-score").value || 0),
+          since_date: $("#since-date").value || "",
+        }),
+      });
+      if (res.new_visitors === 0 && res.updated_existing_clusters === 0) {
+        toast("Không có khách mới nào đạt bộ lọc hiện tại");
+      } else {
+        const parts = [];
+        if (res.new_visitors > 0) {
+          parts.push(`nạp ${res.new_visitors} khách mới → ${res.new_clusters} cụm mới`);
+        }
+        if (res.updated_existing_clusters > 0) {
+          parts.push(`cập nhật ${res.updated_existing_clusters} cụm cũ có lượt đi mới`);
+        }
+        toast(`Đã ${parts.join(", ")} (${res.duration_ms} ms)`);
+      }
+      await Promise.all([loadSummary(), loadClusters()]);
+      if (state.tab === "review") await loadSuggestions();
+    } catch (err) {
+      toast(`Lỗi nạp khách mới: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "+ Nạp khách mới";
+    }
+  };
+
   $("#btn-recluster").onclick = async () => {
     if (
       !window.confirm(
@@ -1371,6 +1534,102 @@
   $("#photo-min-det").onchange = () => { state.photoPage = 0; loadPhotos(); };
   $("#photo-since-date").onchange = () => { state.photoPage = 0; loadPhotos(); };
 
+  const galSearchInput = $("#gal-target-search");
+  galSearchInput.addEventListener("focus", () => {
+    if ($("#gal-target-cluster").value) galSearchInput.select();
+    state.galHighlightIdx = -1;
+    renderGalDropdown($("#gal-target-cluster").value ? "" : galSearchInput.value);
+  });
+  galSearchInput.addEventListener("input", () => {
+    $("#gal-target-cluster").value = "";
+    $("#gal-target-clear").classList.toggle("hidden", !galSearchInput.value);
+    state.galHighlightIdx = 0;
+    updateGalClusterBtns();
+    renderGalDropdown(galSearchInput.value);
+  });
+  galSearchInput.addEventListener("keydown", (e) => {
+    const dd = $("#gal-target-dropdown");
+    if (dd.classList.contains("hidden")) return;
+    const matches = filterGalOptions($("#gal-target-cluster").value ? "" : galSearchInput.value).slice(0, 150);
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (matches.length) {
+        state.galHighlightIdx = (state.galHighlightIdx + 1) % matches.length;
+        renderGalDropdown($("#gal-target-cluster").value ? "" : galSearchInput.value);
+        dd.querySelector(".move-picker-item.active")?.scrollIntoView({ block: "nearest" });
+      }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (matches.length) {
+        state.galHighlightIdx = (state.galHighlightIdx - 1 + matches.length) % matches.length;
+        renderGalDropdown($("#gal-target-cluster").value ? "" : galSearchInput.value);
+        dd.querySelector(".move-picker-item.active")?.scrollIntoView({ block: "nearest" });
+      }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const idx = state.galHighlightIdx >= 0 ? state.galHighlightIdx : 0;
+      if (matches[idx]) setGalTarget(matches[idx]);
+    } else if (e.key === "Escape") {
+      dd.classList.add("hidden");
+    }
+  });
+  galSearchInput.addEventListener("blur", () => {
+    setTimeout(() => $("#gal-target-dropdown").classList.add("hidden"), 120);
+  });
+  $("#gal-target-clear").onclick = () => {
+    setGalTarget(null);
+    galSearchInput.focus();
+  };
+
+  $("#btn-gal-assign").onclick = async () => {
+    const keys = Array.from(state.selectedGalleryKeys);
+    const targetCid = Number($("#gal-target-cluster").value || 0);
+    if (!keys.length || !targetCid) return;
+    const btn = $("#btn-gal-assign");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/photos/assign", {
+        method: "POST",
+        body: JSON.stringify({ trip_keys: keys, target_cluster_id: targetCid }),
+      });
+      const skipTxt = res.skipped_resident > 0 ? ` (bỏ qua ${res.skipped_resident} ảnh cư dân)` : "";
+      toast(`Đã gán ảnh vào cụm #${targetCid}${skipTxt}`);
+      await Promise.all([loadSummary(), loadClusters(), loadPhotos()]);
+    } catch (err) {
+      toast(`Lỗi gán cụm: ${friendlyApiError(err.message)}`);
+    } finally {
+      updateGalClusterBtns();
+    }
+  };
+
+  $("#btn-gal-create").onclick = async () => {
+    const keys = Array.from(state.selectedGalleryKeys);
+    if (!keys.length) return;
+    const displayName = $("#gal-new-name").value.trim();
+    const verified = $("#gal-new-verified").checked;
+    const btn = $("#btn-gal-create");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/photos/create-cluster", {
+        method: "POST",
+        body: JSON.stringify({
+          trip_keys: keys,
+          display_name: displayName,
+          verified,
+        }),
+      });
+      const nameTxt = displayName ? ` (${displayName})` : "";
+      toast(`Đã tạo cụm mới #${res.cluster_id}${nameTxt}`);
+      $("#gal-new-name").value = "";
+      $("#gal-new-verified").checked = false;
+      await Promise.all([loadSummary(), loadClusters(), loadPhotos()]);
+    } catch (err) {
+      toast(`Lỗi tạo cụm mới: ${friendlyApiError(err.message)}`);
+    } finally {
+      updateGalClusterBtns();
+    }
+  };
+
   $("#btn-photo-select-all").onclick = () => {
     const allSelected =
       state.photos.length > 0 && state.selectedGalleryKeys.size === state.photos.length;
@@ -1391,6 +1650,7 @@
     $("#btn-photo-restore-sel").disabled = n === 0;
     $("#btn-photo-restore-sel").textContent =
       n > 0 ? `↩ Khôi phục ${n} ảnh` : "↩ Khôi phục đã chọn";
+    updateGalClusterBtns();
   };
 
   $("#btn-photo-trash-sel").onclick = async () => {

@@ -650,6 +650,43 @@ tr.highlight { background: rgba(79, 140, 255, 0.12); }
   color: var(--muted);
   font-size: 12px;
 }
+.gallery-cluster-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.gallery-cluster-bar.hidden { display: none; }
+.gallery-cluster-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.gallery-cluster-sep {
+  width: 1px;
+  height: 26px;
+  background: var(--border);
+}
+.pill-link {
+  cursor: pointer;
+  border: 1px solid rgba(79, 140, 255, 0.45);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pill-link:hover { filter: brightness(1.18); }
+.pill-warn {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fcd34d;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
 .crop-backdrop { z-index: 50; }
 .crop-modal { max-width: 620px; }
 .crop-toolbar {

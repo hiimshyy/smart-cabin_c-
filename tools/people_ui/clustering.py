@@ -842,6 +842,241 @@ def run_clustering(
     }
 
 
+def ingest_new_visitors(
+    traffic_db_path: str | Path,
+    store: PeopleStore,
+    threshold: Optional[float] = None,
+    min_quality: Optional[float] = None,
+    min_sharpness: Optional[float] = None,
+    since_date: Optional[str] = None,
+    min_det_score: Optional[float] = None,
+    dim: int = 512,
+) -> Dict[str, Any]:
+    """Ingest newly arrived visitors into new clusters without disturbing any existing cluster.
+
+    - Existing clusters (both verified and unverified) keep their exact cluster_id,
+      membership, and labels; only trip counts / timestamps are refreshed in-place
+      when an existing visitor accumulated new trips.
+    - Truly new active visitors (not yet in cluster_members) matching the active
+      quality/sharpness/det/date filters are clustered among themselves and appended
+      at MAX(cluster_id) + 1.
+    """
+    t0 = time.perf_counter()
+    meta = store.get_cluster_meta() or {}
+    thr = max(
+        0.20,
+        min(0.90, float(meta.get("threshold", 0.48) if threshold is None else threshold)),
+    )
+    min_q = max(
+        0.0,
+        min(1.0, float(meta.get("min_quality", 0.0) if min_quality is None else min_quality)),
+    )
+    min_sh = max(
+        0.0,
+        float(meta.get("min_sharpness", 0.0) if min_sharpness is None else min_sharpness),
+    )
+    min_det = max(
+        0.0,
+        min(1.0, float(meta.get("min_det_score", 0.0) if min_det_score is None else min_det_score)),
+    )
+    since_clean = str((meta.get("since_date", "") if since_date is None else since_date) or "").strip()
+    since_ms = parse_since_date_ms(since_clean)
+
+    trashed_keys = store.get_trashed_trip_keys()
+    trashed_imgs = {
+        str(t["face_image"]) for t in store.get_trashed_photos() if t.get("face_image")
+    }
+    all_visitors = load_active_visitors(
+        traffic_db_path, min_quality=0.0, dim=dim, trashed_trip_keys=trashed_keys
+    )
+    existing_members = store.get_all_cluster_members()
+    existing_brief = store.get_all_clusters_brief()
+    existing_vids: Set[int] = {v for vids in existing_members.values() for v in vids}
+
+    overrides = store.get_overrides()
+    people_map = store.get_people()
+    must_links, cannot_links = store.get_constraints()
+
+    def _build_snapshot(
+        cid: int, members: List[int], forced_pid: Optional[int], force_pid: bool
+    ) -> Tuple[Dict[str, Any], List[Tuple[int, float]]]:
+        all_trips: List[Dict[str, Any]] = []
+        total_trips = 0
+        first_ms = min(all_visitors[v]["first_seen_ms"] for v in members)
+        last_ms = max(all_visitors[v]["last_seen_ms"] for v in members)
+        cover_vid = max(
+            members,
+            key=lambda v: (
+                1 if all_visitors[v]["cover_image"] else 0,
+                all_visitors[v]["cover_quality"],
+                all_visitors[v]["trip_count"],
+                -v,
+            ),
+        )
+        for v in members:
+            total_trips += all_visitors[v]["trip_count"]
+            all_trips.extend(all_visitors[v]["trips"])
+
+        Xm = np.stack([all_visitors[v]["rep_vec"] for v in members], axis=0)
+        Sm = np.clip(Xm @ Xm.T, -1.0, 1.0)
+        np.fill_diagonal(Sm, 1.0)
+        avg_sim = (
+            float(np.mean(Sm[np.triu_indices(len(members), k=1)]))
+            if len(members) > 1
+            else 1.0
+        )
+
+        if force_pid:
+            person_id = forced_pid
+        else:
+            pid_counts = Counter(
+                overrides[v]["person_id"]
+                for v in members
+                if v in overrides and overrides[v].get("person_id") is not None
+            )
+            person_id = pid_counts.most_common(1)[0][0] if pid_counts else None
+
+        cover_img = all_visitors[cover_vid]["cover_image"]
+        if person_id is not None and person_id in people_map:
+            ov_cover = str(people_map[person_id].get("cover_image_override") or "")
+            if ov_cover and os.path.isfile(ov_cover) and ov_cover not in trashed_imgs:
+                cover_img = ov_cover
+
+        c_idx = members.index(cover_vid)
+        member_sims = [(v, round(float(Sm[i, c_idx]), 4)) for i, v in enumerate(members)]
+        row = {
+            "cluster_id": int(cid),
+            "person_id": person_id,
+            "member_count": len(members),
+            "trip_count": total_trips,
+            "avg_sim": round(avg_sim, 4),
+            "cover_visitor_id": cover_vid,
+            "cover_image": cover_img,
+            "cover_quality": round(float(all_visitors[cover_vid]["cover_quality"]), 4),
+            "top_floor_out": _mode_floor(all_trips, "floor_out"),
+            "top_floor_in": _mode_floor(all_trips, "floor_in"),
+            "first_seen_ms": first_ms,
+            "last_seen_ms": last_ms,
+        }
+        return row, member_sims
+
+    # 1. Refresh ONLY existing clusters whose existing visitors received new rides.
+    updated_existing = 0
+    for cid, vids in existing_members.items():
+        brief = existing_brief.get(cid)
+        if not brief:
+            continue
+        active_vids = [v for v in vids if v in all_visitors]
+        if not active_vids:
+            continue
+        live_trips = sum(all_visitors[v]["trip_count"] for v in active_vids)
+        live_last = max(all_visitors[v]["last_seen_ms"] for v in active_vids)
+        if (
+            live_trips != int(brief["trip_count"])
+            or live_last != int(brief["last_seen_ms"])
+            or len(active_vids) != int(brief["member_count"])
+        ):
+            row, m_sims = _build_snapshot(
+                cid, active_vids, forced_pid=brief["person_id"], force_pid=True
+            )
+            store.upsert_cluster_snapshot(cid, row, m_sims)
+            updated_existing += 1
+
+    # 2. Filter newly arrived visitors (not yet in any existing cluster).
+    new_pool: Dict[int, Dict[str, Any]] = {
+        vid: info
+        for vid, info in all_visitors.items()
+        if vid not in existing_vids and (min_q <= 0.0 or info["cover_quality"] >= min_q)
+    }
+    if since_ms is not None:
+        new_pool = {
+            vid: info for vid, info in new_pool.items() if info["last_seen_ms"] >= since_ms
+        }
+    if min_det > 0.0 and new_pool:
+        new_pool = {
+            vid: info
+            for vid, info in new_pool.items()
+            if (info.get("max_det_score") is not None and info["max_det_score"] >= min_det)
+        }
+    if min_sh > 0.0 and new_pool:
+        cover_paths = [
+            info["cover_image"] for info in new_pool.values() if info.get("cover_image")
+        ]
+        img_metrics = ensure_image_metrics(cover_paths, store=store)
+        new_pool = {
+            vid: info
+            for vid, info in new_pool.items()
+            if info.get("cover_image")
+            and img_metrics.get(info["cover_image"], {}).get("sharpness", 0.0) >= min_sh
+        }
+
+    new_vids = sorted(new_pool.keys())
+    new_groups: List[List[int]] = []
+    if len(new_vids) == 1:
+        new_groups = [[new_vids[0]]]
+    elif len(new_vids) > 1:
+        idx_map = {v: i for i, v in enumerate(new_vids)}
+        Xn = np.stack([all_visitors[v]["rep_vec"] for v in new_vids], axis=0)
+        Sn = np.clip(Xn @ Xn.T, -1.0, 1.0)
+        np.fill_diagonal(Sn, 1.0)
+        Dn = np.clip(1.0 - Sn, 0.0, 2.0).astype(np.float64)
+        np.fill_diagonal(Dn, 0.0)
+        for a, b in must_links:
+            if a in idx_map and b in idx_map:
+                ia, ib = idx_map[a], idx_map[b]
+                Dn[ia, ib] = 0.0
+                Dn[ib, ia] = 0.0
+        for a, b in cannot_links:
+            if a in idx_map and b in idx_map:
+                ia, ib = idx_map[a], idx_map[b]
+                Dn[ia, ib] = 2.0
+                Dn[ib, ia] = 2.0
+        condensed = squareform(Dn, checks=False)
+        Z = linkage(condensed, method="average")
+        labels = fcluster(Z, t=1.0 - thr, criterion="distance")
+        by_lbl: Dict[int, List[int]] = {}
+        for vid, lbl in zip(new_vids, labels):
+            by_lbl.setdefault(int(lbl), []).append(vid)
+        raw_groups = list(by_lbl.values())
+        groups = _enforce_cannot_link(raw_groups, idx_map, Sn, cannot_links, all_visitors)
+        new_groups = _enforce_must_link(groups, must_links, cannot_links)
+
+    # Sort new clusters by trip_count desc and append at MAX(cluster_id) + 1.
+    prepared: List[Tuple[Dict[str, Any], List[Tuple[int, float]]]] = []
+    for members in new_groups:
+        row, m_sims = _build_snapshot(0, members, forced_pid=None, force_pid=False)
+        prepared.append((row, m_sims))
+    prepared.sort(
+        key=lambda rm: (
+            -rm[0]["trip_count"],
+            -rm[0]["member_count"],
+            rm[0]["cover_visitor_id"],
+        )
+    )
+
+    next_cid = store.next_cluster_id()
+    new_cluster_ids: List[int] = []
+    for row, m_sims in prepared:
+        cid = next_cid
+        next_cid += 1
+        row["cluster_id"] = cid
+        store.upsert_cluster_snapshot(cid, row, m_sims)
+        new_cluster_ids.append(cid)
+
+    counts = store.sync_cluster_meta_counts()
+    duration_ms = (time.perf_counter() - t0) * 1000.0
+    return {
+        "ok": True,
+        "new_visitors": len(new_vids),
+        "new_clusters": len(new_cluster_ids),
+        "new_cluster_ids": new_cluster_ids,
+        "updated_existing_clusters": updated_existing,
+        "visitor_count": counts["visitor_count"],
+        "cluster_count": counts["cluster_count"],
+        "duration_ms": round(duration_ms, 1),
+    }
+
+
 def compute_merge_suggestions(
     traffic_db_path: str | Path,
     store: PeopleStore,

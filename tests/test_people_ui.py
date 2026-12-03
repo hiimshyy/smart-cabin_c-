@@ -1079,6 +1079,245 @@ class TestPeopleHttpApi(unittest.TestCase):
             names = [r[0] for r in dconn.execute("SELECT display_name FROM people WHERE verified=1;")]
             self.assertIn("Locked Person", names)
 
+    def test_ingest_new_visitors_preserves_existing_clusters(self) -> None:
+        # Snapshot ALL existing unverified clusters before new arrivals.
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        self.assertEqual(code, 200)
+        before_items = json.loads(raw)["items"]
+        before_by_cid = {c["cluster_id"]: c for c in before_items}
+        cid_7 = next(c["cluster_id"] for c in before_items if c["trip_count"] == 1)
+
+        # Simulate new arrivals in traffic.db:
+        # - v8 & v9: brand-new person (same vector -> should merge into 1 new cluster)
+        # - v10: brand-new visitor whose vector == e0 (MUST NOT disturb existing cluster {1,2}!)
+        # - 1 extra trip on existing v7 -> existing cid_7 trip_count should refresh 1 -> 2 in-place
+        day_dir = self.paths["faces_dir"] / "2026-12-03"
+        day_dir.mkdir(parents=True, exist_ok=True)
+        arr = np.full((112, 112, 3), 25, dtype=np.uint8)
+        for y in range(0, 112, 8):
+            for x in range(0, 112, 8):
+                if ((x // 8) + (y // 8)) % 2 == 0:
+                    arr[y : y + 8, x : x + 8] = 235
+
+        e_new = np.zeros(512, dtype=np.float32)
+        e_new[15] = 1.0
+        e0 = np.zeros(512, dtype=np.float32)
+        e0[0] = 1.0
+        ts_new = 1796260000000
+
+        with sqlite3.connect(self.paths["traffic_db"]) as conn:
+            for vid, vec in ((8, e_new), (9, e_new), (10, e0)):
+                img_p = day_dir / f"v{vid}.png"
+                Image.fromarray(arr).save(img_p, format="PNG")
+                conn.execute(
+                    "INSERT INTO visitors (id, first_seen_ms, last_seen_ms, trip_count, status) "
+                    "VALUES (?, ?, ?, 1, 'active');",
+                    (vid, ts_new + vid * 1000, ts_new + vid * 1000),
+                )
+                conn.execute(
+                    "INSERT INTO visitor_embeddings (visitor_id, vector, quality, created_at_ms) "
+                    "VALUES (?, ?, 0.90, ?);",
+                    (vid, vec.tobytes(), ts_new + vid * 1000),
+                )
+                conn.execute(
+                    "INSERT INTO passenger_trips "
+                    "(trip_key, identity_kind, visitor_id, entered_at_ms, floor_in, floor_out, "
+                    " face_image, face_det_score, face_sharpness, face_px) "
+                    "VALUES (?, 'visitor', ?, ?, 1, 9, ?, 0.91, 450.0, 160);",
+                    (f"t-{vid}-0", vid, ts_new + vid * 1000, str(img_p.resolve())),
+                )
+            # Extra trip for existing v7
+            v7_img = day_dir / "v7_new.png"
+            Image.fromarray(arr).save(v7_img, format="PNG")
+            conn.execute(
+                "INSERT INTO passenger_trips "
+                "(trip_key, identity_kind, visitor_id, entered_at_ms, floor_in, floor_out, "
+                " face_image, face_det_score, face_sharpness, face_px) "
+                "VALUES ('t-7-new', 'visitor', 7, ?, 1, 12, ?, 0.90, 420.0, 150);",
+                (ts_new + 99000, str(v7_img.resolve())),
+            )
+            conn.execute(
+                "UPDATE visitors SET trip_count = 2, last_seen_ms = ? WHERE id = 7;",
+                (ts_new + 99000,),
+            )
+
+        # Call POST /api/sync-new-visitors
+        code, raw, _ = self._req(
+            "/api/sync-new-visitors",
+            method="POST",
+            body={"threshold": 0.48, "min_sharpness": 100},
+        )
+        self.assertEqual(code, 200)
+        res = json.loads(raw)
+        self.assertEqual(res["new_visitors"], 3)
+        self.assertEqual(res["new_clusters"], 2)  # {8,9} and {10}
+        self.assertEqual(res["updated_existing_clusters"], 1)  # cid_7 refreshed 1 -> 2 trips
+        self.assertEqual(res["cluster_count"], 6)
+        self.assertEqual(res["visitor_count"], 10)
+
+        # Verify ALL 4 existing clusters kept their exact IDs and member counts!
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        after_by_cid = {c["cluster_id"]: c for c in json.loads(raw)["items"]}
+        for cid, old in before_by_cid.items():
+            self.assertIn(cid, after_by_cid)
+            self.assertEqual(after_by_cid[cid]["member_count"], old["member_count"])
+            if cid == cid_7:
+                self.assertEqual(after_by_cid[cid]["trip_count"], 2)
+            else:
+                self.assertEqual(after_by_cid[cid]["trip_count"], old["trip_count"])
+
+        # Idempotent second call -> 0 new visitors, 0 updates.
+        code, raw, _ = self._req(
+            "/api/sync-new-visitors",
+            method="POST",
+            body={"threshold": 0.48, "min_sharpness": 100},
+        )
+        self.assertEqual(code, 200)
+        res2 = json.loads(raw)
+        self.assertEqual(res2["new_visitors"], 0)
+        self.assertEqual(res2["new_clusters"], 0)
+        self.assertEqual(res2["updated_existing_clusters"], 0)
+
+        # Update expected traffic_db hash because this test inserted synthetic new arrivals.
+        self.traffic_sha = _sha256(self.paths["traffic_db"])
+
+    def test_gallery_unclustered_assign_and_create_cluster(self) -> None:
+        # Seed 2 unclustered visitors (v8, v9), 2 unidentified photos (t-unid-a, t-unid-b),
+        # and 1 resident photo (t-res-a) directly in traffic.db without reclustering.
+        day_dir = self.paths["faces_dir"] / "2026-12-03"
+        day_dir.mkdir(parents=True, exist_ok=True)
+        arr = np.full((112, 112, 3), 200, dtype=np.uint8)
+        ts_new = 1796265000000
+        e_v8 = np.zeros(512, dtype=np.float32)
+        e_v8[20] = 1.0
+        e_v9 = np.zeros(512, dtype=np.float32)
+        e_v9[21] = 1.0
+
+        with sqlite3.connect(self.paths["traffic_db"]) as conn:
+            for vid, vec in ((8, e_v8), (9, e_v9)):
+                p = day_dir / f"gal_v{vid}.png"
+                Image.fromarray(arr).save(p, format="PNG")
+                conn.execute(
+                    "INSERT INTO visitors (id, first_seen_ms, last_seen_ms, trip_count, status) "
+                    "VALUES (?, ?, ?, 1, 'active');",
+                    (vid, ts_new + vid * 1000, ts_new + vid * 1000),
+                )
+                conn.execute(
+                    "INSERT INTO visitor_embeddings (visitor_id, vector, quality, created_at_ms) "
+                    "VALUES (?, ?, 0.90, ?);",
+                    (vid, vec.tobytes(), ts_new + vid * 1000),
+                )
+                conn.execute(
+                    "INSERT INTO passenger_trips "
+                    "(trip_key, identity_kind, visitor_id, entered_at_ms, floor_in, floor_out, "
+                    " face_image, face_det_score, face_sharpness, face_px) "
+                    "VALUES (?, 'visitor', ?, ?, 1, 8, ?, 0.90, 400.0, 150);",
+                    (f"t-gal-v{vid}", vid, ts_new + vid * 1000, str(p.resolve())),
+                )
+            for tag in ("a", "b"):
+                p = day_dir / f"gal_unid_{tag}.png"
+                Image.fromarray(arr).save(p, format="PNG")
+                conn.execute(
+                    "INSERT INTO passenger_trips "
+                    "(trip_key, identity_kind, visitor_id, entered_at_ms, floor_in, floor_out, "
+                    " face_image, face_det_score, face_sharpness, face_px) "
+                    "VALUES (?, 'unidentified', NULL, ?, 1, 5, ?, 0.82, 410.0, 145);",
+                    (f"t-unid-{tag}", ts_new + 30000 + ord(tag), str(p.resolve())),
+                )
+            res_p = day_dir / "gal_res.png"
+            Image.fromarray(arr).save(res_p, format="PNG")
+            conn.execute(
+                "INSERT INTO passenger_trips "
+                "(trip_key, identity_kind, resident_id, visitor_id, entered_at_ms, floor_in, "
+                " floor_out, face_image, face_det_score, face_sharpness, face_px) "
+                "VALUES ('t-res-a', 'resident', 10, NULL, ?, 1, 12, ?, 0.95, 450.0, 170);",
+                (ts_new + 40000, str(res_p.resolve())),
+            )
+
+        # 1. GET /api/photos?kind=unclustered returns ONLY the 4 unclustered photos (excludes resident & clustered).
+        code, raw, _ = self._req("/api/photos?kind=unclustered&limit=50")
+        self.assertEqual(code, 200)
+        uncl = json.loads(raw)
+        self.assertEqual(uncl["total"], 4)
+        self.assertEqual(
+            {it["trip_key"] for it in uncl["items"]},
+            {"t-gal-v8", "t-gal-v9", "t-unid-a", "t-unid-b"},
+        )
+
+        # Snapshot existing clusters before assign/create.
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        init_cids = {c["cluster_id"] for c in json.loads(raw)["items"]}
+        cid_7 = next(c["cluster_id"] for c in json.loads(raw)["items"] if c["trip_count"] == 1)
+
+        # 2. Assign v8 + unidentified t-unid-a + resident t-res-a into existing cid_7 in-place.
+        code, raw, _ = self._req(
+            "/api/photos/assign",
+            method="POST",
+            body={
+                "trip_keys": ["t-gal-v8", "t-unid-a", "t-res-a"],
+                "target_cluster_id": cid_7,
+            },
+        )
+        self.assertEqual(code, 200)
+        asg = json.loads(raw)
+        self.assertEqual(asg["assigned_visitors"], 1)
+        self.assertEqual(asg["attached_unidentified"], 1)
+        self.assertEqual(asg["skipped_resident"], 1)
+
+        # Verify cid_7 now contains t-gal-v8 and t-unid-a, and all cluster IDs stayed unchanged!
+        code, raw, _ = self._req(f"/api/clusters/{cid_7}")
+        d7_tks = {p["trip_key"] for p in json.loads(raw)["photos"]}
+        self.assertIn("t-gal-v8", d7_tks)
+        self.assertIn("t-unid-a", d7_tks)
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        self.assertEqual({c["cluster_id"] for c in json.loads(raw)["items"]}, init_cids)
+
+        # Unclustered queue shrinks from 4 -> 2 (only t-gal-v9 and t-unid-b left!).
+        code, raw, _ = self._req("/api/photos?kind=unclustered&limit=50")
+        self.assertEqual(
+            {it["trip_key"] for it in json.loads(raw)["items"]},
+            {"t-gal-v9", "t-unid-b"},
+        )
+
+        # 3. Creating a new cluster from ONLY an unidentified photo is cleanly rejected (400).
+        code, raw, _ = self._req(
+            "/api/photos/create-cluster",
+            method="POST",
+            body={"trip_keys": ["t-unid-b"], "display_name": "Should Fail"},
+        )
+        self.assertEqual(code, 400)
+        self.assertEqual(json.loads(raw)["error"], "no_embedding_for_new_cluster")
+
+        # 4. Creating a new cluster from visitor t-gal-v9 + unidentified t-unid-b succeeds!
+        code, raw, _ = self._req(
+            "/api/photos/create-cluster",
+            method="POST",
+            body={
+                "trip_keys": ["t-gal-v9", "t-unid-b"],
+                "display_name": "Khach Moi",
+                "verified": True,
+            },
+        )
+        self.assertEqual(code, 200)
+        cr = json.loads(raw)
+        new_cid = cr["cluster_id"]
+        self.assertGreater(new_cid, max(init_cids))
+        self.assertEqual(cr["attached_unidentified"], 1)
+
+        # Verify new cluster has BOTH photos, display_name="Khach Moi", verified=1,
+        # and unclustered queue is now empty (0)!
+        code, raw, _ = self._req(f"/api/clusters/{new_cid}")
+        dnew = json.loads(raw)
+        self.assertEqual(dnew["display_name"], "Khach Moi")
+        self.assertEqual(dnew["verified"], 1)
+        self.assertEqual({p["trip_key"] for p in dnew["photos"]}, {"t-gal-v9", "t-unid-b"})
+
+        code, raw, _ = self._req("/api/photos?kind=unclustered&limit=50")
+        self.assertEqual(json.loads(raw)["total"], 0)
+
+        # Update expected traffic_db hash because this test mutated synthetic trips.
+        self.traffic_sha = _sha256(self.paths["traffic_db"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
