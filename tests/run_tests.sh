@@ -216,6 +216,14 @@ g++ -std=c++17 -Isrc \
     -o "$OUT/test_resident_self_enroll" && "$OUT/test_resident_self_enroll" || fail=1
 
 echo ""
+echo "== Track recognition accumulator (multi-frame fusion + top-2 margin) =="
+g++ -std=c++17 -Isrc \
+    tests/test_track_recog_accumulator.cpp src/track_recog_accumulator.cpp \
+    src/match_engine.cpp src/log/logger.cpp \
+    -lpthread \
+    -o "$OUT/test_track_recog_accumulator" && "$OUT/test_track_recog_accumulator" || fail=1
+
+echo ""
 echo "== Trip assembler =="
 g++ -std=c++17 -Isrc $(pkg-config --cflags opencv4) \
     tests/test_trip_assembler.cpp src/trip_assembler.cpp src/elevator_state.cpp \

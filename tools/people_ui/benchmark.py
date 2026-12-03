@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Tuple
 
 import numpy as np
 
-from .clustering import load_active_visitors
+from .clustering import _decode_vec, load_active_visitors, open_readonly_sqlite
 from .store import PeopleStore
 
 DEFAULT_THRESHOLDS = [0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60]
@@ -186,3 +186,156 @@ def benchmark_to_csv(report: Dict[str, Any]) -> str:
             ]
         )
     return buf.getvalue()
+
+
+def compute_resident_id_benchmark(
+    traffic_db_path: str | Path,
+    resident_db_path: str | Path,
+    store: PeopleStore,
+    thresholds: List[float] | None = None,
+    margin: float = 0.06,
+    dim: int = 512,
+) -> Dict[str, Any]:
+    """Evaluate real resident matching (id_photo-only vs current id_photo+cabin) against verified clusters.
+
+    Genuine probes = embeddings from verified=1 clusters linked to an active resident.
+    Stranger probes = embeddings from verified=1 clusters NOT linked to any active resident.
+    """
+    thrs = thresholds or [0.35, 0.38, 0.40, 0.42, 0.45, 0.48, 0.50, 0.55]
+    res_p = Path(resident_db_path)
+    if not res_p.exists():
+        return {"ready": False, "reason": "resident_db_missing"}
+
+    gal_id_only: Dict[int, List[np.ndarray]] = {}
+    gal_current: Dict[int, List[np.ndarray]] = {}
+    cabin_emb_count = 0
+    id_emb_count = 0
+    with open_readonly_sqlite(res_p) as conn:
+        for row in conn.execute(
+            """
+            SELECT e.resident_id, e.source, e.vector
+            FROM embeddings e
+            JOIN residents r ON r.id = e.resident_id
+            WHERE r.active = 1;
+            """
+        ):
+            v = _decode_vec(row["vector"], expected_dim=dim)
+            if v is None:
+                continue
+            rid = int(row["resident_id"])
+            src = str(row["source"] or "")
+            gal_current.setdefault(rid, []).append(v)
+            if src in ("id_photo", "admin"):
+                gal_id_only.setdefault(rid, []).append(v)
+                id_emb_count += 1
+            elif src == "cabin":
+                cabin_emb_count += 1
+
+    if not gal_current:
+        return {"ready": False, "reason": "no_resident_embeddings"}
+
+    visitors = load_active_visitors(
+        traffic_db_path,
+        min_quality=0.0,
+        dim=dim,
+        trashed_trip_keys=store.get_trashed_trip_keys(),
+    )
+    people_map = store.get_people()
+    verified_map = store.get_verified_cluster_map()
+
+    gen_probes: List[Tuple[int, np.ndarray]] = []
+    stranger_probes: List[np.ndarray] = []
+    linked_res_ids: set[int] = set()
+    stranger_people = 0
+
+    for pid, info in verified_map.items():
+        p = people_map.get(pid)
+        if not p or int(p.get("verified") or 0) != 1:
+            continue
+        lrid = p.get("linked_resident_id")
+        vecs: List[np.ndarray] = []
+        for vid in info.get("visitor_ids", []):
+            vinfo = visitors.get(vid)
+            if vinfo:
+                vecs.extend(vinfo["embeddings"])
+        if not vecs:
+            continue
+        if lrid is not None and int(lrid) in gal_current:
+            rid = int(lrid)
+            linked_res_ids.add(rid)
+            for v in vecs:
+                gen_probes.append((rid, v))
+        else:
+            stranger_people += 1
+            stranger_probes.extend(vecs)
+
+    if not gen_probes:
+        return {
+            "ready": False,
+            "reason": "need_verified_linked_resident_clusters",
+            "linked_residents": 0,
+            "stranger_people": stranger_people,
+        }
+
+    def _eval_gallery(gal_dict: Dict[int, List[np.ndarray]], use_margin: float) -> List[Dict[str, Any]]:
+        rids = sorted(gal_dict.keys())
+        mats = [np.stack(gal_dict[r], axis=0) for r in rids]
+
+        def _top2(q: np.ndarray) -> Tuple[float, int, float]:
+            best_s, best_r, sec_s = -2.0, -1, -2.0
+            for r, m in zip(rids, mats):
+                s = float(np.max(m @ q))
+                if s > best_s:
+                    sec_s = best_s
+                    best_s = s
+                    best_r = r
+                elif s > sec_s:
+                    sec_s = s
+            return best_s, best_r, sec_s
+
+        gen_scores = [(true_r, *_top2(q)) for true_r, q in gen_probes]
+        str_scores = [_top2(q) for q in stranger_probes]
+        n_g = len(gen_scores)
+        n_s = len(str_scores)
+        out_rows: List[Dict[str, Any]] = []
+        for thr in thrs:
+            tp = wrong = fn = fp_s = 0
+            for true_r, bs, br, ss in gen_scores:
+                margin_ok = (len(rids) < 2) or (bs - ss >= use_margin) or (bs >= thr + 0.12)
+                if bs >= thr and margin_ok:
+                    if br == true_r:
+                        tp += 1
+                    else:
+                        wrong += 1
+                else:
+                    fn += 1
+            for bs, _br, ss in str_scores:
+                margin_ok = (len(rids) < 2) or (bs - ss >= use_margin) or (bs >= thr + 0.12)
+                if bs >= thr and margin_ok:
+                    fp_s += 1
+            out_rows.append(
+                {
+                    "threshold": round(float(thr), 2),
+                    "tar_pct": round(100.0 * tp / n_g, 2) if n_g else 0.0,
+                    "tp": tp,
+                    "fn": fn,
+                    "wrong_resident": wrong,
+                    "stranger_far_pct": round(100.0 * fp_s / n_s, 3) if n_s else 0.0,
+                    "stranger_fp": fp_s,
+                }
+            )
+        return out_rows
+
+    return {
+        "ready": True,
+        "active_residents": len(gal_current),
+        "linked_residents": len(linked_res_ids),
+        "stranger_people": stranger_people,
+        "genuine_probes": len(gen_probes),
+        "stranger_probes": len(stranger_probes),
+        "id_photo_embeddings": id_emb_count,
+        "cabin_embeddings": cabin_emb_count,
+        "margin": round(float(margin), 3),
+        "rows_id_only": _eval_gallery(gal_id_only, 0.0) if gal_id_only else [],
+        "rows_current": _eval_gallery(gal_current, margin),
+    }

@@ -7,7 +7,7 @@
 
 // Strict anti-drift guardrails for self-supervised cabin face enrollment.
 struct ResidentSelfEnrollConfig {
-    float  min_trusted_sim        = 0.55f;                   // anchor to id_photo/admin
+    float  min_trusted_sim        = 0.45f;                   // anchor to id_photo/admin (tuned for cabin tilt domain shift)
     float  min_runner_up_margin   = 0.15f;                   // margin over 2nd-closest resident
     float  min_quality            = 0.75f;                   // 2-tier face quality gate
     float  max_own_sim            = 0.82f;                   // diversity gate (skip near-duplicates)

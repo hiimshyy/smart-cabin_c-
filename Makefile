@@ -60,6 +60,7 @@ APP_ONLY_SRCS := $(SRC_DIR)/app_config.cpp \
                  $(SRC_DIR)/traffic_log_writer.cpp \
                  $(SRC_DIR)/face_quality.cpp \
                  $(SRC_DIR)/resident_self_enroll.cpp \
+                 $(SRC_DIR)/track_recog_accumulator.cpp \
                  $(SRC_DIR)/animal_snapshot_writer.cpp
 
 APP_SRCS_CPP     := $(SRC_DIR)/main.cpp           $(COMMON_SRCS) $(RECOG_SRCS) $(DB_SRCS) $(APP_ONLY_SRCS)

@@ -59,6 +59,8 @@ struct AppConfig {
     bool        preview                 = true;
     bool        fullscreen              = true;
     float       match_threshold         = 0.35f;
+    float       match_margin            = 0.06f; // top-1 vs top-2 resident margin (0 disables)
+    int         min_confirm_hits        = 2;     // independent recog hits before latching track
     TrackerMode tracker_mode            = TrackerMode::Greedy;
     bool        track_conflict_recovery = false;
     bool adaptive_inference = true; // automatic door gating when --iot-ws and YOLO are configured

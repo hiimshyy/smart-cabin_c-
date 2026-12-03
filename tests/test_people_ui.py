@@ -1318,6 +1318,110 @@ class TestPeopleHttpApi(unittest.TestCase):
         # Update expected traffic_db hash because this test mutated synthetic trips.
         self.traffic_sha = _sha256(self.paths["traffic_db"])
 
+    def test_impostor_guard_batch_sync_and_resident_benchmark(self) -> None:
+        # 1. Link & verify cluster {1,2} to resident 10, and mark cluster {3,4} as a verified stranger.
+        # Add a second resident (id=20, vector=e2) so we can test other-resident Impostor Guard too.
+        e2 = np.zeros(512, dtype=np.float32)
+        e2[2] = 1.0
+        with sqlite3.connect(self.paths["resident_db"]) as conn:
+            conn.execute(
+                "INSERT INTO residents (id, name, home_floor, secondary_floor, role, active) "
+                "VALUES (20, 'Resident Beta', 8, -1, 'resident', 1);"
+            )
+            conn.execute(
+                "INSERT INTO embeddings (resident_id, source, dim, vector) "
+                "VALUES (20, 'id_photo', 512, ?);",
+                (e2.tobytes(),),
+            )
+        seeded_res_sha = _sha256(self.paths["resident_db"])
+
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        clusters = json.loads(raw)["items"]
+        cid_12 = next(c["cluster_id"] for c in clusters if c["trip_count"] == 5)  # {1,2}
+        cid_34 = next(c["cluster_id"] for c in clusters if c["trip_count"] == 3)  # {3,4}
+        cid_56 = next(
+            c["cluster_id"]
+            for c in clusters
+            if c["trip_count"] == 3 and c["cluster_id"] != cid_34
+        )  # {5,6} (vector e2 == Resident 20!)
+
+        # Label {1,2} as verified resident 10, and {3,4} as verified stranger.
+        code, _, _ = self._req(
+            f"/api/clusters/{cid_12}/label",
+            method="POST",
+            body={"display_name": "Alpha", "linked_resident_id": 10, "verified": True},
+        )
+        self.assertEqual(code, 200)
+        code, _, _ = self._req(
+            f"/api/clusters/{cid_34}/label",
+            method="POST",
+            body={"display_name": "Verified Stranger", "verified": True},
+        )
+        self.assertEqual(code, 200)
+
+        # 2. Promoting {5,6} (vector e2 == Resident 20) into Resident 10 MUST be blocked by
+        # other-resident Impostor Guard!
+        code, raw, _ = self._req(
+            f"/api/clusters/{cid_56}/promote-to-resident",
+            method="POST",
+            body={"resident_id": 10, "max_add": 3},
+        )
+        self.assertEqual(code, 200)
+        blocked_res = json.loads(raw)
+        self.assertEqual(blocked_res["added"], 0)
+        self.assertEqual(blocked_res["skipped_impostor_resident"], 2)
+
+        # Promoting {3,4} (a verified stranger!) into Resident 10 MUST be blocked by
+        # verified-stranger Impostor Guard!
+        code, raw, _ = self._req(
+            f"/api/clusters/{cid_34}/promote-to-resident",
+            method="POST",
+            body={"resident_id": 10, "max_add": 3},
+        )
+        self.assertEqual(code, 200)
+        blocked_str = json.loads(raw)
+        self.assertEqual(blocked_str["added"], 0)
+        self.assertEqual(blocked_str["skipped_impostor_stranger"], 2)
+        self.assertEqual(_sha256(self.paths["resident_db"]), seeded_res_sha)
+
+        # 3. Dry-run batch sync for verified linked residents ({1,2} -> res 10) leaves residents.db untouched!
+        code, raw, _ = self._req(
+            "/api/residents/sync-linked-cabin",
+            method="POST",
+            body={"dry_run": True, "max_per_resident": 6},
+        )
+        self.assertEqual(code, 200)
+        dry = json.loads(raw)
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual(dry["residents_processed"], 1)
+        self.assertGreaterEqual(dry["added"], 1)  # v2 (cos 0.76 with res10 id_photo < 0.82) passes!
+        self.assertEqual(_sha256(self.paths["resident_db"]), seeded_res_sha)
+
+        # 4. Real batch sync adds safe cabin sample(s) to resident 10.
+        code, raw, _ = self._req(
+            "/api/residents/sync-linked-cabin",
+            method="POST",
+            body={"dry_run": False, "max_per_resident": 6},
+        )
+        self.assertEqual(code, 200)
+        applied = json.loads(raw)
+        self.assertFalse(applied["dry_run"])
+        self.assertEqual(applied["added"], dry["added"])
+
+        # 5. GET /api/benchmark includes resident_eval comparing id_photo vs current DB.
+        code, raw, _ = self._req("/api/benchmark?verified_only=1&margin=0.06")
+        self.assertEqual(code, 200)
+        bench = json.loads(raw)
+        reval = bench.get("resident_eval")
+        self.assertIsNotNone(reval)
+        self.assertTrue(reval["ready"])
+        self.assertEqual(reval["linked_residents"], 1)
+        self.assertEqual(reval["stranger_people"], 1)
+        self.assertGreaterEqual(reval["cabin_embeddings"], 1)
+        self.assertTrue(len(reval["rows_current"]) > 0)
+
+        self.resident_sha = _sha256(self.paths["resident_db"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -30,6 +30,7 @@ if __package__ in (None, ""):
         benchmark_to_csv,
         benchmark_to_markdown,
         compute_far_frr_benchmark,
+        compute_resident_id_benchmark,
     )
     from tools.people_ui.clustering import (
         compute_merge_suggestions,
@@ -52,6 +53,7 @@ if __package__ in (None, ""):
         trips_have_any_embedding,
     )
     from tools.people_ui.resident_store import (
+        batch_promote_linked_residents,
         delete_resident_cabin_embedding,
         list_residents_with_cabin_embeddings,
         promote_visitors_to_resident,
@@ -62,6 +64,7 @@ else:
         benchmark_to_csv,
         benchmark_to_markdown,
         compute_far_frr_benchmark,
+        compute_resident_id_benchmark,
     )
     from .clustering import (
         compute_merge_suggestions,
@@ -84,6 +87,7 @@ else:
         trips_have_any_embedding,
     )
     from .resident_store import (
+        batch_promote_linked_residents,
         delete_resident_cabin_embedding,
         list_residents_with_cabin_embeddings,
         promote_visitors_to_resident,
@@ -570,11 +574,19 @@ def make_handler(ctx: PeopleAppContext):
 
                 if path == "/api/benchmark":
                     verified_only = qs.get("verified_only", ["0"])[0] in ("1", "true", "yes")
+                    margin = float(qs.get("margin", ["0.06"])[0] or "0.06")
                     with ctx.lock:
                         report = compute_far_frr_benchmark(
                             ctx.traffic_db, ctx.store, verified_only=verified_only
                         )
+                        res_eval = compute_resident_id_benchmark(
+                            ctx.traffic_db,
+                            ctx.resident_db,
+                            ctx.store,
+                            margin=margin,
+                        )
                     report["markdown"] = benchmark_to_markdown(report)
+                    report["resident_eval"] = res_eval
                     self._send_json(HTTPStatus.OK, report)
                     return
 
@@ -1053,6 +1065,8 @@ def make_handler(ctx: PeopleAppContext):
                             )
                             return
                         max_add = min(10, max(1, int(body.get("max_add", 3))))
+                        impostor_guard = bool(body.get("impostor_guard", True))
+                        dry_run = bool(body.get("dry_run", False))
                         try:
                             res = promote_visitors_to_resident(
                                 resident_db_path=ctx.resident_db,
@@ -1061,6 +1075,9 @@ def make_handler(ctx: PeopleAppContext):
                                 resident_id=rid,
                                 visitor_ids=target_vids,
                                 max_add=max_add,
+                                labels_store=ctx.store,
+                                impostor_guard=impostor_guard,
+                                dry_run=dry_run,
                             )
                         except KeyError:
                             self._send_json(HTTPStatus.NOT_FOUND, {"error": "resident_not_found"})
@@ -1068,6 +1085,27 @@ def make_handler(ctx: PeopleAppContext):
                         except ValueError as ve:
                             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(ve)})
                             return
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if path == "/api/residents/sync-linked-cabin":
+                    dry_run = bool(body.get("dry_run", False))
+                    max_per = min(10, max(1, int(body.get("max_per_resident", 6))))
+                    max_total = min(20, max(1, int(body.get("max_total_cabin", 15))))
+                    max_other = float(body.get("max_other_resident_sim", 0.38))
+                    max_str = float(body.get("max_stranger_sim", 0.42))
+                    with ctx.lock:
+                        res = batch_promote_linked_residents(
+                            resident_db_path=ctx.resident_db,
+                            traffic_db_path=ctx.traffic_db,
+                            labels_store=ctx.store,
+                            cabin_faces_dir=ctx.cabin_faces_dir,
+                            max_per_resident=max_per,
+                            max_total_cabin=max_total,
+                            max_other_resident_sim=max_other,
+                            max_stranger_sim=max_str,
+                            dry_run=dry_run,
+                        )
                     self._send_json(HTTPStatus.OK, res)
                     return
 

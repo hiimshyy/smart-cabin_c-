@@ -1264,6 +1264,50 @@
       )
       .join("");
 
+    const resEval = data.resident_eval;
+    let resEvalHtml = "";
+    if (resEval && resEval.ready) {
+      const idByThr = new Map((resEval.rows_id_only || []).map((r) => [r.threshold, r]));
+      const resRows = (resEval.rows_current || [])
+        .map((r) => {
+          const base = idByThr.get(r.threshold);
+          const baseTar = base ? `${base.tar_pct.toFixed(1)}%` : "-";
+          const baseFar = base ? `${base.stranger_far_pct.toFixed(2)}%` : "-";
+          const hi = r.threshold === 0.4 || r.threshold === 0.42 ? "highlight" : "";
+          return `
+            <tr class="${hi}">
+              <td><strong>${r.threshold.toFixed(2)}</strong></td>
+              <td>${baseTar} <span class="muted">(FAR ${baseFar})</span></td>
+              <td><strong>${r.tar_pct.toFixed(1)}%</strong> (${r.tp}/${resEval.genuine_probes})</td>
+              <td>${r.wrong_resident}</td>
+              <td>${r.stranger_far_pct.toFixed(2)}% (${r.stranger_fp}/${resEval.stranger_probes})</td>
+            </tr>
+          `;
+        })
+        .join("");
+      resEvalHtml = `
+        <h3 style="margin-top:22px;margin-bottom:6px">Đánh giá Nhận diện Cư dân (<code>residents.db</code> trên tập đã xác nhận)</h3>
+        <div class="muted" style="margin-bottom:8px">
+          Cư dân liên kết: <strong>${resEval.linked_residents}/${resEval.active_residents}</strong> (${resEval.genuine_probes} mẫu) ·
+          Người lạ verified: <strong>${resEval.stranger_people}</strong> (${resEval.stranger_probes} mẫu) ·
+          DB hiện có: <strong>${resEval.id_photo_embeddings}</strong> <code>id_photo</code> + <strong>${resEval.cabin_embeddings}</strong> <code>cabin</code> ·
+          Margin top-2: <code>${resEval.margin}</code>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Ngưỡng</th>
+              <th>Chỉ <code>id_photo</code> (Baseline)</th>
+              <th>DB hiện tại (<code>id_photo + cabin</code>) TAR</th>
+              <th>Nhầm cư dân khác</th>
+              <th>Stranger-FAR (Người lạ vượt ngưỡng)</th>
+            </tr>
+          </thead>
+          <tbody>${resRows}</tbody>
+        </table>
+      `;
+    }
+
     host.innerHTML = `
       <div class="muted">
         Số người đã gán nhãn: <strong>${data.labeled_people}</strong> (${data.labeled_visitors} visitor, ${data.labeled_embeddings} vector) ·
@@ -1285,6 +1329,7 @@
         </thead>
         <tbody>${rowsHtml}</tbody>
       </table>
+      ${resEvalHtml}
     `;
   }
 
@@ -1731,6 +1776,62 @@
     }
   };
 
+  async function runSyncLinkedCabin(dryRun) {
+    if (
+      !dryRun &&
+      !window.confirm(
+        "Đồng bộ mẫu góc cabin (có Impostor Guard lọc mẫu gần người lạ & cư dân khác) vào db/residents.db cho tất cả cư dân đã liên kết verified?\n" +
+          "App nhận diện C++ sẽ tự động nạp lại sau vài giây."
+      )
+    ) {
+      return;
+    }
+    const reportEl = $("#residents-sync-report");
+    try {
+      const res = await api("/api/residents/sync-linked-cabin", {
+        method: "POST",
+        body: JSON.stringify({ dry_run: dryRun, max_per_resident: 6 }),
+      });
+      const modeTitle = dryRun ? "Xem trước đồng bộ mẫu cabin (chưa ghi DB)" : "Đã đồng bộ mẫu cabin vào residents.db";
+      const rowsHtml = (res.items || [])
+        .map(
+          (it) =>
+            `<tr>
+              <td>#${it.resident_id}</td>
+              <td><strong>+${it.added}</strong> (tổng cabin: ${it.total_cabin})</td>
+              <td>${it.skipped_duplicate}</td>
+              <td>${it.skipped_impostor_resident} cư dân / ${it.skipped_impostor_stranger} người lạ</td>
+            </tr>`
+        )
+        .join("");
+      reportEl.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <strong>${modeTitle}</strong>
+          <span class="muted">${res.residents_processed} cư dân · +${res.added} mẫu · chặn Impostor Guard: ${res.skipped_impostor_resident + res.skipped_impostor_stranger}</span>
+        </div>
+        ${
+          rowsHtml
+            ? `<table>
+                <thead><tr><th>Resident ID</th><th>Mẫu cabin thêm</th><th>Trùng góc</th><th>Chặn bởi Impostor Guard</th></tr></thead>
+                <tbody>${rowsHtml}</tbody>
+              </table>`
+            : `<div class="muted">Chưa có cụm verified nào liên kết với cư dân.</div>`
+        }
+      `;
+      reportEl.classList.remove("hidden");
+      toast(
+        dryRun
+          ? `Xem trước: sẽ thêm ${res.added} mẫu cabin cho ${res.residents_processed} cư dân`
+          : `Đã nạp ${res.added} mẫu cabin an toàn vào residents.db`
+      );
+      if (!dryRun) await loadResidentsDetail();
+    } catch (err) {
+      toast(`Lỗi đồng bộ cabin: ${err.message}`);
+    }
+  }
+
+  $("#btn-sync-cabin-preview").onclick = () => runSyncLinkedCabin(true);
+  $("#btn-sync-cabin-apply").onclick = () => runSyncLinkedCabin(false);
   $("#btn-reload-residents").onclick = loadResidentsDetail;
   $("#btn-reload-suggestions").onclick = loadSuggestions;
   $("#btn-run-bench").onclick = loadBenchmark;

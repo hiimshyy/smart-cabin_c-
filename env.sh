@@ -122,14 +122,24 @@ export QT_X11_NO_MITSHM="${QT_X11_NO_MITSHM:-1}"
 face_cabin() {
     local url="${1:-$FACE_CABIN_RTSP_URL}"
     local db="${2:-$FACE_RESIDENT_DB}"
-    local thr="${3:-0.35}"
+    local thr="${3:-${FACE_MATCH_THR:-}}"
     local lat="${4:-100}"
+    local match_args=()
     local record_args=()
     local socketio_args=()
     local inference_args=()
     local occupancy_args=()
     local traffic_args=()
     local preview_args=()
+    if [ -n "$thr" ]; then
+        match_args+=(--match-thr "$thr")
+    fi
+    if [ -n "${FACE_MATCH_MARGIN:-}" ]; then
+        match_args+=(--match-margin "$FACE_MATCH_MARGIN")
+    fi
+    if [ -n "${FACE_MIN_CONFIRM_HITS:-}" ]; then
+        match_args+=(--min-confirm-hits "$FACE_MIN_CONFIRM_HITS")
+    fi
     if [ "${FACE_CABIN_NO_PREVIEW:-0}" = "1" ]; then
         preview_args=(--no-preview)
     fi
@@ -179,7 +189,7 @@ face_cabin() {
         --recog-model "$FACE_RECOG_MODEL" \
         --recog-dim 512 --recog-bgr \
         --resident-db "$db" --cabin-id "$FACE_CABIN_ID" \
-        --match-thr "$thr" \
+        "${match_args[@]}" \
         --person-model "$FACE_PERSON_MODEL" \
         --tracker-mode "$FACE_TRACKER_MODE" \
         --person-thr "$FACE_PERSON_THR" \
@@ -356,12 +366,14 @@ face_detect() {
 # Realtime trên USB cam (dev): YOLO person + tracker + SCRFD + recog + SQLite.
 face_usb() {
     local db="${1:-$FACE_RESIDENT_DB}"
-    local thr="${2:-0.35}"
+    local thr="${2:-${FACE_MATCH_THR:-}}"
+    local match_args=()
+    [ -n "$thr" ] && match_args+=(--match-thr "$thr")
     (cd "$FACE_ROOT" && ./face_recog_app "$FACE_DET_MODEL" \
         --recog-model "$FACE_RECOG_MODEL" \
         --recog-dim 512 --recog-bgr \
         --resident-db "$db" --cabin-id "$FACE_CABIN_ID" \
-        --match-thr "$thr" \
+        "${match_args[@]}" \
         --person-model "$FACE_PERSON_MODEL" \
         --animal-thr "$FACE_ANIMAL_THR")
 }

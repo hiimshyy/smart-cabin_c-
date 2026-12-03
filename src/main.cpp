@@ -58,6 +58,7 @@
 #include "resident_reconcile.h"
 #include "resident_self_enroll.h"
 #include "scrfd_post.h"
+#include "track_recog_accumulator.h"
 #include "yolo_post.h"
 
 #include "animal_snapshot_writer.h"
@@ -345,6 +346,10 @@ int main(int argc, char** argv) {
     std::map<int64_t, Resident>           resident_by_id; // id -> metadata for overlay
     bool                                  use_resident_db = false;
     ResidentSelfEnroller                  self_enroller;
+    TrackRecogConfig                      track_recog_cfg;
+    track_recog_cfg.match_margin          = cfg.match_margin;
+    track_recog_cfg.min_confirm_hits      = cfg.min_confirm_hits;
+    TrackRecogAccumulator                 recog_acc(track_recog_cfg);
     std::string                           resident_cabin_faces_dir;
 
     if (cfg.recog_model_path) {
@@ -1035,8 +1040,10 @@ int main(int argc, char** argv) {
                 resident_by_id               = std::move(candidate.resident_by_id);
                 CatalogReconcileResult reconciled =
                     reconcile_catalog_runtime(candidate.diff, tracker.get(), interaction);
-                for (int id : reconciled.affected_subject_keys)
+                for (int id : reconciled.affected_subject_keys) {
                     confirmed_track_ids.erase(id);
+                    recog_acc.reset_track(id);
+                }
                 catalog_reloader.accept(candidate);
                 const auto format_catalog_ids = [&](const std::set<int64_t>& ids) {
                     std::string formatted;
@@ -1328,7 +1335,12 @@ int main(int argc, char** argv) {
                 FaceQualityResult fq;
                 bool              fq_evaluated      = false;
                 bool              self_enroll_probe = false;
-                if (!need_recog && traffic_enabled && use_resident_db && linked_track &&
+                if (!need_recog && use_resident_db && linked_track &&
+                    linked_track->identity.resident_id < 0 &&
+                    recog_acc.wants_fast_retry(linked_track->id, tracker_frame.timestamp_ms)) {
+                    need_recog          = true;
+                    face_labels[f].stat = 'r';
+                } else if (!need_recog && traffic_enabled && use_resident_db && linked_track &&
                     linked_track->identity.resident_id < 0 &&
                     (linked_track->identity.last_recognition_attempt_ms < 0.0 ||
                      tracker_frame.timestamp_ms -
@@ -1422,11 +1434,55 @@ int main(int argc, char** argv) {
                         face_labels[f].stat = 'D';
                         continue;
                     }
-                    MatchResult raw_mr = match_engine.match(emb, -1.0f);
-                    best_rid           = raw_mr.resident_id;
-                    best_sim           = raw_mr.similarity;
-                    sim                = best_sim;
-                    rid = (best_rid >= 0 && best_sim >= eff.match_thr) ? best_rid : -1;
+                    if (!fq_evaluated) {
+                        fq           = evaluate_face_quality(frame, fd);
+                        fq_evaluated = true;
+                    }
+                    int                fused_n = 1;
+                    std::vector<float> fused_emb;
+                    const std::vector<float>* query_ptr = &emb;
+                    if (linked_track) {
+                        fused_emb = recog_acc.add_and_fuse(linked_track->id, emb, fq.quality,
+                                                           fq.accepted, tracker_frame.timestamp_ms,
+                                                           fused_n);
+                        if (!fused_emb.empty()) query_ptr = &fused_emb;
+                    }
+                    const MatchTop2 top2 = match_engine.match_top2(*query_ptr, -1.0f);
+                    best_rid             = top2.best.resident_id;
+                    best_sim             = top2.best.similarity;
+                    sim                  = best_sim;
+                    bool is_tentative    = false;
+                    if (linked_track) {
+                        const TrackMatchDecision dec = recog_acc.evaluate_and_record(
+                            linked_track->id, top2, eff.match_thr, fused_n,
+                            tracker_frame.timestamp_ms);
+                        rid          = dec.should_latch ? dec.resident_id : -1;
+                        is_tentative = dec.tentative;
+                        if (dec.margin_rejected && Logger::instance().enabled(LogLevel::DEBUG)) {
+                            LOG_DEBUG("recog",
+                                      "margin_reject tid=%d best_rid=%lld sim=%.3f second=%.3f "
+                                      "margin=%.3f fused=%d",
+                                      linked_track->id, (long long)best_rid, best_sim,
+                                      dec.runner_up_sim, dec.margin, fused_n);
+                        } else if (dec.tentative && Logger::instance().enabled(LogLevel::DEBUG)) {
+                            LOG_DEBUG("recog",
+                                      "tentative tid=%d rid=%lld sim=%.3f hits=%d/%d fused=%d",
+                                      linked_track->id, (long long)dec.resident_id, dec.similarity,
+                                      dec.confirm_hits, recog_acc.config().min_confirm_hits,
+                                      fused_n);
+                        }
+                    } else {
+                        const float margin = (top2.runner_up.resident_id >= 0)
+                                                 ? (best_sim - top2.runner_up.similarity)
+                                                 : 1.0f;
+                        const bool  margin_ok =
+                            (top2.runner_up.resident_id < 0) ||
+                            (recog_acc.config().match_margin <= 0.0f) ||
+                            (margin >= recog_acc.config().match_margin) ||
+                            (best_sim >= eff.match_thr + recog_acc.config().margin_bypass_bonus);
+                        rid = (best_rid >= 0 && best_sim >= eff.match_thr && margin_ok) ? best_rid
+                                                                                        : -1;
+                    }
                     if (rid >= 0) {
                         auto it = resident_by_id.find(rid);
                         // Prefer greeting_name for the overlay; fall back to name.
@@ -1440,7 +1496,7 @@ int main(int argc, char** argv) {
                         stat = 'M';
                     } else {
                         name = "unknown";
-                        stat = 'U';
+                        stat = is_tentative ? 't' : 'U';
                     }
                 } else {
                     if (face_db.size() == 0) {
@@ -1552,10 +1608,21 @@ int main(int argc, char** argv) {
                             track.state == ByteTrackState::Lost)
                             present_subjects.push_back(track.id);
                     }
+                    recog_acc.prune_inactive(present_subjects);
                 } else if (!faces.empty()) {
                     present_subjects.push_back(0);
                 }
                 floor_calls->on_presence(present_subjects, tracker_frame.timestamp_ms);
+            } else if (tracker && recog_acc.tracked_count() > 0) {
+                std::vector<int> alive_tids;
+                alive_tids.reserve(track_views.size());
+                for (const TrackView& track : track_views) {
+                    if (track.state == ByteTrackState::Tracked ||
+                        track.state == ByteTrackState::Lost) {
+                        alive_tids.push_back(track.id);
+                    }
+                }
+                recog_acc.prune_inactive(alive_tids);
             }
             subjects.clear();
             for (size_t f = 0; f < faces.size(); ++f) {

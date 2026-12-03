@@ -180,6 +180,10 @@ ParseResult parse_args(int argc, char** argv, AppConfig& cfg) {
         } else if (sv("--match-thr")) {
             cfg.match_threshold  = (float)std::atof(argv[++i]);
             cfg.passed.match_thr = true;
+        } else if (sv("--match-margin")) {
+            cfg.match_margin = std::max(0.0f, (float)std::atof(argv[++i]));
+        } else if (sv("--min-confirm-hits")) {
+            cfg.min_confirm_hits = std::max(1, std::atoi(argv[++i]));
         } else if (sv("--person-model"))
             cfg.person_model_path = argv[++i];
         else if (sv("--person-thr"))
