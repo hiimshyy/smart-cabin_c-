@@ -651,15 +651,24 @@ tr.highlight { background: rgba(79, 140, 255, 0.12); }
   font-size: 12px;
 }
 .gallery-cluster-bar {
+  position: sticky;
+  top: var(--topbar-h, 108px);
+  z-index: 15;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   margin-bottom: 14px;
   padding: 10px 12px;
-  background: var(--surface);
+  background: rgba(23, 26, 33, 0.96);
+  backdrop-filter: blur(8px);
   border: 1px solid var(--border);
   border-radius: 10px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.32);
+  transition: border-color 0.15s;
+}
+.gallery-cluster-bar.has-selection {
+  border-color: rgba(79, 140, 255, 0.55);
 }
 .gallery-cluster-bar.hidden { display: none; }
 .gallery-cluster-group {
@@ -667,6 +676,9 @@ tr.highlight { background: rgba(79, 140, 255, 0.12); }
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+.gallery-cluster-sel {
+  margin-left: auto;
 }
 .gallery-cluster-sep {
   width: 1px;

@@ -562,7 +562,7 @@
       });
       toast(`Đã chuyển ${res.trashed} ảnh vào Thùng rác (có thể Khôi phục)`);
       await Promise.all([loadSummary(), loadClusters()]);
-      if (state.tab === "photos") await loadPhotos();
+      if (state.tab === "photos") await loadPhotos(true);
       if (fromDetailModal && state.currentCluster) {
         if (res.stay_cluster_id) {
           await reloadDetailKeepScroll(res.stay_cluster_id);
@@ -580,8 +580,13 @@
   function updateGalClusterBtns() {
     const n = state.selectedGalleryKeys.size;
     const hasTarget = Boolean($("#gal-target-cluster").value);
+    const bar = $("#gallery-cluster-bar");
     const btnAssign = $("#btn-gal-assign");
     const btnCreate = $("#btn-gal-create");
+    const selCount = $("#gal-sel-count");
+    const btnClear = $("#btn-gal-clear-sel");
+    const btnTrash = $("#btn-gal-trash-sel");
+    if (bar) bar.classList.toggle("has-selection", n > 0);
     if (btnAssign) {
       btnAssign.disabled = n === 0 || !hasTarget;
       btnAssign.textContent = n > 0 ? `→ Gán ${n} ảnh vào cụm đích` : "→ Gán vào cụm đích";
@@ -589,6 +594,18 @@
     if (btnCreate) {
       btnCreate.disabled = n === 0;
       btnCreate.textContent = n > 0 ? `+ Tạo cụm mới (${n} ảnh)` : "+ Tạo cụm mới";
+    }
+    if (selCount) {
+      selCount.classList.toggle("hidden", n === 0);
+      selCount.textContent = `Đã chọn ${n}`;
+    }
+    if (btnClear) {
+      btnClear.classList.toggle("hidden", n === 0);
+    }
+    if (btnTrash) {
+      btnTrash.classList.toggle("hidden", n === 0);
+      btnTrash.disabled = n === 0;
+      btnTrash.textContent = n > 0 ? `🗑 Xóa (${n})` : "🗑 Xóa";
     }
   }
 
@@ -671,7 +688,8 @@
     });
   }
 
-  async function loadPhotos() {
+  async function loadPhotos(keepScroll = false) {
+    const prevScrollY = keepScroll ? window.scrollY : null;
     const kindVal = $("#photo-kind").value;
     const isTrash = kindVal === "trash";
     const ext = $("#photo-ext").value;
@@ -697,6 +715,9 @@
     const trCnt = data.trashed_total ?? 0;
     $("#badge-trash").textContent = trCnt > 0 ? `🗑 ${trCnt}` : "0";
     renderPhotoGallery(isTrash, trCnt);
+    if (prevScrollY !== null) {
+      requestAnimationFrame(() => window.scrollTo(0, prevScrollY));
+    }
   }
 
   function renderPhotoGallery(isTrash, trashedTotal) {
@@ -1662,7 +1683,7 @@
       });
       const skipTxt = res.skipped_resident > 0 ? ` (bỏ qua ${res.skipped_resident} ảnh cư dân)` : "";
       toast(`Đã gán ảnh vào cụm #${targetCid}${skipTxt}`);
-      await Promise.all([loadSummary(), loadClusters(), loadPhotos()]);
+      await Promise.all([loadSummary(), loadClusters(), loadPhotos(true)]);
     } catch (err) {
       toast(`Lỗi gán cụm: ${friendlyApiError(err.message)}`);
     } finally {
@@ -1690,12 +1711,30 @@
       toast(`Đã tạo cụm mới #${res.cluster_id}${nameTxt}`);
       $("#gal-new-name").value = "";
       $("#gal-new-verified").checked = false;
-      await Promise.all([loadSummary(), loadClusters(), loadPhotos()]);
+      await Promise.all([loadSummary(), loadClusters(), loadPhotos(true)]);
     } catch (err) {
       toast(`Lỗi tạo cụm mới: ${friendlyApiError(err.message)}`);
     } finally {
       updateGalClusterBtns();
     }
+  };
+
+  $("#btn-gal-clear-sel").onclick = () => {
+    state.selectedGalleryKeys.clear();
+    $$("#photo-gallery .gallery-card").forEach((card) => {
+      card.classList.remove("selected");
+      const cb = card.querySelector(".photo-check");
+      if (cb) cb.checked = false;
+    });
+    $("#btn-photo-trash-sel").disabled = true;
+    $("#btn-photo-trash-sel").textContent = "🗑 Xóa vào Thùng rác";
+    $("#btn-photo-restore-sel").disabled = true;
+    $("#btn-photo-restore-sel").textContent = "↩ Khôi phục đã chọn";
+    updateGalClusterBtns();
+  };
+
+  $("#btn-gal-trash-sel").onclick = async () => {
+    await trashTripKeys(Array.from(state.selectedGalleryKeys), false);
   };
 
   $("#btn-photo-select-all").onclick = () => {
@@ -2143,6 +2182,22 @@
     else if (k === "n") handleMergeDecision("diff");
     else if (k === "s") handleMergeDecision("skip");
   });
+
+  // Keep --topbar-h in sync so sticky sub-toolbars (e.g. #gallery-cluster-bar)
+  // sit flush directly beneath .topbar on any viewport width.
+  (() => {
+    const topbar = $(".topbar");
+    if (!topbar) return;
+    const syncTopbarHeight = () => {
+      const h = Math.ceil(topbar.getBoundingClientRect().height);
+      if (h > 0) document.documentElement.style.setProperty("--topbar-h", `${h}px`);
+    };
+    syncTopbarHeight();
+    window.addEventListener("resize", syncTopbarHeight);
+    if (typeof ResizeObserver !== "undefined") {
+      new ResizeObserver(syncTopbarHeight).observe(topbar);
+    }
+  })();
 
   // Boot
   (async () => {
