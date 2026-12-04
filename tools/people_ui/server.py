@@ -615,13 +615,22 @@ def make_handler(ctx: PeopleAppContext):
                 if path == "/api/suggestions":
                     limit = min(100, max(1, int(qs.get("limit", ["40"])[0])))
                     res_min_sim = float(qs.get("res_min_sim", ["0.25"])[0])
+                    include_verified = qs.get("include_verified", ["0"])[0] in (
+                        "1",
+                        "true",
+                        "yes",
+                    )
                     with ctx.lock:
                         visitors = load_active_visitors(
                             ctx.traffic_db,
                             trashed_trip_keys=ctx.store.get_trashed_trip_keys(),
                         )
                         merges = compute_merge_suggestions(
-                            ctx.traffic_db, ctx.store, limit=limit, visitors=visitors
+                            ctx.traffic_db,
+                            ctx.store,
+                            limit=limit,
+                            visitors=visitors,
+                            skip_both_verified=True,
                         )
                         res_sug = compute_resident_suggestions(
                             ctx.traffic_db,
@@ -630,6 +639,7 @@ def make_handler(ctx: PeopleAppContext):
                             min_sim=res_min_sim,
                             limit=limit,
                             visitors=visitors,
+                            include_verified=include_verified,
                         )
                     for item in merges:
                         for side in ("cluster_a", "cluster_b"):

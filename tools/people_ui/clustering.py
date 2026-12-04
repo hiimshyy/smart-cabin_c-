@@ -1242,6 +1242,7 @@ def compute_merge_suggestions(
     limit: int = 40,
     dim: int = 512,
     visitors: Optional[Dict[int, Dict[str, Any]]] = None,
+    skip_both_verified: bool = True,
 ) -> List[Dict[str, Any]]:
     """Suggest borderline cluster pairs ("Same person or different?")."""
     meta = store.get_cluster_meta()
@@ -1319,6 +1320,8 @@ def compute_merge_suggestions(
             continue
 
         ca, cb = valid_clusters[i], valid_clusters[j]
+        if skip_both_verified and int(ca.get("verified") or 0) == 1 and int(cb.get("verified") or 0) == 1:
+            continue
 
         def sample_images(mids: Set[int], cover: Optional[str]) -> List[str]:
             imgs: List[str] = []
@@ -1371,6 +1374,7 @@ def compute_resident_suggestions(
     limit: int = 40,
     dim: int = 512,
     visitors: Optional[Dict[int, Dict[str, Any]]] = None,
+    include_verified: bool = False,
 ) -> List[Dict[str, Any]]:
     """Suggest unlinked visitor clusters that resemble active residents in residents.db."""
     residents, res_mat, res_owners = load_active_residents(resident_db_path, dim=dim)
@@ -1387,6 +1391,8 @@ def compute_resident_suggestions(
     suggestions: List[Dict[str, Any]] = []
     for c in clusters:
         if c.get("linked_resident_id") is not None:
+            continue
+        if not include_verified and int(c.get("verified") or 0) == 1:
             continue
         cid = int(c["cluster_id"])
         mids = [v for v in members_map.get(cid, []) if v in visitors]

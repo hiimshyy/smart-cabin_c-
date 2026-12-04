@@ -1869,6 +1869,64 @@ class TestPeopleHttpApi(unittest.TestCase):
         self.traffic_sha = _sha256(self.paths["traffic_db"])
         self.resident_sha = _sha256(self.paths["resident_db"])
 
+    def test_verified_clusters_filtered_from_resident_and_merge_suggestions(self) -> None:
+        # Cluster {1,2} strongly resembles Resident 10 (e0), and {7} is a borderline match to {1,2}.
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        clusters = json.loads(raw)["items"]
+        cid_12 = next(c["cluster_id"] for c in clusters if c["trip_count"] == 5)
+        cid_7 = next(c["cluster_id"] for c in clusters if c["trip_count"] == 1)
+
+        # Before verifying {1,2}, it appears in resident suggestions; ({1,2}, {7}) appears in merges.
+        code, raw, _ = self._req("/api/suggestions?limit=40")
+        self.assertEqual(code, 200)
+        sug0 = json.loads(raw)
+        self.assertIn(cid_12, [r["cluster"]["cluster_id"] for r in sug0["residents"]])
+        merge_pairs_0 = {
+            frozenset((m["cluster_a"]["cluster_id"], m["cluster_b"]["cluster_id"]))
+            for m in sug0["merges"]
+        }
+        self.assertIn(frozenset((cid_12, cid_7)), merge_pairs_0)
+
+        # Mark {1,2} as verified (WITHOUT linking to resident):
+        # 1) Hidden from resident suggestions by default (reappears with include_verified=1).
+        # 2) Pair ({1,2} verified, {7} unverified) MUST still be suggested in merges!
+        code, _, _ = self._req(
+            f"/api/clusters/{cid_12}/label",
+            method="POST",
+            body={"display_name": "Verified Non-Resident", "verified": True},
+        )
+        self.assertEqual(code, 200)
+
+        code, raw, _ = self._req("/api/suggestions?limit=40")
+        self.assertEqual(code, 200)
+        sug1 = json.loads(raw)
+        self.assertNotIn(cid_12, [r["cluster"]["cluster_id"] for r in sug1["residents"]])
+        merge_pairs_1 = {
+            frozenset((m["cluster_a"]["cluster_id"], m["cluster_b"]["cluster_id"]))
+            for m in sug1["merges"]
+        }
+        self.assertIn(frozenset((cid_12, cid_7)), merge_pairs_1)
+
+        # Passing include_verified=1 brings it back when the user explicitly opts in.
+        code, raw, _ = self._req("/api/suggestions?limit=40&include_verified=1")
+        self.assertEqual(code, 200)
+        sug1_inc = json.loads(raw)
+        self.assertIn(cid_12, [r["cluster"]["cluster_id"] for r in sug1_inc["residents"]])
+
+        # Verify {7} too -> BOTH verified => pair ({1,2}, {7}) MUST be filtered out of merge suggestions!
+        code, _, _ = self._req(
+            f"/api/clusters/{cid_7}/label",
+            method="POST",
+            body={"display_name": "Person 7", "verified": True},
+        )
+        self.assertEqual(code, 200)
+        code, raw, _ = self._req("/api/suggestions?limit=40")
+        merge_pairs_2 = {
+            frozenset((m["cluster_a"]["cluster_id"], m["cluster_b"]["cluster_id"]))
+            for m in json.loads(raw)["merges"]
+        }
+        self.assertNotIn(frozenset((cid_12, cid_7)), merge_pairs_2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

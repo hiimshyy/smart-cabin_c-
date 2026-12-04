@@ -187,8 +187,12 @@
         <div class="section-head">
           <div>
             <h2>Gợi ý khớp với cư dân đã đăng ký (residents.db)</h2>
-            <p class="muted">Các cụm khách vãng lai có vector giống cư dân sẵn có — bấm gắn nhãn thử trong DB POC.</p>
+            <p class="muted">Các cụm khách vãng lai chưa verified có vector giống cư dân sẵn có — bấm gắn nhãn thử trong DB POC.</p>
           </div>
+          <label class="checkbox-label" title="Mặc định ẩn cụm đã verified để không gợi ý lại người đã xác nhận; bật nếu có người quen mới đăng ký thành cư dân">
+            <input id="review-include-verified" type="checkbox" />
+            <span>Hiện cả cụm đã verified</span>
+          </label>
         </div>
         <div id="resident-queue" class="resident-queue"></div>
       </div>

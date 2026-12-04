@@ -1054,7 +1054,8 @@
   bindCropCanvasEvents();
 
   async function loadSuggestions() {
-    const data = await api("/api/suggestions?limit=40");
+    const incVer = $("#review-include-verified")?.checked ? "1" : "0";
+    const data = await api(`/api/suggestions?limit=40&include_verified=${incVer}`);
     state.merges = data.merges || [];
     state.mergeCursor = 0;
     state.residentSuggestions = data.residents || [];
@@ -2157,6 +2158,7 @@
   $("#btn-sync-cabin-preview").onclick = () => runSyncLinkedCabin(true);
   $("#btn-reload-residents").onclick = loadResidentsDetail;
   $("#btn-reload-suggestions").onclick = loadSuggestions;
+  $("#review-include-verified").onchange = loadSuggestions;
   $("#btn-run-bench").onclick = loadBenchmark;
   $("#bench-verified-only").onchange = loadBenchmark;
   $("#btn-copy-md").onclick = async () => {
