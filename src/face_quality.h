@@ -5,7 +5,7 @@
 #include <opencv2/core.hpp>
 
 struct FaceQualityConfig {
-    float min_face_px      = 80.0f;
+    float min_face_px      = 70.0f;
     float ideal_face_px    = 180.0f;
     float min_sharpness    = 100.0f;
     float ideal_sharpness  = 500.0f;

@@ -1808,6 +1808,67 @@ class TestPeopleHttpApi(unittest.TestCase):
         self.traffic_sha = _sha256(self.paths["traffic_db"])
         self.resident_sha = _sha256(self.paths["resident_db"])
 
+    def test_create_cluster_from_unidentified_with_face_embedding(self) -> None:
+        day_dir = Path(self.paths["faces_dir"]) / "2026-12-03"
+        day_dir.mkdir(parents=True, exist_ok=True)
+        p_emb = day_dir / "unid-emb.png"
+        p_no = day_dir / "unid-noemb.png"
+        for p in (p_emb, p_no):
+            p.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+        vec = np.zeros(512, dtype=np.float32)
+        vec[88] = 1.0
+
+        with sqlite3.connect(self.paths["traffic_db"]) as conn:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(passenger_trips);").fetchall()}
+            if "face_quality" not in cols:
+                conn.execute("ALTER TABLE passenger_trips ADD COLUMN face_quality REAL;")
+            if "face_embedding" not in cols:
+                conn.execute("ALTER TABLE passenger_trips ADD COLUMN face_embedding BLOB;")
+            base_ms = 1796300000000
+            conn.execute(
+                "INSERT INTO passenger_trips (trip_key, entered_at_ms, identity_kind, "
+                "visitor_id, floor_in, floor_out, face_image, face_quality, face_embedding) "
+                "VALUES ('tr-unid-emb', ?, 'unidentified', NULL, 7, 1, ?, 0.41, ?);",
+                (base_ms, str(p_emb), vec.tobytes()),
+            )
+            conn.execute(
+                "INSERT INTO passenger_trips (trip_key, entered_at_ms, identity_kind, "
+                "visitor_id, floor_in, floor_out, face_image) "
+                "VALUES ('tr-unid-noemb', ?, 'unidentified', NULL, 5, 1, ?);",
+                (base_ms + 1000, str(p_no)),
+            )
+
+        # Older unidentified without face_embedding alone still returns 400.
+        code, raw, _ = self._req(
+            "/api/photos/create-cluster",
+            method="POST",
+            body={"trip_keys": ["tr-unid-noemb"], "display_name": "NoEmb", "verified": True},
+        )
+        self.assertEqual(code, 400)
+        self.assertEqual(json.loads(raw)["error"], "no_embedding_for_new_cluster")
+
+        # New unidentified WITH passenger_trips.face_embedding creates a brand-new cluster!
+        code, raw, _ = self._req(
+            "/api/photos/create-cluster",
+            method="POST",
+            body={"trip_keys": ["tr-unid-emb"], "display_name": "New Person", "verified": True},
+        )
+        self.assertEqual(code, 200)
+        created = json.loads(raw)
+        new_cid = created["cluster_id"]
+        self.assertIsNotNone(new_cid)
+        self.assertEqual(created["visitor_count_in_cluster"], 1)
+
+        code, raw, _ = self._req(f"/api/clusters/{new_cid}")
+        self.assertEqual(code, 200)
+        detail = json.loads(raw)
+        self.assertEqual(detail["display_name"], "New Person")
+        self.assertEqual(detail["verified"], 1)
+        self.assertEqual([p["trip_key"] for p in detail["photos"]], ["tr-unid-emb"])
+
+        self.traffic_sha = _sha256(self.paths["traffic_db"])
+        self.resident_sha = _sha256(self.paths["resident_db"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

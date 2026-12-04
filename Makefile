@@ -71,6 +71,9 @@ CAPTURE_SRCS_CPP := $(SRC_DIR)/capture_person.cpp $(COMMON_SRCS)
 ADD_SRCS_CPP     := $(SRC_DIR)/add_person.cpp     $(COMMON_SRCS) \
                     $(SRC_DIR)/face_align.cpp $(SRC_DIR)/face_recog.cpp \
                     $(SRC_DIR)/resident_db.cpp $(SRC_DIR)/resident_enroll.cpp
+BACKFILL_SRCS_CPP := $(SRC_DIR)/backfill_trip_embeddings.cpp $(COMMON_SRCS) \
+                     $(SRC_DIR)/face_align.cpp $(SRC_DIR)/face_recog.cpp \
+                     $(SRC_DIR)/face_quality.cpp
 
 TRAFFIC_ADMIN_SRCS_CPP := $(SRC_DIR)/traffic_admin.cpp \
                           $(SRC_DIR)/traffic_db.cpp \
@@ -112,12 +115,13 @@ APP_OBJS     := $(patsubst $(SRC_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(APP_SRCS_CPP))
 ENROLL_OBJS  := $(patsubst $(SRC_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(ENROLL_SRCS_CPP))
 CAPTURE_OBJS := $(patsubst $(SRC_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(CAPTURE_SRCS_CPP))
 ADD_OBJS     := $(patsubst $(SRC_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(ADD_SRCS_CPP))
+BACKFILL_OBJS := $(patsubst $(SRC_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(BACKFILL_SRCS_CPP))
 TRAFFIC_ADMIN_OBJS := $(patsubst $(SRC_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(TRAFFIC_ADMIN_SRCS_CPP))
 SDK_OBJS     := $(patsubst $(AI_SDK)/%.c,$(BUILD_DIR)/sdk_%.o,$(SDK_SRCS_C))
 
 # Header dependency tracking. Without .d files, changing a shared struct such
 # as EmbeddingRow can leave old and new object ABIs linked into one binary.
-ALL_OBJS := $(sort $(APP_OBJS) $(ENROLL_OBJS) $(CAPTURE_OBJS) $(ADD_OBJS) $(TRAFFIC_ADMIN_OBJS) $(SDK_OBJS))
+ALL_OBJS := $(sort $(APP_OBJS) $(ENROLL_OBJS) $(CAPTURE_OBJS) $(ADD_OBJS) $(BACKFILL_OBJS) $(TRAFFIC_ADMIN_OBJS) $(SDK_OBJS))
 DEPS     := $(ALL_OBJS:.o=.d)
 -include $(DEPS)
 
@@ -139,6 +143,10 @@ capture_person: $(CAPTURE_OBJS) $(SDK_OBJS)
 	@echo "==> Built $@"
 
 add_person: $(ADD_OBJS) $(SDK_OBJS)
+	$(CXX) $(CXXFLAGS) -o $@ $^ $(LIBS) -lstdc++fs
+	@echo "==> Built $@"
+
+backfill_trip_embeddings: $(BACKFILL_OBJS) $(SDK_OBJS)
 	$(CXX) $(CXXFLAGS) -o $@ $^ $(LIBS) -lstdc++fs
 	@echo "==> Built $@"
 
@@ -175,7 +183,7 @@ lint:
 	clang-tidy $(APP_SRCS_CPP) -- $(CXXFLAGS) $(INCLUDES)
 
 clean:
-	rm -rf $(BUILD_DIR) $(TARGET) enroll_faces capture_person add_person probe_models traffic_admin
+	rm -rf $(BUILD_DIR) $(TARGET) enroll_faces capture_person add_person backfill_trip_embeddings probe_models traffic_admin
 
 run: $(TARGET)
 	./$(TARGET) model/face_det/scrfd_2.5g_bnkps640_uint8_a733.nb

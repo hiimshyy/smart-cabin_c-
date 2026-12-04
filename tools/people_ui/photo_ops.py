@@ -706,11 +706,16 @@ def trips_have_any_embedding(
             r["name"] for r in conn.execute("PRAGMA table_info(passenger_trips);").fetchall()
         }
         sel_kind = "identity_kind" if "identity_kind" in cols else "'visitor' AS identity_kind"
+        sel_emb = (
+            "(face_embedding IS NOT NULL AND length(face_embedding) > 0) AS has_trip_emb"
+            if "face_embedding" in cols
+            else "0 AS has_trip_emb"
+        )
         ph = ",".join("?" for _ in keys)
         sel_rows = [
             dict(r)
             for r in conn.execute(
-                f"SELECT trip_key, {sel_kind}, visitor_id, entered_at_ms "
+                f"SELECT trip_key, {sel_kind}, visitor_id, entered_at_ms, {sel_emb} "
                 f"FROM passenger_trips WHERE trip_key IN ({ph});",
                 keys,
             )
@@ -719,6 +724,8 @@ def trips_have_any_embedding(
         for r in sel_rows:
             if str(r.get("identity_kind") or "") == "resident":
                 continue
+            if int(r.get("has_trip_emb") or 0) == 1:
+                return True
             if r.get("visitor_id") is not None:
                 by_vid.setdefault(int(r["visitor_id"]), []).append(r)
         if not by_vid:
@@ -763,12 +770,90 @@ def trips_have_any_embedding(
     return False
 
 
+def promote_unidentified_trips_with_embedding(
+    traffic_db_path: str | Path,
+    trip_keys: Iterable[str],
+) -> Dict[str, Any]:
+    """Promote unidentified trips that already have passenger_trips.face_embedding into visitors."""
+    keys = [str(k) for k in dict.fromkeys(trip_keys) if k]
+    if not keys:
+        return {"created_vids": [], "remaining_unid_tks": []}
+
+    created_vids: List[int] = []
+    remaining: List[str] = []
+    conn = sqlite3.connect(str(Path(traffic_db_path).resolve()), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
+    try:
+        cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(passenger_trips);").fetchall()
+        }
+        if "face_embedding" not in cols:
+            return {"created_vids": [], "remaining_unid_tks": keys}
+        has_kind = "identity_kind" in cols
+        has_qual = "face_quality" in cols
+        sel_kind = "identity_kind" if has_kind else "'unidentified' AS identity_kind"
+        sel_qual = "face_quality" if has_qual else "NULL AS face_quality"
+        with conn:
+            for tk in keys:
+                row = conn.execute(
+                    f"SELECT trip_key, {sel_kind}, visitor_id, entered_at_ms, "
+                    f"{sel_qual}, face_embedding "
+                    "FROM passenger_trips WHERE trip_key = ?;",
+                    (tk,),
+                ).fetchone()
+                if (
+                    row is None
+                    or row["visitor_id"] is not None
+                    or str(row["identity_kind"] or "") == "resident"
+                ):
+                    continue
+                emb_blob = row["face_embedding"]
+                if emb_blob is None or len(emb_blob) == 0:
+                    remaining.append(tk)
+                    continue
+                ent_ms = int(row["entered_at_ms"] or 0)
+                q_val = float(row["face_quality"]) if row["face_quality"] is not None else 0.5
+                cur = conn.execute(
+                    """
+                    INSERT INTO visitors (first_seen_ms, last_seen_ms, trip_count, status)
+                    VALUES (?, ?, 1, 'active');
+                    """,
+                    (ent_ms, ent_ms),
+                )
+                new_vid = int(cur.lastrowid)
+                conn.execute(
+                    """
+                    INSERT INTO visitor_embeddings (visitor_id, vector, quality, created_at_ms)
+                    VALUES (?, ?, ?, ?);
+                    """,
+                    (new_vid, emb_blob, q_val, ent_ms),
+                )
+                if has_kind:
+                    conn.execute(
+                        "UPDATE passenger_trips SET visitor_id = ?, identity_kind = 'visitor' "
+                        "WHERE trip_key = ?;",
+                        (new_vid, tk),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE passenger_trips SET visitor_id = ? WHERE trip_key = ?;",
+                        (new_vid, tk),
+                    )
+                created_vids.append(new_vid)
+    finally:
+        conn.close()
+
+    return {"created_vids": created_vids, "remaining_unid_tks": remaining}
+
+
 def attach_unidentified_trips_to_visitor(
     traffic_db_path: str | Path,
     trip_keys: Iterable[str],
     target_vid: int,
 ) -> List[str]:
-    """Attach unidentified (visitor_id IS NULL) trips to an existing visitor without fake vectors."""
+    """Attach unidentified (visitor_id IS NULL) trips to an existing visitor, copying persisted face_embedding if present."""
     keys = [str(k) for k in dict.fromkeys(trip_keys) if k]
     if not keys:
         return []
@@ -782,11 +867,16 @@ def attach_unidentified_trips_to_visitor(
             r["name"] for r in conn.execute("PRAGMA table_info(passenger_trips);").fetchall()
         }
         has_kind = "identity_kind" in cols
+        has_emb = "face_embedding" in cols
+        has_qual = "face_quality" in cols
+        sel_emb = "face_embedding" if has_emb else "NULL AS face_embedding"
+        sel_qual = "face_quality" if has_qual else "NULL AS face_quality"
         with conn:
             for tk in keys:
                 if has_kind:
                     row = conn.execute(
-                        "SELECT identity_kind, visitor_id FROM passenger_trips WHERE trip_key = ?;",
+                        f"SELECT identity_kind, visitor_id, entered_at_ms, {sel_qual}, {sel_emb} "
+                        "FROM passenger_trips WHERE trip_key = ?;",
                         (tk,),
                     ).fetchone()
                     if not row or row["visitor_id"] is not None or row["identity_kind"] == "resident":
@@ -798,7 +888,8 @@ def attach_unidentified_trips_to_visitor(
                     )
                 else:
                     row = conn.execute(
-                        "SELECT visitor_id FROM passenger_trips WHERE trip_key = ?;",
+                        f"SELECT visitor_id, entered_at_ms, {sel_qual}, {sel_emb} "
+                        "FROM passenger_trips WHERE trip_key = ?;",
                         (tk,),
                     ).fetchone()
                     if not row or row["visitor_id"] is not None:
@@ -806,6 +897,17 @@ def attach_unidentified_trips_to_visitor(
                     conn.execute(
                         "UPDATE passenger_trips SET visitor_id = ? WHERE trip_key = ?;",
                         (int(target_vid), tk),
+                    )
+                emb_blob = row["face_embedding"]
+                if emb_blob is not None and len(emb_blob) > 0:
+                    ent_ms = int(row["entered_at_ms"] or 0)
+                    q_val = float(row["face_quality"]) if row["face_quality"] is not None else 0.5
+                    conn.execute(
+                        """
+                        INSERT INTO visitor_embeddings (visitor_id, vector, quality, created_at_ms)
+                        VALUES (?, ?, ?, ?);
+                        """,
+                        (int(target_vid), emb_blob, q_val, ent_ms),
                     )
                 attached.append(tk)
             if attached:

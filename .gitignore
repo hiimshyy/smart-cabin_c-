@@ -16,6 +16,7 @@ tests/*.out
 /enroll_faces
 /capture_person
 /add_person
+/backfill_trip_embeddings
 /probe_models
 /traffic_admin
 

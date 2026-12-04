@@ -52,6 +52,7 @@ if __package__ in (None, ""):
         empty_trash,
         list_photos,
         lookup_trips_by_keys,
+        promote_unidentified_trips_with_embedding,
         trips_have_any_embedding,
     )
     from tools.people_ui.resident_store import (
@@ -88,6 +89,7 @@ else:
         empty_trash,
         list_photos,
         lookup_trips_by_keys,
+        promote_unidentified_trips_with_embedding,
         trips_have_any_embedding,
     )
     from .resident_store import (
@@ -1662,8 +1664,9 @@ def make_handler(ctx: PeopleAppContext):
                                 vis_tks.append(tk)
                                 vis_ids.add(int(vid))
 
-                        if not vis_tks or not trips_have_any_embedding(
-                            ctx.traffic_db, vis_tks, trashed_keys
+                        all_cand_tks = vis_tks + unid_tks
+                        if not all_cand_tks or not trips_have_any_embedding(
+                            ctx.traffic_db, all_cand_tks, trashed_keys
                         ):
                             self._send_json(
                                 HTTPStatus.BAD_REQUEST,
@@ -1671,15 +1674,23 @@ def make_handler(ctx: PeopleAppContext):
                             )
                             return
 
+                        new_vids: List[int] = []
+                        extra_unid_tks: List[str] = []
+                        old_keep_pairs: List[Tuple[int, List[int], Optional[int], List[int]]] = []
+
+                        if unid_tks:
+                            uprom = promote_unidentified_trips_with_embedding(
+                                ctx.traffic_db, unid_tks
+                            )
+                            new_vids.extend(uprom["created_vids"])
+                            unid_tks = uprom["remaining_unid_tks"]
+
                         cid_map = ctx.store.find_clusters_for_visitors(vis_ids)
                         by_old_cid: Dict[Optional[int], List[str]] = {}
                         for tk in vis_tks:
                             vid = int(trips[tk]["visitor_id"])
                             by_old_cid.setdefault(cid_map.get(vid), []).append(tk)
 
-                        new_vids: List[int] = []
-                        extra_unid_tks: List[str] = []
-                        old_keep_pairs: List[Tuple[int, List[int], Optional[int], List[int]]] = []
                         for old_cid, group_tks in by_old_cid.items():
                             if old_cid is not None:
                                 old_c = ctx.store.get_cluster(old_cid)

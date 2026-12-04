@@ -87,11 +87,15 @@ int main() {
         CHECK(fq.sharpness < 100.0f, "blurred face sharpness falls below gate");
     }
 
-    // 3. Small face (< 80px) is rejected.
+    // 3. Small face (< 70px) is rejected, while 70px sharp frontal face is accepted.
     {
-        const Detection d  = make_frontal_det(200.0f, 120.0f, 70.0f, 0.95f);
-        const auto      fq = evaluate_face_quality(sharp_img, d);
-        CHECK(!fq.accepted, "70px face is rejected by min_face_px=80 gate");
+        const Detection d_ok = make_frontal_det(200.0f, 120.0f, 70.0f, 0.95f);
+        const auto      fq_ok = evaluate_face_quality(sharp_img, d_ok);
+        CHECK(fq_ok.accepted, "70px sharp frontal face is accepted by min_face_px=70 gate");
+
+        const Detection d_sm = make_frontal_det(200.0f, 120.0f, 60.0f, 0.95f);
+        const auto      fq_sm = evaluate_face_quality(sharp_img, d_sm);
+        CHECK(!fq_sm.accepted, "60px face is rejected by min_face_px=70 gate");
     }
 
     // 4. Severe profile (yaw > 0.35) is rejected.
