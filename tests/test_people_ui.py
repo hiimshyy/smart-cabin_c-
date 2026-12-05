@@ -1778,7 +1778,43 @@ class TestPeopleHttpApi(unittest.TestCase):
         code, raw, _ = self._req(f"/api/clusters/{cid_20}")
         self.assertEqual([p["trip_key"] for p in json.loads(raw)["photos"]], ["tr-r20-old"])
 
-        # 6. Move mis-recognized resident trip WITHOUT embedding (tr-r10-res) into cid_34!
+        # 6. Assign an unclustered visitor photo from Gallery into Resident 20's 0-member cluster!
+        # Regression: previously crashed with `list index out of range` when dst_vids was empty.
+        p_new_vis = day_dir / "new-vis-for-r20.png"
+        p_new_vis.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+        with sqlite3.connect(self.paths["traffic_db"]) as conn:
+            cur = conn.execute(
+                "INSERT INTO visitors (first_seen_ms, last_seen_ms, trip_count, status) "
+                "VALUES (?, ?, 1, 'active');",
+                (base_ms + 5000, base_ms + 5000),
+            )
+            new_vid = int(cur.lastrowid)
+            conn.execute(
+                "INSERT INTO visitor_embeddings (visitor_id, vector, quality, created_at_ms) "
+                "VALUES (?, ?, 0.85, ?);",
+                (new_vid, e2.tobytes(), base_ms + 5000),
+            )
+            conn.execute(
+                "INSERT INTO passenger_trips (trip_key, entered_at_ms, identity_kind, "
+                "visitor_id, floor_in, floor_out, face_image) "
+                "VALUES ('tr-vis-for-r20', ?, 'visitor', ?, 6, 1, ?);",
+                (base_ms + 5000, new_vid, str(p_new_vis)),
+            )
+        code, raw, _ = self._req(
+            "/api/photos/assign",
+            method="POST",
+            body={"trip_keys": ["tr-vis-for-r20"], "target_cluster_id": cid_20},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["assigned_visitors"], 1)
+        code, raw, _ = self._req(f"/api/clusters/{cid_20}")
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            {p["trip_key"] for p in json.loads(raw)["photos"]},
+            {"tr-r20-old", "tr-vis-for-r20"},
+        )
+
+        # 7. Move mis-recognized resident trip WITHOUT embedding (tr-r10-res) into cid_34!
         code, raw, _ = self._req("/api/clusters?min_trips=1")
         all_now = json.loads(raw)["items"]
         cid_10_now = next(c["cluster_id"] for c in all_now if c.get("linked_resident_id") == 10)

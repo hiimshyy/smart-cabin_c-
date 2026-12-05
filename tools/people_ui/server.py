@@ -1086,10 +1086,16 @@ def make_handler(ctx: PeopleAppContext):
                         drop_obj = cb if keep_cid == cid_a else ca
 
                         # Star-pin every member of A and B to a shared anchor for future recluster.
-                        ctx.store.clear_cannot_links_between(vids_a, vids_b)
-                        anchor = keep_obj["cover_visitor_id"] or (vids_a + vids_b)[0]
-                        pairs = [(anchor, v) for v in (vids_a + vids_b) if v != anchor]
-                        ctx.store.add_constraints(pairs, "must_link")
+                        merged_vids = vids_a + vids_b
+                        if vids_a and vids_b:
+                            ctx.store.clear_cannot_links_between(vids_a, vids_b)
+                        anchor = keep_obj["cover_visitor_id"] or (
+                            merged_vids[0] if merged_vids else None
+                        )
+                        if anchor is not None and merged_vids:
+                            pairs = [(anchor, v) for v in merged_vids if v != anchor]
+                            if pairs:
+                                ctx.store.add_constraints(pairs, "must_link")
 
                         # Preserve whichever person label is richer (preferring keep_obj on tie).
                         target_pid = keep_obj["person_id"] or drop_obj["person_id"]
@@ -1533,7 +1539,7 @@ def make_handler(ctx: PeopleAppContext):
                             return
                         dst_vids = [int(m["visitor_id"]) for m in dst["members"]]
                         dst_vid_set = set(dst_vids)
-                        anchor = dst["cover_visitor_id"] or dst_vids[0]
+                        anchor = dst["cover_visitor_id"] or (dst_vids[0] if dst_vids else None)
                         trashed_keys = ctx.store.get_trashed_trip_keys()
 
                         trips = lookup_trips_by_keys(ctx.traffic_db, req_tks)
@@ -1555,14 +1561,15 @@ def make_handler(ctx: PeopleAppContext):
                                 vis_tks.append(tk)
                                 vis_ids.add(int(vid))
 
-                        attached_unid = (
-                            attach_unidentified_trips_to_visitor(ctx.traffic_db, unid_tks, anchor)
-                            if unid_tks
-                            else []
-                        )
-
                         moved_vids: List[int] = []
                         reassigned_trips: List[str] = []
+                        if unid_tks:
+                            uprom = promote_unidentified_trips_with_embedding(
+                                ctx.traffic_db, unid_tks
+                            )
+                            moved_vids.extend(uprom["created_vids"])
+                            unid_tks = uprom["remaining_unid_tks"]
+
                         if vis_tks:
                             cid_map = ctx.store.find_clusters_for_visitors(vis_ids)
                             by_old_cid: Dict[Optional[int], List[str]] = {}
@@ -1610,11 +1617,28 @@ def make_handler(ctx: PeopleAppContext):
                                     )
 
                         moved_vids = sorted(set(moved_vids))
+                        effective_anchor = (
+                            anchor if anchor is not None else (moved_vids[0] if moved_vids else None)
+                        )
+                        attached_unid = (
+                            attach_unidentified_trips_to_visitor(
+                                ctx.traffic_db, unid_tks, effective_anchor
+                            )
+                            if (unid_tks and effective_anchor is not None)
+                            else []
+                        )
+
                         if moved_vids:
-                            ctx.store.clear_cannot_links_between(moved_vids, dst_vids)
-                            pin_pairs = [(anchor, u) for u in dst_vids if u != anchor]
-                            pin_pairs.extend((anchor, v) for v in moved_vids if v != anchor)
-                            ctx.store.add_constraints(pin_pairs, "must_link")
+                            if dst_vids:
+                                ctx.store.clear_cannot_links_between(moved_vids, dst_vids)
+                            pin_anchor = effective_anchor
+                            if pin_anchor is not None:
+                                pin_pairs = [(pin_anchor, u) for u in dst_vids if u != pin_anchor]
+                                pin_pairs.extend(
+                                    (pin_anchor, v) for v in moved_vids if v != pin_anchor
+                                )
+                                if pin_pairs:
+                                    ctx.store.add_constraints(pin_pairs, "must_link")
                             if dst["person_id"] is not None:
                                 ctx.store.assign_visitors_to_person(
                                     dst_vids + moved_vids, int(dst["person_id"])
@@ -1622,7 +1646,9 @@ def make_handler(ctx: PeopleAppContext):
                             else:
                                 ctx.store.clear_visitor_overrides(moved_vids)
 
-                        if moved_vids or attached_unid or reassigned_trips:
+                        if (moved_vids or attached_unid or reassigned_trips) and (
+                            dst_vids or moved_vids
+                        ):
                             refresh_cluster_in_place(
                                 ctx.traffic_db,
                                 ctx.store,
@@ -1631,6 +1657,7 @@ def make_handler(ctx: PeopleAppContext):
                                 person_id_override=dst["person_id"],
                                 force_person_id=True,
                             )
+                        ctx.sync_resident_clusters()
                         counts = ctx.store.sync_cluster_meta_counts()
                     self._send_json(
                         HTTPStatus.OK,
