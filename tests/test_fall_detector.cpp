@@ -359,14 +359,30 @@ static void test_decision_needs_fresh_evidence() {
     s.drive(37000, 80000, false, [](int) { return Views{}; });
     CHECK(s.starts() == 0, "evidence older than evidence_max_age_ms is not enough");
 
-    // The track vanishes 1.2 s before the decision point (the QA case): the last real low
-    // sample is still fresh, so the decision still reports it.
+    // QA re-review: a track that vanished 1.2 s before the decision point is NOT reported. The
+    // newest real low sample is older than evidence_max_age_ms (1 s): the person is no longer
+    // seen lying there, so no Start.
     Sim v(FallConfig{});
     v.drive(0, 12000, true, [](int) { return one(1, LIE); });
-    v.drive(12000, 41000, false, [](int) { return one(1, LIE); });
-    v.drive(41000, 80000, false, [](int) { return Views{}; });
-    CHECK(v.starts() == 1 && within(v.ts_of(SosEventPhase::Start), 42000.0, 42000.0),
-          "track vanishing just before the decision point is still reported from fresh evidence");
+    v.drive(12000, 40800, false, [](int) { return one(1, LIE); }); // last real sample 40600
+    v.drive(40800, 80000, false, [](int) { return Views{}; });
+    CHECK(v.starts() == 0, "track gone 1.4 s before the decision point: no Start");
+    // The same person seen again at 43000 starts a new low period (the break was > low_gap_s):
+    // the alert comes low_hold_s (5 s) after it is seen again, not before.
+    Sim again(FallConfig{});
+    again.drive(0, 12000, true, [](int) { return one(1, LIE); });
+    again.drive(12000, 40800, false, [](int) { return one(1, LIE); });
+    again.drive(40800, 43000, false, [](int) { return Views{}; });
+    again.drive(43000, 80000, false, [](int) { return one(1, LIE); });
+    CHECK(again.starts() == 1 && within(again.ts_of(SosEventPhase::Start), 48000.0, 48000.0),
+          "seen lying again: reported 5 s after it was seen again");
+    // A track that vanished only 0.4 s before the decision point is still fresh evidence.
+    Sim recent(FallConfig{});
+    recent.drive(0, 12000, true, [](int) { return one(1, LIE); });
+    recent.drive(12000, 41600, false, [](int) { return one(1, LIE); }); // last real sample 41400
+    recent.drive(41600, 80000, false, [](int) { return Views{}; });
+    CHECK(recent.starts() == 1 && within(recent.ts_of(SosEventPhase::Start), 42000.0, 42000.0),
+          "a sample 0.6 s old at the decision point is fresh enough");
 
     // Only predicted boxes after the stop.
     Sim p(FallConfig{});
@@ -574,6 +590,70 @@ static void test_performance() {
     CHECK(us < 200.0, "update() stays far below one loop iteration");
 }
 
+// QA re-review P1: onboard time must not include the time the cabin was standing still.
+static void test_onboard_time_excludes_stopped_time() {
+    std::printf("test_onboard_time_excludes_stopped_time\n");
+    Sim s(FallConfig{});
+    // Seen lying while the cabin is stopped (not a witnessed trip yet), then not seen for 7 s.
+    s.drive(0, 1000, false, [](int) { return one(1, LIE); });
+    s.idle(1000, 8000, false);
+    // The cabin sets off at 8000 and the person is seen again only for the first second of the run.
+    s.tick(8000, true, nullptr);
+    s.drive(8200, 9200, true, [](int) { return one(1, LIE); });
+    s.idle(9200, 12000, true);
+    // It stops at 12000; the person is seen lying until well past the stop_hold_s mark.
+    s.drive(12200, 60000, false, [](int) { return one(1, LIE); });
+    CHECK(s.det.stats().trips == 1, "precondition: the run was a witnessed trip");
+    CHECK(s.starts() == 0,
+          "~1 s aboard while running (not the 8 s the cabin stood still): not part of the trip");
+
+    // Control: the same person seen during 4 s of the run IS part of the trip.
+    Sim c(FallConfig{});
+    c.drive(0, 1000, false, [](int) { return one(1, LIE); });
+    c.idle(1000, 8000, false);
+    c.tick(8000, true, nullptr);
+    c.drive(8200, 12000, true, [](int) { return one(1, LIE); });
+    c.drive(12000, 60000, false, [](int) { return one(1, LIE); });
+    CHECK(c.starts() == 1, "control: 3.8 s aboard while running is enough");
+}
+
+// QA re-review P1: one standing sample followed by silence must not close the alert.
+static void test_recovery_needs_unbroken_standing() {
+    std::printf("test_recovery_needs_unbroken_standing\n");
+    const ViewsFn lie = [](int) { return one(1, LIE); };
+    {
+        Sim s(FallConfig{});
+        s.drive(0, 12000, true, lie);
+        s.drive(12000, 50000, false, lie); // alert at 42000
+        CHECK(s.starts() == 1, "precondition: alert open");
+        s.tick(50000, false, nullptr);
+        const Views standing = one(1, STAND);
+        s.tick(50000, false, &standing);                    // one standing sample ...
+        s.drive(50200, 58000, false, [](int) { return Views{}; }); // ... then the track is gone
+        CHECK(s.ends() == 0, "a single standing sample then nothing does not end the alert");
+    }
+    {
+        Sim s(FallConfig{});
+        s.drive(0, 12000, true, lie);
+        s.drive(12000, 50000, false, lie);
+        // Standing samples 3 s apart (> low_gap_s): never an unbroken 2 s.
+        for (int t = 50000; t < 62000; t += 3000) {
+            const Views standing = one(1, STAND);
+            s.tick(t, false, &standing);
+            s.idle(t + 100, t + 3000, false);
+        }
+        CHECK(s.ends() == 0, "standing samples with gaps longer than low_gap_s do not count");
+    }
+    {
+        Sim s(FallConfig{});
+        s.drive(0, 12000, true, lie);
+        s.drive(12000, 50000, false, lie);
+        s.drive(50000, 54000, false, [](int) { return one(1, STAND); });
+        CHECK(s.ends() == 1 && within(s.ts_of(SosEventPhase::End), 52000.0, 52000.0),
+              "control: unbroken standing for 2 s ends it");
+    }
+}
+
 // The SOS queue has a consumer contract (drain) and a drop counter.
 static void test_event_queue_accounting() {
     std::printf("test_event_queue_accounting\n");
@@ -611,6 +691,8 @@ int main() {
     test_decision_needs_fresh_evidence();
     test_low_period_rules();
     test_event_end_reasons();
+    test_onboard_time_excludes_stopped_time();
+    test_recovery_needs_unbroken_standing();
     test_next_trip_alerts_again();
     test_alert_survives_id_change();
     test_disabled();

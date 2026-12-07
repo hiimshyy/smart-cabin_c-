@@ -51,6 +51,7 @@ APP_ONLY_SRCS := $(SRC_DIR)/app_config.cpp \
                  $(SRC_DIR)/benchmark.cpp \
                  $(SRC_DIR)/fall_config.cpp \
                  $(SRC_DIR)/fall_detector.cpp \
+                 $(SRC_DIR)/cabin_signal.cpp \
                  $(SRC_DIR)/resident_reconcile.cpp \
                  $(SRC_DIR)/system_metrics.cpp \
                  $(SRC_DIR)/occupancy_config.cpp \

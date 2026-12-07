@@ -82,10 +82,6 @@ bool validate_fall_config(const FallConfig& c, std::string& error) {
         error = "require low_hold_s >= 0, low_gap_s >= 0, evidence_max_age_ms > 0, min_real_ratio in (0, 1]";
         return false;
     }
-    if (c.evidence_max_age_ms < c.low_gap_s * 1000.0) {
-        error = "evidence_max_age_ms must cover low_gap_s";
-        return false;
-    }
     if (!(c.recover_hold_s > 0.0) || !(c.end_missing_s > 0.0) || !(c.lost_hold_s >= 0.0) ||
         c.handoff_ms < 0.0 || c.handoff_radius < 0.0) {
         error = "recover_hold_s and end_missing_s must be > 0; lost_hold_s, handoff_ms, handoff_radius >= 0";

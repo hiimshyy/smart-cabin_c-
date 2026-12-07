@@ -39,7 +39,9 @@ struct FallConfig {
     // ---- Decision ---------------------------------------------------------------------------
     double low_hold_s        = 5.0;    // low posture must have lasted this long without a break
     double low_gap_s         = 2.0;    // a break shorter than this does not restart it
-    double evidence_max_age_ms = 3000.0; // the last real low sample may not be older than this
+    // The last real low sample may not be older than this at the decision. It must be a bit more
+    // than the slowest YOLO cadence while the cabin is occupied (500 ms when Degraded).
+    double evidence_max_age_ms = 1000.0;
     double min_real_ratio    = 0.5;    // share of real (not predicted/missing) samples while low
     bool   log_post_trip_standing = true; // standing person after the stop: log once, no alert
 

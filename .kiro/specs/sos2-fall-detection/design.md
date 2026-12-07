@@ -21,7 +21,8 @@
 
 ## Quyết định thiết kế
 - **Đồng hồ theo thời gian, không theo khung.** Lỗi cũ: `update()` chỉ chạy khi YOLO chạy, nên đồng hồ dừng khi scheduler về Idle hoặc không có khung. Nay `update()` chạy mỗi vòng, `tracks = nullptr` khi YOLO không chạy.
-- **Quyết định không dùng một điểm "xác nhận".** `decide()` chạy mỗi vòng sau khi dừng đủ lâu cho tới khi có cảnh báo; điều kiện cần bằng chứng mới (mẫu thấp thật ≤ `evidence_max_age_ms`), nên track biến mất đúng lúc xác nhận vẫn được xử lý theo bằng chứng cuối cùng thay vì lọt.
+- **Quyết định không dùng một điểm "xác nhận".** `decide()` chạy mỗi vòng sau khi dừng đủ lâu cho tới khi có cảnh báo; điều kiện cần bằng chứng mới (mẫu thấp thật ≤ `evidence_max_age_ms` = 1000 ms). Track biến mất > 1 s trước điểm quyết định thì **không** Start (người không còn được thấy nằm ở đó); nếu họ được thấy lại, giai đoạn thấp mới bắt đầu (ngắt quãng > `low_gap_s`) và cần thêm `low_hold_s`.
+- **Tuổi tín hiệu theo 8480, không theo tin nhắn bất kỳ.** `CabinStatusSignal` chỉ cập nhật thời điểm khi nhận 8480 của slave chính; thanh ghi khác không làm mới nó. Chế độ chỉ-fall có client Socket.IO riêng chỉ đăng ký thanh ghi và hạn chờ vòng lặp ≤ 500 ms để đồng hồ chạy khi mất camera.
 - **Bộ nhớ chỉ giữ mẫu thật.** View Lost/predicted của id chưa có bộ nhớ bị bỏ qua. Id mới được kế thừa bộ nhớ "vắng hoặc Lost/predicted trong cùng tick" (lỗi cũ: Lost id và id mới cùng khung làm gãy handoff).
 - **Chồng box không phải bất động.** IoU > `overlap_iou` đặt lại giai đoạn thấp ở mỗi tick chồng.
 - **Ngồi cần baseline đứng.** Người chưa từng đứng không bị tính là ngồi (xe lăn, trẻ em). Nằm không cần baseline. Hệ quả: người ngồi sẵn từ lúc lên và không bao giờ đứng thì không bao giờ bị báo ở trạng thái ngồi.

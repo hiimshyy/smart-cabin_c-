@@ -73,6 +73,7 @@
 #include "event_video_recorder.h"
 #include "face_label.h"
 #include "fall_config.h"
+#include "cabin_signal.h"
 #include "fall_detector.h"
 #include "sos_event.h"
 #include "floor_call_coordinator.h"
@@ -728,13 +729,43 @@ int main(int argc, char** argv) {
                  "sample_interval_ms=%.0f",
                  fall_cfg.stop_hold_s, fall_cfg.min_run_s, fall_cfg.low_hold_s,
                  fall_cfg.signal_max_age_s, fall_cfg.min_sample_interval_ms);
-        if (!cfg.iot_ws || !cfg.iot_ws[0]) {
-            LOG_WARN("fall", "no elevator register source (--iot-ws): no trip can be witnessed, "
-                             "so no fall will be reported");
+        // The trip signal needs the register stream. The Socket.IO client is normally created
+        // further up, inside the recognition/resident branch; a fall-only run (person model, no
+        // face recognition) gets its own register-only client here, so the detector does not
+        // depend on the face stack to see the elevator.
+        if (!iot_socket && cfg.iot_ws && cfg.iot_ws[0]) {
+            SocketIoConfig sc;
+            sc.endpoint            = cfg.iot_ws;
+            sc.device_code         = cfg.iot_device_code;
+            sc.floor_address       = cfg.iot_floor_address;
+            sc.request_id          = cfg.iot_request_id;
+            sc.reconnect_min_ms    = eff.reconnect_min_ms;
+            sc.reconnect_max_ms    = eff.reconnect_max_ms;
+            sc.subscribe_door      = false;
+            sc.subscribe_registers = true;
+            iot_socket             = std::make_unique<SocketIoClient>(std::move(sc));
+            iot_socket->set_register_callback([&](const std::string& message, std::uint64_t session,
+                                                  double received_ms) {
+                if (register_capture_enabled.load()) {
+                    register_inbox.push(RawRegisterPacket{message, session, received_ms});
+                }
+            });
+            if (!iot_socket->start()) {
+                LOG_WARN("fall", "register-only Socket.IO client failed to start");
+                iot_socket.reset();
+            } else {
+                LOG_INFO("fall", "register-only Socket.IO client enabled (no floor calls)");
+            }
+        }
+        // Say what is really there, not what the command line asked for.
+        if (!iot_socket) {
+            LOG_WARN("fall", "no Socket.IO register client (needs --iot-ws): no trip can be "
+                             "witnessed, so no fall will be reported");
         }
     } else if (fall_cfg.enable && cfg.fall_config_path) {
         LOG_WARN("fall", "disabled: needs --person-model for person tracking");
     }
+    CabinStatusSignal cabin_status(cfg.elevator_slave, fall_cfg.signal_max_age_s * 1000.0);
 
     bool                                  traffic_enabled     = false;
     const std::string                     traffic_session_hex = make_session_hex();
@@ -923,27 +954,18 @@ int main(int argc, char** argv) {
         traffic_writer->enqueue_assembler_output(tout);
     };
 
-    // SOS-2: the cabin signal comes from elevator register 8480 (running | up | down). It is
-    // valid only while the Socket.IO link is up and the last register message is fresh.
-    auto fall_cabin_signals = [&](double ts) {
-        CabinSignals signals;
-        if (iot_socket && iot_socket->connected() && floor_call_reg_state.valid &&
-            floor_call_reg_state.has(ElevatorReg::STATUS) &&
-            ts - floor_call_reg_state.last_message_ms <= fall_cfg.signal_max_age_s * 1000.0) {
-            const StatusRegister8480 st =
-                decode_status_8480(floor_call_reg_state.get(ElevatorReg::STATUS));
-            signals.valid   = true;
-            signals.running = st.running || st.up || st.down;
-        }
-        return signals;
-    };
+    // SOS-2: the cabin signal is register 8480 (running | up | down) ONLY: its age is the age
+    // of the last 8480 value, never of some other register message (see CabinStatusSignal).
     // One call per main-loop iteration, with or without a frame, so the trip clock, the stop
     // clock and the event-end timers advance in Idle and no-frame iterations too.
+    constexpr double kFallTickMs   = 500.0; // longest the loop may sleep while fall is on
+    double           next_fall_tick_ms = 0.0;
     auto run_fall_tick = [&](const std::vector<TrackView>* tracks, int frame_w, int frame_h,
                              double ts) {
         if (!fall_detector) return;
-        for (SosEvent& event :
-             fall_detector->update(tracks, frame_w, frame_h, ts, fall_cabin_signals(ts))) {
+        next_fall_tick_ms = ts + kFallTickMs;
+        const CabinSignals signals = cabin_status.signals(ts, iot_socket && iot_socket->connected());
+        for (SosEvent& event : fall_detector->update(tracks, frame_w, frame_h, ts, signals)) {
             if (event.phase == SosEventPhase::Start) {
                 // FALL-R4.4: no image is saved; point QA at the raw recording instead.
                 LOG_INFO("fall", "start track=%d recording=%d", event.track_id,
@@ -959,6 +981,7 @@ int main(int argc, char** argv) {
         if (!traffic_enabled && !iot_socket) return;
         const bool sock_conn = iot_socket && iot_socket->connected();
         if (!sock_conn) {
+            cabin_status.reset();
             cabin_floor_tracker.reset();
             floor_call_reg_state       = SlaveRegisterState{};
             floor_call_reg_state.slave = cfg.elevator_slave;
@@ -977,6 +1000,7 @@ int main(int argc, char** argv) {
                          upd.invalid_values);
                 last_reg_invalid_warn_ms = pkt.received_ms;
             }
+            cabin_status.on_registers(upd.values, upd.received_ms);
             bool touched_primary = false;
             for (const auto& entry : upd.values) {
                 if (entry.slave == cfg.elevator_slave) {
@@ -1094,6 +1118,9 @@ int main(int argc, char** argv) {
             include_deadline(catalog_reloader.next_deadline_ms());
         }
         if (occupancy_counter) include_deadline(next_occupancy_update_ms);
+        // Fall-only runs (no resident DB, no occupancy) would otherwise wait for a frame forever
+        // during a camera outage and the stop clock / end timers would stand still.
+        if (fall_detector) include_deadline(next_fall_tick_ms);
         FrameWaitResult wait_result =
             wait_for_frame_or_deadline(&slot, &g_stop, &last_seq, &frame, wait_ms);
         if (wait_result == FrameWaitResult::Stop) break;

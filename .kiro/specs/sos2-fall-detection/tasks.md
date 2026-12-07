@@ -12,6 +12,7 @@ Yêu cầu: [requirements.md](requirements.md) · Thiết kế: [design.md](desi
 - [x] 4. Bỏ `set_detect_boost_interval_ms` khỏi `door_inference.*` (bằng `origin/main`).
 - [x] 5. CLI `--fall-enable/--fall-config/--fall-stop-hold-s`, `env.sh` (`FACE_FALL_STOP_HOLD_S`), `Makefile`, `tests/run_tests.sh`.
 - [x] 6. Tích hợp `main.cpp`: tín hiệu 8480, `run_fall_tick()` mỗi vòng, drain + log hàng đợi (kiểm tra bằng `g++ -fsyntax-only` với stub SDK; chưa build/chạy trên board).
+- [x] 6b. QA tái kiểm 07/12: tuổi tín hiệu theo 8480 riêng (`src/cabin_signal.*`, `tests/test_cabin_signal.cpp`); client Socket.IO chỉ-thanh-ghi cho chế độ chỉ-fall; hạn chờ vòng lặp cho fall; `onboard_ms` chỉ cộng phần trong đoạn chạy hiện tại; `evidence_max_age_ms` 3000 → 1000 và không Start khi bằng chứng cũ; hồi phục cần mẫu đứng liên tục còn mới.
 - [ ] 7. Ghi tên segment `.avi` vào log khi Start (FALL-R4.4): cần accessor trong `EventVideoRecorder`.
 - [ ] 8. Kiểm chứng 8480 `running/up/down` và thời điểm dừng trên board thật; dàn dựng + replay (AC-F1..F5); đo fps/nhiệt (AC-F6); chỉnh `stop_hold_s` 20–60 s và ngưỡng tư thế. **Chưa có bằng chứng trên board/clip.**
 - [ ] 9. Sau khi gộp nhánh SOS-1: dùng chung một `SosEventQueue` (hiện `fall_events` ở nhánh này, `sos_events` ở nhánh SOS-1) và một consumer thật gửi IoT Core.

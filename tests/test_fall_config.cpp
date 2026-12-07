@@ -66,6 +66,7 @@ int main(int argc, char** argv) {
     CHECK(defaults.stop_hold_s == 30.0 && defaults.min_run_s == 3.0 &&
               defaults.min_onboard_run_s == 3.0 && defaults.low_hold_s == 5.0 &&
               defaults.min_sample_interval_ms == 0.0 && defaults.recover_hold_s == 2.0 &&
+              defaults.evidence_max_age_ms == 1000.0 &&
               defaults.log_post_trip_standing,
           "defaults follow the spec proposal");
     CHECK(validate_fall_config(defaults, error), "defaults validate");
@@ -120,7 +121,7 @@ int main(int argc, char** argv) {
         {"b8.json", R"({"min_ref_samples":2.5})", "min_ref_samples not an integer"},
         {"b9.json", R"({"version":1})", "version 1 (the removed rule) is refused"},
         {"b10.json", "{not json", "malformed JSON"},
-        {"b11.json", R"({"evidence_max_age_ms":1000,"low_gap_s":2})", "evidence age shorter than the gap"},
+        {"b11.json", R"({"evidence_max_age_ms":0})", "evidence_max_age_ms 0"},
         {"b12.json", R"({"min_real_ratio":0})", "min_real_ratio 0"},
         {"b13.json", R"({"signal_max_age_s":0})", "signal_max_age_s below 1 s"},
         {"b14.json", R"({"recover_hold_s":0})", "recover_hold_s 0"},

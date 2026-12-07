@@ -14,7 +14,7 @@
   "overlap_iou": 0.5,
   "low_hold_s": 5,
   "low_gap_s": 2,
-  "evidence_max_age_ms": 3000,
+  "evidence_max_age_ms": 1000,
   "min_real_ratio": 0.5,
   "log_post_trip_standing": 1,
   "recover_hold_s": 2,

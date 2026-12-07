@@ -144,10 +144,13 @@ int FallDetector::inherit(const TrackView& view, double ts_ms) {
 }
 
 void FallDetector::apply_real(Mem& m, const TrackView& view, double ts_ms) {
-    // Onboard time: real sightings while the cabin is running, within the memory horizon.
+    // Onboard time: only the part of [last sighting, now] that lies inside the CURRENT run. A
+    // sighting made while the cabin was stopped must not add the stopped time when the first
+    // sighting after the cabin set off arrives (QA re-review P1).
     if (phase_ == CabinPhase::Running && m.last_real_ms >= 0.0 &&
         ts_ms - m.last_real_ms <= lost_hold_ms()) {
-        m.onboard_ms += ts_ms - m.last_real_ms;
+        const double from = std::max(m.last_real_ms, run_start_ms_);
+        m.onboard_ms += std::max(0.0, ts_ms - from);
     }
     m.id           = view.id;
     m.real_now     = true;
@@ -171,11 +174,15 @@ void FallDetector::apply_real(Mem& m, const TrackView& view, double ts_ms) {
             ++m.low_total;
             break;
         case Posture::Standing: {
+            // Standing counts as "recovered" only when it is unbroken: a gap longer than
+            // low_gap_s between two standing samples starts the recovery clock again.
+            if (m.recover_since_ms < 0.0 || ts_ms - m.last_standing_ms > gap_ms) {
+                m.recover_since_ms = ts_ms;
+            }
             m.last_standing_ms = ts_ms;
             m.low_since_ms     = -1.0; // the person is on its feet: the low period is over
             m.low_real         = 0;
             m.low_total        = 0;
-            if (m.recover_since_ms < 0.0) m.recover_since_ms = ts_ms;
             // Standing heights only: lying/sitting boxes must not pull the reference down.
             if (m.ref_h.size() < static_cast<std::size_t>(cfg_.max_samples)) {
                 m.ref_h.push_back(static_cast<float>(h));
@@ -363,7 +370,12 @@ void FallDetector::check_recovered(double ts_ms, std::vector<SosEvent>& events) 
     const int idx = find(alert_id_);
     if (idx < 0) return; // missing: expire() ends it after end_missing_s
     const Mem& m = mems_[static_cast<std::size_t>(idx)];
-    if (m.recover_since_ms >= 0.0 && ts_ms - m.recover_since_ms >= cfg_.recover_hold_s * 1000.0) {
+    // The last real sighting must itself be a standing one and still fresh: a single standing
+    // sample followed by a camera outage or a lost track must not close the alert.
+    const bool standing_now = m.last_standing_ms >= 0.0 && m.last_standing_ms == m.last_real_ms &&
+                              ts_ms - m.last_standing_ms <= cfg_.evidence_max_age_ms;
+    if (standing_now && m.recover_since_ms >= 0.0 &&
+        ts_ms - m.recover_since_ms >= cfg_.recover_hold_s * 1000.0) {
         end_alert("recovered", ts_ms, events);
     }
 }
