@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <fcntl.h>
 #include <cmath>
 #include <chrono>
 #include <cstdio>
@@ -56,6 +57,41 @@ void format_local_date_and_stamp(std::int64_t wall_ms, std::string& out_date,
                   tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday, tm_buf.tm_hour,
                   tm_buf.tm_min, tm_buf.tm_sec, ms < 0 ? 0 : ms);
     out_stamp = stamp_buf;
+}
+
+// Creates `<base>.jpg` (or `<base>_dupN.jpg`) as a NEW file and writes `bytes` to it. The name is
+// reserved by open(O_CREAT|O_EXCL), so it is atomic: an existing file is never opened for writing.
+// On any failure after the name was reserved the partial file is removed.
+bool write_new_file(const std::string& base, const std::vector<unsigned char>& bytes,
+                    std::string& written_path) {
+    for (int dup = 0; dup < 1000; ++dup) {
+        const std::string path =
+            dup == 0 ? base + ".jpg" : base + "_dup" + std::to_string(dup) + ".jpg";
+        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            if (errno == EEXIST) continue; // somebody has this name: try the next one
+            return false;
+        }
+        std::size_t done = 0;
+        bool        ok   = true;
+        while (done < bytes.size()) {
+            const ssize_t n = ::write(fd, bytes.data() + done, bytes.size() - done);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                ok = false;
+                break;
+            }
+            done += static_cast<std::size_t>(n);
+        }
+        if (::close(fd) != 0) ok = false;
+        if (!ok) {
+            ::unlink(path.c_str());
+            return false;
+        }
+        written_path = path;
+        return true;
+    }
+    return false; // a thousand names taken: give up rather than overwrite
 }
 
 } // namespace
@@ -209,19 +245,18 @@ void AnimalSnapshotWriter::worker_loop() {
             std::snprintf(filename, sizeof(filename), "/cabin%d_%s_%s_e%llu_c%zu",
                           job.cabin_id, job.species.empty() ? "animal" : job.species.c_str(),
                           stamp.c_str(), static_cast<unsigned long long>(job.seq), i + 1);
-            // Never overwrite: a second writer instance, a restart in the same millisecond or a
-            // leftover file would otherwise replace earlier evidence silently.
-            std::string out_path = sub_dir + filename + ".jpg";
-            for (int dup = 1; ::access(out_path.c_str(), F_OK) == 0 && dup < 1000; ++dup) {
-                out_path = sub_dir + filename + "_dup" + std::to_string(dup) + ".jpg";
-            }
-            if (::access(out_path.c_str(), F_OK) == 0) {
-                LOG_WARN("animal", "snapshot not written: no free file name");
+            // The image is encoded first, then written into a file whose NAME IS RESERVED
+            // ATOMICALLY by open(O_CREAT|O_EXCL): of two writers (or a restart) racing for the
+            // same name exactly one gets it and the other takes the next _dupN. Nothing is ever
+            // overwritten, and saved_count only grows once the whole file is on disk.
+            const std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, 90};
+            std::vector<unsigned char> encoded;
+            if (!cv::imencode(".jpg", img, encoded, params) || encoded.empty()) {
+                LOG_WARN("animal", "failed to encode snapshot species=%s", job.species.c_str());
                 continue;
             }
-            const std::vector<int> params   = {cv::IMWRITE_JPEG_QUALITY, 90};
-            if (cv::imwrite(out_path, img, params)) {
-                ::chmod(out_path.c_str(), 0600);
+            std::string written_path;
+            if (write_new_file(sub_dir + filename, encoded, written_path)) {
                 saved_count_.fetch_add(1);
                 LOG_INFO("animal", "snapshot saved species=%s score=%.2f", job.species.c_str(),
                          job.best_score);

@@ -3,7 +3,9 @@
 #include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
 
+#include <atomic>
 #include <cstdio>
+#include <thread>
 #include <cstdlib>
 #include <dirent.h>
 #include <string>
@@ -219,6 +221,58 @@ void test_file_names_are_unique() {
     std::system(("rm -rf '" + base_dir + "'").c_str());
 }
 
+// QA round 5: the name is reserved atomically (O_CREAT|O_EXCL). Two writers that use the same
+// names at the same time must neither overwrite nor truncate each other, and saved_count must
+// be the number of whole files that exist.
+void test_concurrent_writers_never_overwrite() {
+    std::printf("test_concurrent_writers_never_overwrite\n");
+    const std::string base_dir = "/tmp/scabin_tests/animal_race_" + std::to_string(::getpid());
+    std::system(("rm -rf '" + base_dir + "'").c_str());
+    const auto fixed_clock = [] { return std::int64_t{1796644800123LL}; };
+    const AnimalDet dog{40.0f, 60.0f, 80.0f, 100.0f, 0.9f, YoloDecoder::kCocoDog};
+    AnimalSnapshotWriterConfig cfg;
+    cfg.output_dir    = base_dir;
+    cfg.wall_clock_ms = fixed_clock;
+    cfg.max_queue     = 256;
+    constexpr int kEvents = 40;
+    AnimalSnapshotWriter writer_a(cfg), writer_b(cfg); // both start counting events at 1: same names
+    writer_a.start();
+    writer_b.start();
+    const cv::Mat frame_a(240, 320, CV_8UC3, cv::Scalar(40, 80, 120));
+    const cv::Mat frame_b(240, 320, CV_8UC3, cv::Scalar(200, 10, 10));
+    std::atomic<bool> go{false};
+    std::thread       ta([&] {
+        while (!go.load()) {}
+        for (int i = 0; i < kEvents; ++i) writer_a.enqueue(frame_a, {dog}, 2, "dog", 0.9f);
+    });
+    std::thread tb([&] {
+        while (!go.load()) {}
+        for (int i = 0; i < kEvents; ++i) writer_b.enqueue(frame_b, {dog}, 2, "dog", 0.9f);
+    });
+    go.store(true);
+    ta.join();
+    tb.join();
+    writer_a.close();
+    writer_b.close();
+    std::vector<std::string> files;
+    find_jpgs(base_dir, files);
+    CHECK(writer_a.dropped_count() == 0 && writer_b.dropped_count() == 0, "setup: nothing dropped from the queues");
+    CHECK(writer_a.saved_count() + writer_b.saved_count() == 2 * kEvents &&
+              files.size() == static_cast<std::size_t>(2 * kEvents),
+          "QA round 5: 80 events from two racing writers give 80 files, saved_count == files");
+    int a = 0, b = 0, broken = 0;
+    for (const std::string& path : files) {
+        const cv::Mat img = cv::imread(path);
+        if (img.empty()) { ++broken; continue; }
+        const cv::Vec3b px = img.at<cv::Vec3b>(0, 0);
+        if (px[0] == 40 && px[1] == 80 && px[2] == 120) ++a;
+        if (px[0] == 200 && px[1] == 10 && px[2] == 10) ++b;
+    }
+    CHECK(broken == 0 && a == kEvents && b == kEvents,
+          "every file is whole and holds its own writer's image: none overwritten, none truncated");
+    std::system(("rm -rf '" + base_dir + "'").c_str());
+}
+
 // QA round 4: the number of crops per event has a hard ceiling of 4, whatever is configured.
 void test_crop_ceiling() {
     std::printf("test_crop_ceiling\n");
@@ -249,6 +303,7 @@ void test_crop_ceiling() {
 
 int main() {
     test_file_names_are_unique();
+    test_concurrent_writers_never_overwrite();
     test_crop_ceiling();
     test_snapshot_is_only_the_animal_crop();
     const std::string base_dir = "/tmp/scabin_tests/animal_snap_" + std::to_string(::getpid());
