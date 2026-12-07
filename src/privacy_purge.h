@@ -16,6 +16,7 @@
 
 #include "retention_config.h"
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -97,6 +98,11 @@ public:
     // resident; otherwise counts overdue rows/files and orphans.
     bool audit(std::int64_t resident_id, std::int64_t now_ms, AuditReport& out,
                std::string& error);
+
+    // Set by the worker: checked between batches of run_retention() so a shutdown request does not
+    // wait for a long purge. The cancelled pass is simply repeated next hour (every batch is
+    // idempotent); a resident purge (purge_resident/resume_pending) is never cancelled.
+    const std::atomic<bool>* cancel = nullptr;
 
     // Test hook: pretend the process died right after this purge step finished
     // (1 = residents/embeddings/match_events, 2 = cabin faces, 3 = traffic.db,

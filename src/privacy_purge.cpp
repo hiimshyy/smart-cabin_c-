@@ -46,6 +46,21 @@ public:
         char* err = nullptr;
         sqlite3_exec(db_, "PRAGMA foreign_keys=ON;", nullptr, nullptr, &err);
         if (err) sqlite3_free(err);
+        // Read the setting back: a SQLite built without foreign keys ignores the pragma, and
+        // every cascade below assumes the constraint is enforced. Fail closed.
+        int           enforced = 0;
+        sqlite3_stmt* probe    = nullptr;
+        if (sqlite3_prepare_v2(db_, "PRAGMA foreign_keys;", -1, &probe, nullptr) == SQLITE_OK &&
+            sqlite3_step(probe) == SQLITE_ROW) {
+            enforced = sqlite3_column_int(probe, 0);
+        }
+        if (probe) sqlite3_finalize(probe);
+        if (enforced != 1) {
+            error = "foreign key enforcement is not active";
+            sqlite3_close(db_);
+            db_ = nullptr;
+            return false;
+        }
         return true;
     }
     sqlite3* get() const {
@@ -108,12 +123,27 @@ using Binder = std::function<void(sqlite3_stmt*)>;
 thread_local std::int64_t g_tx_count   = 0;
 thread_local std::int64_t g_tx_max_rows = 0;
 thread_local int          g_tx_depth    = 0;
+thread_local const std::atomic<bool>* g_cancel = nullptr; // set for the duration of run_retention
+
+struct CancelScope {
+    explicit CancelScope(const std::atomic<bool>* flag) : previous_(g_cancel) {
+        g_cancel = flag;
+    }
+    ~CancelScope() {
+        g_cancel = previous_;
+    }
+    const std::atomic<bool>* previous_;
+};
 
 // Runs `sql` (which must carry its own LIMIT) in separate transactions until a
 // transaction changes fewer rows than `batch`. Returns the rows changed.
 bool run_batched(Conn& conn, const std::string& sql, const Binder& bind, int batch,
                  std::int64_t& changed_total, std::string& error) {
     while (true) {
+        if (g_cancel && g_cancel->load()) {
+            error = "cancelled by shutdown";
+            return false;
+        }
         if (!conn.exec("BEGIN IMMEDIATE;", error)) return false;
         Stmt st;
         if (!st.prepare(conn.get(), sql)) {
@@ -564,25 +594,35 @@ bool run_resident_steps(const PrivacyPaths& paths, const RetentionConfig& cfg, C
     if (done_step < 1) {
         Timer        timer;
         std::int64_t embeddings = 0, events = 0, residents = 0;
-        scalar_int(res, "SELECT COUNT(*) FROM embeddings WHERE resident_id=?1;",
-                   bind_int64(resident_id), embeddings);
         const std::string events_sql =
             "DELETE FROM match_events WHERE id IN (SELECT id FROM match_events WHERE "
+            "resident_id=?1 LIMIT " + std::to_string(cfg.batch_rows) + ");";
+        // The embeddings go in batches too: the ON DELETE CASCADE of the resident row would
+        // remove all of them in one transaction, however many there are.
+        const std::string embeddings_sql =
+            "DELETE FROM embeddings WHERE id IN (SELECT id FROM embeddings WHERE "
             "resident_id=?1 LIMIT " + std::to_string(cfg.batch_rows) + ");";
         while (true) {
             if (!run_batched(res, events_sql, bind_int64(resident_id), cfg.batch_rows, events,
                              error)) {
                 return fail(report, "match_events purge", error);
             }
+            if (!run_batched(res, embeddings_sql, bind_int64(resident_id), cfg.batch_rows,
+                             embeddings, error)) {
+                return fail(report, "embeddings purge", error);
+            }
             if (!res.exec("BEGIN IMMEDIATE;", error)) return fail(report, "residents purge", error);
-            std::int64_t left = 0;
+            std::int64_t left = 0, embeddings_left = 0;
             if (!scalar_int(res, "SELECT COUNT(*) FROM match_events WHERE resident_id=?1;",
-                            bind_int64(resident_id), left)) {
+                            bind_int64(resident_id), left) ||
+                !scalar_int(res, "SELECT COUNT(*) FROM embeddings WHERE resident_id=?1;",
+                            bind_int64(resident_id), embeddings_left)) {
                 std::string ignored;
                 res.exec("ROLLBACK;", ignored);
                 return fail(report, "residents purge", sqlite3_errmsg(res.get()));
             }
-            if (left > 0) { // the app logged another event meanwhile: go round again
+            left += embeddings_left;
+            if (left > 0) { // the app logged another event/embedding meanwhile: go round again
                 std::string ignored;
                 res.exec("COMMIT;", ignored);
                 continue;
@@ -604,11 +644,11 @@ bool run_resident_steps(const PrivacyPaths& paths, const RetentionConfig& cfg, C
             residents = sqlite3_changes(res.get());
             if (!res.exec("COMMIT;", error)) return fail(report, "residents purge", error);
             ++g_tx_count;
-            g_tx_max_rows = std::max<std::int64_t>(g_tx_max_rows, residents + embeddings);
+            g_tx_max_rows = std::max<std::int64_t>(g_tx_max_rows, residents);
             break;
         }
         report.store("S1.residents").deleted += residents;
-        report.store("S2.embeddings").deleted += residents ? embeddings : 0;
+        report.store("S2.embeddings").deleted += embeddings;
         report.store("S3.match_events").deleted += events;
         report.store("S1.residents").ms += timer.ms();
         if (!finish_step(1)) return false;
@@ -686,6 +726,34 @@ bool PrivacyPurger::purge_resident(const ResidentRef& ref, std::int64_t now_ms,
     Conn         res;
     if (!res.open(paths_.resident_db, error)) return fail(report, "residents.db", error);
     if (!ensure_journal(res, error)) return fail(report, "journal", error);
+
+    // Both identifiers given: they must name the same resident. Anything else is refused before
+    // the journal is written or a single row is deleted.
+    if (ref.id > 0 && !ref.ext_id.empty()) {
+        std::int64_t by_ext = 0;
+        const bool   have_by_ext =
+            scalar_int(res, "SELECT id FROM residents WHERE ext_id=?1;", bind_text(ref.ext_id), by_ext) ||
+            scalar_int(res, "SELECT resident_id FROM pending_purges WHERE ext_id=?1;",
+                       bind_text(ref.ext_id), by_ext);
+        if (have_by_ext && by_ext != ref.id) {
+            return fail(report, "identity check",
+                        "resident id and ext-id refer to different residents; nothing was deleted");
+        }
+        for (const char* sql : {"SELECT ext_id FROM residents WHERE id=?1;",
+                                "SELECT ext_id FROM pending_purges WHERE resident_id=?1;"}) {
+            Stmt st;
+            if (!st.prepare(res.get(), sql)) continue;
+            sqlite3_bind_int64(st.get(), 1, ref.id);
+            if (sqlite3_step(st.get()) != SQLITE_ROW) continue;
+            const unsigned char* v = sqlite3_column_text(st.get(), 0);
+            const std::string    stored = v ? reinterpret_cast<const char*>(v) : "";
+            if (stored != ref.ext_id) {
+                return fail(report, "identity check",
+                            "resident id and ext-id refer to different residents; nothing was deleted");
+            }
+            break;
+        }
+    }
 
     std::int64_t id  = ref.id;
     std::string  ext = ref.ext_id;
@@ -970,7 +1038,8 @@ bool PrivacyPurger::cleanup_orphans(std::int64_t now_ms, PurgeReport& report) {
 bool PrivacyPurger::run_retention(std::int64_t now_ms, PurgeReport& report) {
     TxAccounting accounting(report);
     std::string  error;
-    if (!resume_pending(now_ms, report)) return false;
+    if (!resume_pending(now_ms, report)) return false; // never cancelled: it finishes a delete
+    CancelScope cancel_scope(cancel);
 
     Conn res;
     if (!res.open(paths_.resident_db, error)) return fail(report, "residents.db", error);

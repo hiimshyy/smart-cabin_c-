@@ -480,6 +480,20 @@ void print_report(const PurgeReport& report, bool json, std::int64_t resident_id
     if (!report.ok) std::printf("FAILED: %s\n", report.error.c_str());
 }
 
+// A resident id is digits only and positive: "12junk" must not be read as 12 when the id decides
+// which person is erased.
+bool parse_resident_id(const std::string& text, std::int64_t& out) {
+    if (text.empty() || text.size() > 18) return false;
+    std::int64_t value = 0;
+    for (char c : text) {
+        if (c < '0' || c > '9') return false;
+        value = value * 10 + (c - '0');
+    }
+    if (value <= 0) return false;
+    out = value;
+    return true;
+}
+
 // `residents ...` and `privacy ...`. They never open or create the traffic DB through
 // TrafficDB (a cabin without traffic logging has none), the purger opens existing files itself.
 int handle_privacy(const std::string& cmd, const std::vector<std::string>& args,
@@ -522,7 +536,10 @@ int handle_privacy(const std::string& cmd, const std::vector<std::string>& args,
         } else if (a == "--ext-id" && i + 1 < args.size()) {
             ref.ext_id = args[++i];
         } else if (a == "--resident-id" && i + 1 < args.size()) {
-            audit_id = std::strtoll(args[++i].c_str(), nullptr, 10);
+            if (!parse_resident_id(args[++i], audit_id)) {
+                std::fprintf(stderr, "Invalid --resident-id (a positive number)\n");
+                return 1;
+            }
         } else if (a == "--json") {
             json = true;
         } else if (a == "--yes" || a == "-y") {
@@ -530,7 +547,10 @@ int handle_privacy(const std::string& cmd, const std::vector<std::string>& args,
         } else if (a == "--strict") {
             strict = true;
         } else if (cmd == "residents" && !a.empty() && a[0] != '-' && ref.id <= 0) {
-            ref.id = std::strtoll(a.c_str(), nullptr, 10);
+            if (!parse_resident_id(a, ref.id)) {
+                std::fprintf(stderr, "Invalid resident id (a positive number)\n");
+                return 1;
+            }
         } else {
             std::fprintf(stderr, "Unknown/incomplete option: %s\n", a.c_str());
             return 1;

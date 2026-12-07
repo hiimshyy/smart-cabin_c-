@@ -696,8 +696,10 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Personal-data retention (spec face-data-retention). Opt-in: nothing is purged unless
-    // --retention-config is given; the CLI retention flags win over the JSON values.
+    // Personal-data retention (spec face-data-retention). The NEW purge worker is opt-in: it only
+    // runs with --retention-config, and the CLI retention flags win over the JSON values. It is
+    // NOT the only deletion in the app: with traffic logging on, the older hourly purge inside
+    // TrafficLogWriter (730/90/30 days, 5 GB face cap) always runs, see the log line below.
     RetentionConfig retention_cfg;
     bool            retention_enabled = false;
     if (cfg.retention_config_path && cfg.retention_config_path[0]) {
@@ -787,6 +789,10 @@ int main(int argc, char** argv) {
                 }
             }
             wc.min_free_mb             = cfg.traffic_min_free_mb;
+            const int           wc_traffic_days   = wc.traffic_retention_days;
+            const int           wc_visitor_days   = wc.visitor_retention_days;
+            const int           wc_face_days      = wc.face_retention_days;
+            const std::uint64_t wc_face_cap_bytes = wc.face_max_total_bytes;
             traffic_writer             = std::make_unique<TrafficLogWriter>(std::move(wc));
 
             if (!traffic_writer->start()) {
@@ -797,6 +803,12 @@ int main(int argc, char** argv) {
                 elevator_state.reset();
             } else {
                 traffic_enabled = true;
+                LOG_INFO("traffic",
+                         "legacy purge (always on with traffic logging) trips=%dd visitors=%dd "
+                         "face_images=%dd face_cap_mb=%llu; 0 = rule not applied%s",
+                         wc_traffic_days, wc_visitor_days, wc_face_days,
+                         (unsigned long long)(wc_face_cap_bytes / (1024ULL * 1024ULL)),
+                         retention_enabled ? " (periods follow the retention JSON)" : "");
                 LOG_INFO("traffic",
                          "enabled session=%s slave=%d secondary=%d visitor_reid=%d save_faces=%d "
                          "floors=%d-%d tol_ms=%d",
@@ -1914,6 +1926,14 @@ int main(int argc, char** argv) {
         ++frame_id;
         if (g_stop.load()) break;
         if (cfg.max_frames > 0 && frame_id >= cfg.max_frames) break;
+    }
+
+    // The retention worker is stopped (and joined) before anything it uses is closed: it logs and
+    // opens traffic.db/residents.db on its own thread, so it must be gone before the traffic
+    // writer is flushed and before Logger::shutdown().
+    if (privacy_worker) {
+        LOG_INFO("privacy", "stopping retention worker");
+        privacy_worker->stop();
     }
 
     if (traffic_enabled) {

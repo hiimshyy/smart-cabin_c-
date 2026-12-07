@@ -47,6 +47,7 @@ private:
     std::condition_variable cv_;
     bool                    stop_ = false;
     std::thread             thread_;
+    std::atomic<bool>          cancel_{false}; // stop(): abandon the pass in progress between batches
     std::atomic<std::uint64_t> runs_{0};
     std::atomic<std::uint64_t> failures_{0};
 };

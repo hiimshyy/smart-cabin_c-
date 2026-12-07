@@ -945,6 +945,109 @@ static void test_sweep_after_delete() {
           "a missing traffic.db is skipped, never created");
 }
 
+// QA re-review P0: a numeric id and an ext-id that name different residents must never erase
+// either of them.
+static void test_identity_mismatch_is_refused() {
+    std::printf("test_identity_mismatch_is_refused\n");
+    Env env("identity");
+    const std::int64_t a = env.add_resident("IDA", "TEST_NAME_A");
+    const std::int64_t b = env.add_resident("IDB", "TEST_NAME_B");
+    env.add_embedding(a);
+    env.add_embedding(b);
+    env.add_event(std::to_string(a), "matched", 1, false);
+    env.add_event(std::to_string(b), "matched", 1, false);
+    PrivacyPurger purger(env.paths, RetentionConfig{});
+
+    const auto untouched = [&] {
+        return scalar(env.res, "SELECT COUNT(*) FROM residents") == 2 &&
+               scalar(env.res, "SELECT COUNT(*) FROM embeddings") == 2 &&
+               scalar(env.res, "SELECT COUNT(*) FROM match_events") == 2 &&
+               scalar(env.res, "SELECT COUNT(*) FROM pending_purges") <= 0;
+    };
+    {
+        PurgeReport report;
+        ResidentRef ref;
+        ref.id     = a;
+        ref.ext_id = "IDB"; // another resident's ext-id
+        CHECK(!purger.purge_resident(ref, NOW, report) && !report.ok &&
+                  report.error.find("different residents") != std::string::npos,
+              "id of A with the ext-id of B is refused");
+        CHECK(untouched(), "nothing was deleted and no journal row was written");
+    }
+    {
+        PurgeReport report;
+        ResidentRef ref;
+        ref.id     = a;
+        ref.ext_id = "NO_SUCH_EXT";
+        CHECK(!purger.purge_resident(ref, NOW, report) && !report.ok,
+              "an ext-id that is not the resident's own is refused");
+        CHECK(untouched(), "still nothing deleted");
+    }
+    {
+        PurgeReport report;
+        ResidentRef ref;
+        ref.id     = 987654; // no such id, but the ext-id exists under another id
+        ref.ext_id = "IDA";
+        CHECK(!purger.purge_resident(ref, NOW, report) && !report.ok,
+              "an unknown id with a real ext-id is refused");
+        CHECK(untouched(), "the resident that owns the ext-id survives");
+    }
+    {
+        PurgeReport report;
+        ResidentRef ref;
+        ref.id     = a;
+        ref.ext_id = "IDA";
+        CHECK(purger.purge_resident(ref, NOW, report) && report.ok, "matching id and ext-id are accepted");
+        CHECK(scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(a)) == 0 &&
+                  scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(b)) == 1 &&
+                  scalar(env.res, "SELECT COUNT(*) FROM embeddings WHERE resident_id=" + std::to_string(b)) == 1,
+              "only A is gone, B is intact");
+    }
+}
+
+// QA re-review P1: embeddings go in batches too (the FK cascade would take them in one go).
+static void test_embeddings_respect_batch_rows() {
+    std::printf("test_embeddings_respect_batch_rows\n");
+    Env env("emb_batch");
+    const std::int64_t rid = env.add_resident("EB1", "TEST_NAME_EB1");
+    exec(env.res, "BEGIN;");
+    for (int i = 0; i < 1300; ++i) env.add_embedding(rid);
+    exec(env.res, "COMMIT;");
+    PrivacyPurger purger(env.paths, RetentionConfig{});
+    PurgeReport   report;
+    ResidentRef   ref;
+    ref.id = rid;
+    CHECK(purger.purge_resident(ref, NOW, report) && report.ok, "a resident with 1300 embeddings is purged");
+    CHECK(report.max_rows_per_tx > 0 && report.max_rows_per_tx <= 500,
+          "QA: no transaction touched more than batch_rows (500) rows, cascade included");
+    CHECK(report.transactions >= 3, "QA: the 1300 embeddings took at least three transactions");
+    CHECK(scalar(env.res, "SELECT COUNT(*) FROM embeddings") == 0 &&
+              scalar(env.res, "SELECT COUNT(*) FROM residents") == 0,
+          "embeddings and resident are gone");
+    CHECK(report.store("S2.embeddings").deleted == 1300, "the report counts every embedding");
+}
+
+// QA re-review P1: a shutdown request stops the retention pass between batches.
+static void test_retention_pass_can_be_cancelled() {
+    std::printf("test_retention_pass_can_be_cancelled\n");
+    Env env("cancel");
+    exec(env.res, "BEGIN;");
+    for (int i = 0; i < 1300; ++i) env.add_event("NULL", "unknown", 100, false);
+    exec(env.res, "COMMIT;");
+    PrivacyPurger     purger(env.paths, RetentionConfig{});
+    std::atomic<bool> cancel{true};
+    purger.cancel = &cancel;
+    PurgeReport cancelled;
+    CHECK(!purger.run_retention(NOW, cancelled) && cancelled.error.find("cancelled") != std::string::npos,
+          "a cancelled pass reports it");
+    CHECK(scalar(env.res, "SELECT COUNT(*) FROM match_events") == 1300, "and deleted nothing");
+    cancel.store(false);
+    PurgeReport again;
+    CHECK(purger.run_retention(NOW, again) && again.ok &&
+              scalar(env.res, "SELECT COUNT(*) FROM match_events") == 0,
+          "the same pass completes once it is not cancelled");
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: %s <traffic_schema.sql> <residents_schema.sql>\n", argv[0]);
@@ -974,6 +1077,9 @@ int main(int argc, char** argv) {
     test_unremovable_files_are_reported();
     test_cascade_respects_batch_rows();
     test_sweep_after_delete();
+    test_identity_mismatch_is_refused();
+    test_embeddings_respect_batch_rows();
+    test_retention_pass_can_be_cancelled();
     std::printf("\n[test_privacy_purge] %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

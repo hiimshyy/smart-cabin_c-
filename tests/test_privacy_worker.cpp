@@ -100,6 +100,46 @@ static void test_worker_runs_and_stops(const std::string& resident_schema) {
     fs::remove_all(root);
 }
 
+// QA re-review P1: stop() during a long pass returns promptly and is not counted as a failure.
+static void test_stop_during_a_long_pass(const std::string& resident_schema) {
+    std::printf("test_stop_during_a_long_pass\n");
+    const fs::path root = fs::temp_directory_path() / ("privacy-worker-stop-" + std::to_string(getpid()));
+    fs::remove_all(root);
+    fs::create_directories(root);
+    const std::string db_path = (root / "residents.db").string();
+    sqlite3*          db      = nullptr;
+    sqlite3_open(db_path.c_str(), &db);
+    sqlite3_exec(db, read_file(resident_schema).c_str(), nullptr, nullptr, nullptr);
+    sqlite3_exec(db, "BEGIN;", nullptr, nullptr, nullptr);
+    for (int i = 0; i < 30000; ++i) {
+        sqlite3_exec(db,
+                     "INSERT INTO match_events (ts, cabin_id, resident_id, action) VALUES "
+                     "('2020-01-01 00:00:00', 1, NULL, 'unknown');",
+                     nullptr, nullptr, nullptr);
+    }
+    sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr);
+
+    PrivacyPaths paths;
+    paths.resident_db = db_path;
+    PrivacyPurgeWorker::Options options;
+    options.interval_ms      = 3600000;
+    options.initial_delay_ms = 0;
+    options.now_ms           = [] { return std::int64_t{1796644800000LL}; };
+    RetentionConfig cfg;
+    cfg.batch_rows = 50; // 600 small transactions: the pass is long enough to be cut
+    PrivacyPurgeWorker worker(paths, cfg, options);
+    worker.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto t0 = std::chrono::steady_clock::now();
+    worker.stop();
+    const auto stop_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(stop_ms < 3000, "stop() does not wait for the whole pass");
+    CHECK(worker.failures() == 0, "a pass cut by shutdown is not a failure");
+    sqlite3_close(db);
+    fs::remove_all(root);
+}
+
 static PassengerTripRecord sample_trip(std::int64_t resident, std::int64_t suggested) {
     PassengerTripRecord t;
     t.trip_key               = "t";
@@ -175,6 +215,7 @@ int main(int argc, char** argv) {
     quiet.to_file   = false;
     Logger::instance().init(quiet);
     test_worker_runs_and_stops(argv[1]);
+    test_stop_during_a_long_pass(argv[1]);
     test_scrub_resident_from_trip();
     test_assembler_forgets_resident();
     std::printf("\n[test_privacy_worker] %d checks, %d failed\n", checks, failed);

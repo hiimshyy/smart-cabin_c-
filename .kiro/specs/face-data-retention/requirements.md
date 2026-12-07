@@ -2,7 +2,7 @@
 
 Nguồn: spec SC Analyst `04_spec_Face_thoi_han_luu_va_xoa_day_chuyen.md` (07/12/2026). Tài liệu này ghi **phần đã code** và **phần chưa làm hoặc chưa có bằng chứng**. Căn cứ pháp lý nằm trong spec gốc; các thời hạn là mục tiêu kỹ thuật **chưa được anh Sỹ duyệt và pháp chế chưa xác nhận** (D1, D2).
 
-Bảng thời hạn nằm trong `config/retention.json` (`--retention-config`), không hard-code. **Worker xoá định kỳ chỉ chạy khi có `--retention-config`** (`env.sh`: `FACE_RETENTION_CONFIG`, mặc định rỗng), nên chưa có gì bị xoá cho tới khi bật chủ động.
+Bảng thời hạn nằm trong `config/retention.json` (`--retention-config`), không hard-code. **Worker xoá định kỳ mới (`PrivacyPurgeWorker`) chỉ chạy khi có `--retention-config`** (`env.sh`: `FACE_RETENTION_CONFIG`, mặc định rỗng). **Không có nghĩa là app không xoá gì:** purge cũ của `TrafficLogWriter` (chuyến 730 ngày, visitor 90 ngày, ảnh mặt 30 ngày, trần ảnh mặt 5 GB) vẫn chạy mỗi giờ khi bật traffic, theo `--traffic-retention-days`, `--visitor-retention-days`, `--face-retention-days`. Khởi động ghi một dòng log `legacy purge ...` với các giá trị đang áp dụng. Giữ nguyên mặc định này theo yêu cầu; chờ anh Sỹ quyết.
 
 ## RET-R1: Bảng thời hạn lưu
 `config/retention.json`, `0` = không áp dụng. Mặc định = bảng mục 4 của spec 04:

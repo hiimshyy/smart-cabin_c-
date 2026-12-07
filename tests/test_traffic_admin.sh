@@ -80,6 +80,30 @@ if echo "$PURGE_OUT" | grep -q "CLI_TEST"; then echo "purge output leaked a name
 if "$BIN" --db "$DB" residents purge --ext-id "x'; DROP TABLE residents;--" --resident-db "$RDB" --yes >/dev/null 2>&1; then
     echo "unsafe ext-id accepted" >&2; exit 1
 fi
+# an id with trailing junk is not read as a number (12junk must never mean 12)
+if "$BIN" --db "$DB" residents purge "12junk" --resident-db "$RDB" --yes >/dev/null 2>&1; then
+    echo "resident id with trailing junk accepted" >&2; exit 1
+fi
+if "$BIN" --db "$DB" privacy audit --resident-id "7x" --resident-db "$RDB" >/dev/null 2>&1; then
+    echo "--resident-id with trailing junk accepted" >&2; exit 1
+fi
+# QA re-review P0: a numeric id and an ext-id that name different residents erase nobody
+RDB2="$TMP/res_mismatch.db"
+python3 - "$RDB2" <<'PY'
+import sqlite3, sys
+res = sqlite3.connect(sys.argv[1])
+res.executescript(open("db/schema.sql", encoding="utf-8", errors="replace").read())
+res.execute("INSERT INTO residents(name, apartment, ext_id) VALUES ('CLI_NAME_A', 'CLI_APT_A', 'CLI-A')")
+res.execute("INSERT INTO residents(name, apartment, ext_id) VALUES ('CLI_NAME_B', 'CLI_APT_B', 'CLI-B')")
+res.commit()
+PY
+IDA="$(python3 -c "import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute(\"SELECT id FROM residents WHERE ext_id='CLI-A'\").fetchone()[0])" "$RDB2")"
+if "$BIN" --db "$DB" residents purge "$IDA" --ext-id CLI-B --resident-db "$RDB2" --yes >/dev/null 2>&1; then
+    echo "id + ext-id of different residents accepted" >&2; exit 1
+fi
+[ "$(python3 -c "import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute('SELECT COUNT(*) FROM residents').fetchone()[0])" "$RDB2")" = "2" ]
+"$BIN" --db "$DB" residents purge "$IDA" --ext-id CLI-A --resident-db "$RDB2" --yes >/dev/null
+[ "$(python3 -c "import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute('SELECT COUNT(*) FROM residents').fetchone()[0])" "$RDB2")" = "1" ]
 # the purge never creates a traffic DB that is not there
 "$BIN" --db "$TMP/no_such_traffic.db" privacy audit --resident-db "$RDB" >/dev/null
 [ ! -e "$TMP/no_such_traffic.db" ]

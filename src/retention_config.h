@@ -6,8 +6,9 @@
 // where they are used: the struct defaults mirror config/retention.json, and
 // --retention-config PATH overrides them. A value of 0 means "do not apply".
 //
-// The purge worker is opt-in (it only starts when --retention-config is
-// passed), so shipping these numbers deletes nothing until someone enables it.
+// This purge worker is opt-in (it only starts when --retention-config is passed). It is not
+// the only deletion in the app: the older hourly purge in TrafficLogWriter (730/90/30 days and
+// a 5 GB face cap, set by --traffic-retention-days etc.) runs whenever traffic logging is on.
 
 #include <string>
 
