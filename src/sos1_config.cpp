@@ -88,6 +88,15 @@ bool validate_sos1_config(const Sos1Config& cfg, std::string& error) {
         error = "pet_alone.snapshot_crop_margin must be in [0, 1]";
         return false;
     }
+    if (!(p.snapshot_max_area_frac > 0.0 && p.snapshot_max_area_frac <= 0.5)) {
+        error = "pet_alone.snapshot_max_area_frac must be in (0, 0.5]: a crop of more than half the "
+                "frame is not a crop";
+        return false;
+    }
+    if (p.snapshot_max_crops < 1 || p.snapshot_max_crops > 16) {
+        error = "pet_alone.snapshot_max_crops must be in [1, 16]";
+        return false;
+    }
     if (p.event_queue_capacity < 1 || p.event_queue_capacity > 4096) {
         error = "pet_alone.event_queue_capacity must be in [1, 4096]";
         return false;
@@ -148,6 +157,8 @@ bool load_sos1_config(const std::string& path, Sos1Config& out, std::string& err
             !read_number(*pet, "animal_clear_s", p.animal_clear_s, error) ||
             !read_bool(*pet, "require_certain_count", p.require_certain_count, error) ||
             !read_number(*pet, "snapshot_crop_margin", p.snapshot_crop_margin, error) ||
+            !read_number(*pet, "snapshot_max_area_frac", p.snapshot_max_area_frac, error) ||
+            !read_int(*pet, "snapshot_max_crops", p.snapshot_max_crops, error) ||
             !read_int(*pet, "event_queue_capacity", p.event_queue_capacity, error)) {
             return false;
         }

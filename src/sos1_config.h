@@ -29,9 +29,13 @@ struct PetAloneConfig {
     double animal_clear_s         = 5.0;   // animal_present drops after this long without one
     bool   require_certain_count  = true;  // count must be 0, Certain and not drift_suspect
     int    event_queue_capacity   = 32;
-    // Snapshot privacy (anh Sy 07/12: no image of people): the saved image is only the animal
-    // boxes plus this fraction of their size on each side, never the whole frame. 0 = tight.
+    // Snapshot privacy (anh Sy 07/12: no image of people): one crop PER animal box, never the
+    // whole frame and never the area between two animals. Each box grows by crop_margin of its
+    // size per side (0 = tight); a crop (or box) covering more than max_area_frac of the frame is
+    // not saved at all; at most max_crops crops per event.
     double snapshot_crop_margin   = 0.15;
+    double snapshot_max_area_frac = 0.25;
+    int    snapshot_max_crops     = 4;
 };
 
 struct Sos1Config {

@@ -886,7 +886,9 @@ int main(int argc, char** argv) {
     double                     last_dog_alert_ms      = -1e12;
     AnimalSnapshotWriterConfig animal_cfg;
     animal_cfg.output_dir  = (use_tracker && cfg.animal_dir) ? cfg.animal_dir : "";
-    animal_cfg.crop_margin = sos1_cfg.pet.snapshot_crop_margin;
+    animal_cfg.crop_margin        = sos1_cfg.pet.snapshot_crop_margin;
+    animal_cfg.max_crop_area_frac = sos1_cfg.pet.snapshot_max_area_frac;
+    animal_cfg.max_crops          = sos1_cfg.pet.snapshot_max_crops;
     AnimalSnapshotWriter animal_writer(std::move(animal_cfg));
     animal_writer.start();
     // anh Sy 07/12: no image of people is stored. A snapshot is only taken when no person is in
@@ -1442,11 +1444,13 @@ int main(int argc, char** argv) {
                     pet_obs.count_certain =
                         occupancy_counter->confidence() == OccupancyConfidence::Certain;
                     pet_obs.drift_suspect = occupancy_counter->drift_suspect();
+                    std::vector<AnimalDet> cabin_animals; // only these may be shown in a snapshot
                     for (const AnimalDet& animal : animals) {
                         const BoxF box{animal.x1, animal.y1, animal.x2, animal.y2};
                         if (!occupancy_counter->box_foot_in_cabin(box, frame.cols, frame.rows)) {
                             continue;
                         }
+                        cabin_animals.push_back(animal);
                         if (animal.class_id == YoloDecoder::kCocoDog) ++pet_obs.dogs_in_cabin;
                         if (animal.class_id == YoloDecoder::kCocoCat) ++pet_obs.cats_in_cabin;
                         pet_obs.best_score = std::max(pet_obs.best_score, animal.score);
@@ -1462,8 +1466,8 @@ int main(int argc, char** argv) {
                                          "(skipped=%llu)",
                                          (unsigned long long)snapshots_skipped_people);
                             } else {
-                                animal_writer.enqueue(frame, animals, cfg.cabin_id, event.species,
-                                                      pet_obs.best_score);
+                                animal_writer.enqueue(frame, cabin_animals, cfg.cabin_id,
+                                                      event.species, pet_obs.best_score);
                             }
                         }
                         sos_events.push(std::move(event));

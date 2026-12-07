@@ -17,6 +17,8 @@
     "animal_clear_s": 5,
     "require_certain_count": 1,
     "snapshot_crop_margin": 0.15,
+    "snapshot_max_area_frac": 0.25,
+    "snapshot_max_crops": 4,
     "event_queue_capacity": 32
   }
 }

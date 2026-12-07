@@ -39,6 +39,8 @@ static bool same(const Sos1Config& a, const Sos1Config& b) {
            a.occupancy.idle_person_interval_ms == b.occupancy.idle_person_interval_ms &&
            a.occupancy.require_known_door == b.occupancy.require_known_door &&
            a.pet.snapshot_crop_margin == b.pet.snapshot_crop_margin &&
+           a.pet.snapshot_max_area_frac == b.pet.snapshot_max_area_frac &&
+           a.pet.snapshot_max_crops == b.pet.snapshot_max_crops &&
            a.pet.enable == b.pet.enable && a.pet.alone_hold_s == b.pet.alone_hold_s &&
            a.pet.end_clear_s == b.pet.end_clear_s && a.pet.cooldown_s == b.pet.cooldown_s &&
            a.pet.animal_window_runs == b.pet.animal_window_runs &&
@@ -64,7 +66,9 @@ int main(int argc, char** argv) {
               defaults.pet.animal_window_min_hits == 3 && defaults.pet.animal_clear_s == 5.0 &&
               defaults.pet.event_queue_capacity == 32 && defaults.pet.enable,
           "pet-alone defaults follow the spec proposal");
-    CHECK(defaults.pet.snapshot_crop_margin == 0.15, "snapshot crop margin default is 0.15");
+    CHECK(defaults.pet.snapshot_crop_margin == 0.15 && defaults.pet.snapshot_max_area_frac == 0.25 &&
+              defaults.pet.snapshot_max_crops == 4,
+          "snapshot crop defaults: margin 0.15, at most 25% of the frame, 4 crops");
     CHECK(validate_sos1_config(defaults, error), "defaults validate");
     {
         // QA re-review P2: the shipped JSON must not drift on require_known_door either.
@@ -80,6 +84,14 @@ int main(int argc, char** argv) {
         CHECK(load_sos1_config(write_temp("margin.json", R"({"pet_alone":{"snapshot_crop_margin":0}})"), m,
                                error) && m.pet.snapshot_crop_margin == 0.0,
               "snapshot_crop_margin 0 (tight box) is accepted");
+        Sos1Config untouched_area = defaults;
+        CHECK(!load_sos1_config(write_temp("area_bad.json", R"({"pet_alone":{"snapshot_max_area_frac":0.9}})"),
+                                untouched_area, error) && same(untouched_area, defaults),
+              "QA round 3: a crop limit above half the frame is rejected (config cannot re-enable full frames)");
+        CHECK(!load_sos1_config(write_temp("area_zero.json", R"({"pet_alone":{"snapshot_max_area_frac":0}})"),
+                                untouched_area, error), "a zero area limit is rejected");
+        CHECK(!load_sos1_config(write_temp("crops_bad.json", R"({"pet_alone":{"snapshot_max_crops":0}})"),
+                                untouched_area, error), "snapshot_max_crops 0 is rejected");
         Sos1Config untouched_margin = defaults;
         CHECK(!load_sos1_config(write_temp("margin_bad.json", R"({"pet_alone":{"snapshot_crop_margin":1.5}})"),
                                 untouched_margin, error) && same(untouched_margin, defaults),

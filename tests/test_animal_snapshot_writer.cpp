@@ -57,54 +57,110 @@ bool has_marker_pixel(const cv::Mat& img) {
     return false;
 }
 
-// QA re-review P0 (anh Sy 07/12: no image of people is stored): the file is the animal crop,
-// never the whole frame.
+// QA re-review P0 + round 3 (anh Sy 07/12: no image of people is stored): the files are small
+// crops, one per animal box. Never the whole frame, never the area between two animals.
 void test_snapshot_is_only_the_animal_crop() {
     std::printf("test_snapshot_is_only_the_animal_crop\n");
     const AnimalDet dog{40.0f, 60.0f, 120.0f, 160.0f, 0.9f, YoloDecoder::kCocoDog};
+    const AnimalDet cat{200.0f, 20.0f, 240.0f, 50.0f, 0.8f, YoloDecoder::kCocoCat};
 
     CHECK(animal_snapshot_allowed(0, 0), "no person, no track: a snapshot may be taken");
     CHECK(!animal_snapshot_allowed(1, 0), "a person detected in this run: no snapshot");
     CHECK(!animal_snapshot_allowed(0, 1), "a live or just-lost track: no snapshot");
     CHECK(!animal_snapshot_allowed(2, 3), "people with the pet: no snapshot");
 
-    // The geometry first (pure function).
-    cv::Rect r = animal_snapshot_crop_rect(320, 240, {dog}, 0.15);
-    CHECK(r.x == 28 && r.y == 45 && r.width == 104 && r.height == 130,
-          "crop = box grown by 15% of its size on every side");
-    r = animal_snapshot_crop_rect(320, 240, {dog}, 0.0);
-    CHECK(r == cv::Rect(40, 60, 80, 100), "margin 0 = the tight box");
-    r = animal_snapshot_crop_rect(100, 100, {AnimalDet{-30.0f, -30.0f, 400.0f, 400.0f, 0.9f, 16}}, 0.5);
-    CHECK(r == cv::Rect(0, 0, 100, 100), "the crop never leaves the frame");
-    r = animal_snapshot_crop_rect(320, 240, {dog, AnimalDet{200.0f, 20.0f, 240.0f, 50.0f, 0.8f, 15}}, 0.0);
-    CHECK(r == cv::Rect(40, 20, 200, 140), "two animals: the union of their boxes");
-    CHECK(animal_snapshot_crop_rect(320, 240, {}, 0.15).empty(), "no animal, no crop");
-    CHECK(animal_snapshot_crop_rect(320, 240, {AnimalDet{50.0f, 50.0f, 50.0f, 90.0f, 0.9f, 16}}, 0.15).empty(),
-          "a degenerate box is not a crop");
-    CHECK(animal_snapshot_crop_rect(0, 0, {dog}, 0.15).empty(), "an empty frame has no crop");
+    // The geometry (pure function), frame 320x240 = 76800 px, limit 25% = 19200 px.
+    auto crops = animal_snapshot_crops(320, 240, {dog}, 0.15, 0.25, 4);
+    CHECK(crops.size() == 1 && crops[0].rect == cv::Rect(28, 45, 104, 130),
+          "one crop = the box grown by 15% of its size on every side");
+    crops = animal_snapshot_crops(320, 240, {dog}, 0.0, 0.25, 4);
+    CHECK(crops.size() == 1 && crops[0].rect == cv::Rect(40, 60, 80, 100), "margin 0 = the tight box");
 
-    // Then the file: a "person" (green block) elsewhere in the frame must not be in it.
+    // Two animals: two crops, never their union.
+    crops = animal_snapshot_crops(320, 240, {dog, cat}, 0.0, 0.25, 4);
+    CHECK(crops.size() == 2 && crops[0].rect == cv::Rect(40, 60, 80, 100) &&
+              crops[1].rect == cv::Rect(200, 20, 40, 30),
+          "QA round 3: two animals give two separate crops (highest score first)");
+    {
+        int covered = 0;
+        for (const AnimalCrop& c : crops) covered += c.rect.width * c.rect.height;
+        CHECK(covered == 80 * 100 + 40 * 30 && covered < 200 * 140,
+              "QA round 3: the pixels kept are far fewer than the union of the two boxes");
+    }
+    // The gap between two far-apart animals is in no crop.
+    for (const AnimalCrop& c : crops) {
+        CHECK(!(c.rect.x <= 160 && c.rect.x + c.rect.width >= 160),
+              "QA round 3: no crop reaches the middle of the frame between the animals");
+    }
+
+    // A box spilling over the frame edges, or filling the frame, is not saved at all.
+    CHECK(animal_snapshot_crops(100, 100, {AnimalDet{-30.0f, -30.0f, 400.0f, 400.0f, 0.9f, 16}}, 0.5,
+                                0.25, 4).empty(),
+          "QA round 3: a box covering the whole frame gives NO crop (was: the full frame)");
+    CHECK(animal_snapshot_crops(320, 240, {AnimalDet{-500.0f, 10.0f, 900.0f, 60.0f, 0.9f, 16}}, 0.15, 0.25, 4)
+              .empty(),
+          "QA round 3: a very wide box that spills over both sides is not saved");
+    CHECK(animal_snapshot_crops(320, 240, {AnimalDet{10.0f, 10.0f, 270.0f, 200.0f, 0.9f, 16}}, 0.0, 0.25, 4)
+              .empty(),
+          "QA round 3: a box above the area limit is not saved");
+    // The limit applies to the grown crop too: a box just under the limit plus the margin is over it.
+    CHECK(animal_snapshot_crops(320, 240, {AnimalDet{20.0f, 20.0f, 160.0f, 150.0f, 0.9f, 16}}, 0.15, 0.25, 4)
+              .empty() &&
+              animal_snapshot_crops(320, 240, {AnimalDet{20.0f, 20.0f, 160.0f, 150.0f, 0.9f, 16}}, 0.0, 0.25,
+                                    4).size() == 1,
+          "the area limit is checked on the crop after the margin");
+    // A box that sticks out a little is clamped, still under the limit.
+    crops = animal_snapshot_crops(320, 240, {AnimalDet{-10.0f, 20.0f, 50.0f, 80.0f, 0.9f, 16}}, 0.0, 0.25, 4);
+    CHECK(crops.size() == 1 && crops[0].rect == cv::Rect(0, 20, 50, 60), "a small overhang is clamped");
+    // A rejected animal does not stop a good one.
+    crops = animal_snapshot_crops(100, 100, {AnimalDet{-30.0f, -30.0f, 400.0f, 400.0f, 0.99f, 16},
+                                             AnimalDet{10.0f, 10.0f, 30.0f, 30.0f, 0.5f, 15}},
+                                  0.0, 0.25, 4);
+    CHECK(crops.size() == 1 && crops[0].rect == cv::Rect(10, 10, 20, 20), "only the oversized box is dropped");
+    // max_crops keeps the highest scores.
+    {
+        std::vector<AnimalDet> many;
+        for (int i = 0; i < 6; ++i) {
+            many.push_back(AnimalDet{10.0f + 20 * i, 10.0f, 25.0f + 20 * i, 25.0f, 0.5f + 0.05f * i, 16});
+        }
+        crops = animal_snapshot_crops(320, 240, many, 0.0, 0.25, 3);
+        CHECK(crops.size() == 3 && crops[0].det.score > crops[2].det.score && crops[2].det.score >= 0.64f,
+              "max_crops keeps the best-scoring boxes");
+    }
+    CHECK(animal_snapshot_crops(320, 240, {}, 0.15, 0.25, 4).empty(), "no animal, no crop");
+    CHECK(animal_snapshot_crops(320, 240, {AnimalDet{50.0f, 50.0f, 50.0f, 90.0f, 0.9f, 16}}, 0.15, 0.25, 4)
+              .empty(),
+          "a degenerate box is not a crop");
+    CHECK(animal_snapshot_crops(0, 0, {dog}, 0.15, 0.25, 4).empty(), "an empty frame has no crop");
+    CHECK(animal_snapshot_crops(320, 240, {dog}, 0.15, 0.0, 4).empty() &&
+              animal_snapshot_crops(320, 240, {dog}, 0.15, 0.25, 0).empty(),
+          "a zero area limit or zero crops saves nothing");
+
+    // Then the files. A "person" (green) sits BETWEEN the two animals and one more at the side.
     const std::string base_dir = "/tmp/scabin_tests/animal_crop_" + std::to_string(::getpid());
     AnimalSnapshotWriterConfig cfg;
-    cfg.output_dir  = base_dir;
-    cfg.crop_margin = 0.15;
+    cfg.output_dir = base_dir;
     AnimalSnapshotWriter writer(cfg);
     writer.start();
     cv::Mat frame(240, 320, CV_8UC3, cv::Scalar(40, 80, 120));
-    frame(cv::Rect(220, 20, 80, 180)).setTo(cv::Scalar(0, 255, 0)); // the person marker
-    CHECK(has_marker_pixel(frame), "setup: the full frame contains the marker");
-    writer.enqueue(frame, {dog}, 2, "dog", 0.9f);
-    writer.enqueue(frame, {}, 2, "dog", 0.9f); // nothing to crop to: nothing is saved
+    frame(cv::Rect(140, 20, 40, 200)).setTo(cv::Scalar(0, 255, 0)); // the person, between the animals
+    frame(cv::Rect(280, 100, 30, 100)).setTo(cv::Scalar(0, 255, 0)); // and another at the side
+    CHECK(has_marker_pixel(frame), "setup: the full frame contains the markers");
+    writer.enqueue(frame, {dog, cat}, 2, "cat_dog", 0.9f);
+    writer.enqueue(frame, {}, 2, "dog", 0.9f);                                          // no box
+    writer.enqueue(frame, {AnimalDet{-30.0f, -30.0f, 400.0f, 400.0f, 0.9f, 16}}, 2, "dog", 0.9f); // full frame
     writer.close();
-    CHECK(writer.saved_count() == 1, "one snapshot saved, the one without a box is refused");
+    CHECK(writer.saved_count() == 2, "QA round 3: two crops saved; the empty and the full-frame events are not");
+    CHECK(writer.rejected_count() == 2, "the two refused events are counted");
     std::vector<std::string> jpgs;
     find_jpgs(base_dir, jpgs);
-    CHECK(jpgs.size() == 1, "one file on disk");
-    if (!jpgs.empty()) {
-        const cv::Mat saved = cv::imread(jpgs[0]);
-        CHECK(!saved.empty() && saved.cols == 104 && saved.rows == 130,
-              "the saved image has the size of the crop, not of the frame");
-        CHECK(!saved.empty() && !has_marker_pixel(saved), "QA: no person pixel in the saved file");
+    CHECK(jpgs.size() == 2, "two files on disk, none of full-frame size");
+    for (const std::string& path : jpgs) {
+        const cv::Mat saved = cv::imread(path);
+        CHECK(!saved.empty() && saved.cols * saved.rows <= 0.25 * 320 * 240,
+              "QA round 3: every file is at most 25% of the frame");
+        CHECK(!saved.empty() && !(saved.cols == 320 && saved.rows == 240), "no file is the full frame");
+        CHECK(!saved.empty() && !has_marker_pixel(saved), "QA: no person pixel in any saved file");
     }
     const std::string rm_cmd = "rm -rf '" + base_dir + "'";
     std::system(rm_cmd.c_str());
@@ -124,7 +180,7 @@ int main() {
 
     cv::Mat                img(120, 160, CV_8UC3, cv::Scalar(40, 80, 120));
     std::vector<AnimalDet> dets;
-    dets.push_back(AnimalDet{20.0f, 30.0f, 100.0f, 110.0f, 0.88f, YoloDecoder::kCocoDog});
+    dets.push_back(AnimalDet{20.0f, 30.0f, 60.0f, 70.0f, 0.88f, YoloDecoder::kCocoDog});
     writer.enqueue(img, dets, 2, "dog", 0.88f);
     writer.close();
 
