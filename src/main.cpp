@@ -77,6 +77,8 @@
 #include "occupancy_counter.h"
 #include "occupancy_state.h"
 #include "overlay.h"
+#include "privacy_worker.h"
+#include "retention_config.h"
 #include "socketio_client.h"
 #include "system_metrics.h"
 #include "traffic_log_writer.h"
@@ -694,6 +696,22 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Personal-data retention (spec face-data-retention). Opt-in: nothing is purged unless
+    // --retention-config is given; the CLI retention flags win over the JSON values.
+    RetentionConfig retention_cfg;
+    bool            retention_enabled = false;
+    if (cfg.retention_config_path && cfg.retention_config_path[0]) {
+        std::string retention_error;
+        if (!load_retention_config(cfg.retention_config_path, retention_cfg, retention_error)) {
+            LOG_ERROR("privacy", "retention config load failed: %s; purge disabled",
+                      retention_error.c_str());
+        } else if (!cfg.resident_db_path) {
+            LOG_WARN("privacy", "retention purge disabled: needs --resident-db");
+        } else {
+            retention_enabled = true;
+        }
+    }
+
     bool                                  traffic_enabled     = false;
     const std::string                     traffic_session_hex = make_session_hex();
     std::unique_ptr<ElevatorStateTracker> elevator_state;
@@ -756,6 +774,17 @@ int main(int argc, char** argv) {
             wc.traffic_retention_days  = cfg.traffic_retention_days;
             wc.visitor_retention_days  = cfg.visitor_retention_days;
             wc.face_retention_days     = cfg.face_retention_days;
+            if (retention_enabled) {
+                if (!cfg.passed.traffic_retention_days && retention_cfg.trip_days > 0) {
+                    wc.traffic_retention_days = retention_cfg.trip_days;
+                }
+                if (!cfg.passed.visitor_retention_days && retention_cfg.visitor_embedding_days > 0) {
+                    wc.visitor_retention_days = retention_cfg.visitor_embedding_days;
+                }
+                if (!cfg.passed.face_retention_days && retention_cfg.trip_face_image_days > 0) {
+                    wc.face_retention_days = retention_cfg.trip_face_image_days;
+                }
+            }
             wc.min_free_mb             = cfg.traffic_min_free_mb;
             traffic_writer             = std::make_unique<TrafficLogWriter>(std::move(wc));
 
@@ -778,6 +807,36 @@ int main(int argc, char** argv) {
         }
     }
     traffic_capture_enabled.store(traffic_enabled);
+
+    // RET-R2: hourly purge on its own thread. Paths follow the same defaults as the writers.
+    std::unique_ptr<PrivacyPurgeWorker> privacy_worker;
+    if (retention_enabled) {
+        const std::string resident_db_str(cfg.resident_db_path);
+        const std::size_t slash = resident_db_str.find_last_of('/');
+        const std::string db_dir =
+            slash == std::string::npos ? std::string(".") : resident_db_str.substr(0, slash);
+        PrivacyPaths paths;
+        paths.resident_db       = resident_db_str;
+        paths.traffic_db        = cfg.traffic_db_path ? cfg.traffic_db_path : "";
+        paths.cabin_faces_dir   = db_dir + "/resident_cabin_faces";
+        paths.record_dir        = cfg.record_dir ? cfg.record_dir : "";
+        paths.animal_dir        = cfg.animal_dir ? cfg.animal_dir : "";
+        paths.people_labels_db  = db_dir + "/people_labels.db";
+        paths.stale_report_path = db_dir + "/stale_residents.txt";
+        PrivacyPurgeWorker::Options options;
+        options.interval_ms = static_cast<std::int64_t>(retention_cfg.interval_s) * 1000;
+        privacy_worker =
+            std::make_unique<PrivacyPurgeWorker>(std::move(paths), retention_cfg, std::move(options));
+        privacy_worker->start();
+        LOG_INFO("privacy",
+                 "retention purge enabled interval_s=%d match_events_days=%d snapshot_days=%d "
+                 "trip_embedding_days=%d face_image_days=%d record_video_days=%d "
+                 "animal_snapshot_days=%d",
+                 retention_cfg.interval_s, retention_cfg.match_events_days,
+                 retention_cfg.match_event_snapshot_days, retention_cfg.trip_embedding_days,
+                 retention_cfg.trip_face_image_days, retention_cfg.record_video_days,
+                 retention_cfg.animal_snapshot_days);
+    }
     register_capture_enabled.store(traffic_enabled || (iot_socket != nullptr));
 
     SystemMetrics system_metrics("/home/orangepi/face_recog_app", 30000);
@@ -1041,6 +1100,12 @@ int main(int argc, char** argv) {
                 resident_by_id               = std::move(candidate.resident_by_id);
                 CatalogReconcileResult reconciled =
                     reconcile_catalog_runtime(candidate.diff, tracker.get(), interaction);
+                // RES-R3.2: a deleted resident must not reach traffic.db through a trip that is
+                // still open or queued.
+                for (const int64_t removed_id : candidate.diff.removed) {
+                    if (trip_assembler) trip_assembler->forget_resident(removed_id);
+                    if (traffic_writer) traffic_writer->forget_resident(removed_id);
+                }
                 for (int id : reconciled.affected_subject_keys) {
                     confirmed_track_ids.erase(id);
                     recog_acc.reset_track(id);

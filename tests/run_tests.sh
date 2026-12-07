@@ -324,12 +324,37 @@ if [ "$SQLITE_INC" != "MISSING" ]; then
         && "$OUT/test_traffic_log_writer" "$ROOT/db/traffic_schema.sql" || fail=1
 
     echo ""
+    echo "== Retention config =="
+    g++ -std=c++17 -Isrc \
+        tests/test_retention_config.cpp src/retention_config.cpp \
+        -o "$OUT/test_retention_config" \
+        && "$OUT/test_retention_config" "$ROOT/config/retention.json" || fail=1
+
+    echo ""
+    echo "== Privacy purge (retention + resident cascade delete) =="
+    g++ -std=c++17 -Isrc $SQLITE_INC \
+        tests/test_privacy_purge.cpp src/privacy_purge.cpp src/log/logger.cpp \
+        $SQLITE_LIB -lpthread \
+        -o "$OUT/test_privacy_purge" \
+        && "$OUT/test_privacy_purge" "$ROOT/db/traffic_schema.sql" "$ROOT/db/schema.sql" || fail=1
+
+    echo ""
+    echo "== Privacy purge worker + in-flight resident scrub =="
+    g++ -std=c++17 -Isrc $SQLITE_INC $(pkg-config --cflags opencv4) \
+        tests/test_privacy_worker.cpp src/privacy_worker.cpp src/privacy_purge.cpp \
+        src/trip_assembler.cpp src/elevator_state.cpp src/elevator_registers.cpp \
+        src/edge_json.cpp src/call_tracker.cpp src/floor_call_coordinator.cpp \
+        src/log/logger.cpp $SQLITE_LIB $(pkg-config --libs opencv4) -lpthread \
+        -o "$OUT/test_privacy_worker" \
+        && "$OUT/test_privacy_worker" "$ROOT/db/schema.sql" || fail=1
+
+    echo ""
     echo "== traffic_admin CLI =="
     g++ -std=c++17 -Isrc $SQLITE_INC $(pkg-config --cflags opencv4) \
         src/traffic_admin.cpp src/traffic_db.cpp src/trip_assembler.cpp \
         src/elevator_state.cpp src/elevator_registers.cpp src/call_tracker.cpp \
         src/floor_call_coordinator.cpp src/edge_json.cpp src/resident_db.cpp \
-        src/match_engine.cpp src/log/logger.cpp \
+        src/match_engine.cpp src/privacy_purge.cpp src/retention_config.cpp src/log/logger.cpp \
         $SQLITE_LIB -lpthread \
         -o "$OUT/traffic_admin" \
         && bash tests/test_traffic_admin.sh "$OUT/traffic_admin" || fail=1
@@ -340,6 +365,15 @@ else
     echo "   option 1: sudo apt-get install -y libsqlite3-dev"
     echo "   option 2 (no sudo): bash tests/_setup_sqlite_local.sh"
     fail=1
+fi
+
+if command -v node >/dev/null 2>&1; then
+    echo ""
+    echo "== face_core bridge (resident cascade delete + log hygiene) =="
+    node tests/test_face_core_bridge.js || fail=1
+else
+    echo ""
+    echo "== face_core bridge == SKIPPED (node not installed)"
 fi
 
 echo ""

@@ -1,5 +1,6 @@
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 #include "app_config.h"
@@ -250,6 +251,18 @@ int main() {
           "non-positive traffic-call-confirm-ms rejected");
     CHECK(parse({"app", "--traffic-cabin-capacity", "0"}).result.invalid_args,
           "non-positive traffic-cabin-capacity rejected");
+
+    // Retention (RET-R1).
+    CHECK(d.cfg.retention_config_path == nullptr && !d.cfg.passed.traffic_retention_days &&
+              !d.cfg.passed.visitor_retention_days && !d.cfg.passed.face_retention_days,
+          "retention purge is opt-in and no retention flag counts as passed by default");
+    auto ret = parse({"app", "--retention-config", "config/retention.json", "--traffic-retention-days",
+                      "100", "--face-retention-days", "20"});
+    CHECK(!ret.result.invalid_args && std::string(ret.cfg.retention_config_path) == "config/retention.json" &&
+              ret.cfg.passed.traffic_retention_days && ret.cfg.passed.face_retention_days &&
+              !ret.cfg.passed.visitor_retention_days,
+          "CLI retention flags are remembered as passed (CLI beats the JSON)");
+    CHECK(parse({"app", "--retention-config"}).result.invalid_args, "retention-config needs a path");
 
     std::printf("\n[test_app_config] %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;

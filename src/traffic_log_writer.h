@@ -65,6 +65,12 @@ public:
     void enqueue_calls(const CallStepResult& calls);
     void request_purge_now();
 
+    // RES-R3.2: a resident was deleted. Trips still waiting in the queue are
+    // rewritten as anonymous rides (no identity, no embedding, no crops) so
+    // nothing written after the delete carries the old resident_id. A trip the
+    // worker already took out of the queue is caught by the next orphan cleanup.
+    std::size_t forget_resident(std::int64_t resident_id);
+
     bool is_running() const {
         return running_.load();
     }

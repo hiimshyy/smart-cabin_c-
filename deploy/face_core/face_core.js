@@ -251,7 +251,8 @@ const routes = async (req, res) => {
       updated_at: new Date()
     }
     const { insertedId } = await faces.insertOne(doc)
-    console.log(`[FACE] them ${input.residentId} (${input.name}) ${input.images.length} anh -> ${dir}`)
+    // RES-R2: numeric id and counts only, never a name or a photo directory.
+    console.log(`[FACE] them id=${input.residentId} images=${input.images.length}`)
     await enroll(insertedId, doc)
     return ok(req, res, toFace(await faces.findOne({ _id: insertedId })), 201)
   }
@@ -313,7 +314,7 @@ const routes = async (req, res) => {
       updated_at: new Date()
     }
     await faces.updateOne({ _id: id }, { $set: fields })
-    console.log(`[FACE] sua ${input.residentId} (${input.name}) them ${input.images.length} anh -> ${dir}`)
+    console.log(`[FACE] sua id=${input.residentId} added_images=${input.images.length}`)
 
     // Khác edge_elevator: sửa cũng enroll lại (add_person --replace) để SQLite nhận đúng tầng,
     // tên, chức vụ mới — trước đây sửa không enroll nên residents.db lệch với Mongo.
@@ -331,7 +332,7 @@ const routes = async (req, res) => {
     // be retried safely instead of leaving a one-sided deletion.
     const localDelete = await deleteResident({ extId: existing.resident_id })
     if (!localDelete.ok) {
-      console.error(`[FACE] xoa SQLite that bai ${existing.resident_id}: ${localDelete.error}`)
+      console.error(`[FACE] xoa SQLite that bai id=${existing.resident_id}: ${localDelete.error}`)
       return fail(req, res, 500, `Khong the xoa resident khoi SQLite: ${localDelete.error}`)
     }
 
@@ -341,7 +342,7 @@ const routes = async (req, res) => {
       fs.rmSync(existing.face_link, { recursive: true, force: true })
     }
     await faces.deleteOne({ _id: id })
-    console.log(`[FACE] xoa ${existing.resident_id} (${existing.name}) sqlite_deleted=${localDelete.deleted}`)
+    console.log(`[FACE] xoa id=${existing.resident_id} sqlite_deleted=${localDelete.deleted} images_removed=${localDelete.images_removed || 0}`)
     return ok(req, res, { id: id.toString(), sqliteDeleted: localDelete.deleted })
   }
 

@@ -83,6 +83,10 @@ struct AppConfig {
     int              traffic_call_confirm_ms    = 15000;
     int              traffic_cabin_capacity     = 15;
 
+    // Personal-data retention (spec face-data-retention). The hourly purge worker only
+    // runs when this is set; nothing is deleted by default.
+    const char* retention_config_path = nullptr;
+
     // The greedy fallback consumes only high-confidence detections. ByteTrack
     // needs the low tier for its second association pass.
     float person_decode_threshold() const {
@@ -102,6 +106,9 @@ struct AppConfig {
         bool unknown_after  = false;
         bool reconnect_min  = false;
         bool reconnect_max  = false;
+        bool traffic_retention_days = false;
+        bool visitor_retention_days = false;
+        bool face_retention_days    = false;
     } passed;
 };
 

@@ -426,6 +426,17 @@ void TrafficLogWriter::prune_face_files(std::int64_t wall_now_ms) {
     remove_empty_subdirs(config_.face_dir);
 }
 
+std::size_t TrafficLogWriter::forget_resident(std::int64_t resident_id) {
+    std::size_t                 changed = 0;
+    std::lock_guard<std::mutex> lock(queue_mtx_);
+    for (WorkItem& item : queue_) {
+        if (item.kind == ItemKind::Trip && scrub_resident_from_trip(item.trip, resident_id)) {
+            ++changed;
+        }
+    }
+    return changed;
+}
+
 void TrafficLogWriter::run_purge(double steady_now) {
     last_purge_ms_ = steady_now;
     const std::int64_t wall_now =

@@ -39,7 +39,87 @@ std::string compute_confidence(std::uint32_t flags) {
 
 } // namespace
 
+bool scrub_resident_from_trip(PassengerTripRecord& r, std::int64_t resident_id) {
+    bool changed = false;
+    if (r.resident_id == resident_id) {
+        r.identity_kind = "unidentified";
+        r.resident_id   = -1;
+        r.identity_sim  = -1.0f;
+        r.face_image.clear();
+        r.face_embedding.clear();
+        r.face_det_score = -1.0f;
+        r.face_sharpness = -1.0f;
+        r.face_px        = 0;
+        r.face_quality   = -1.0f;
+        r.face_samples.clear(); // every crop and embedding of this trip belongs to the resident
+        changed = true;
+    }
+    if (r.suggested_resident_id == resident_id) {
+        r.suggested_resident_id  = -1;
+        r.suggested_resident_sim = -1.0f;
+        changed                  = true;
+    }
+    const auto before = r.face_samples.size();
+    r.face_samples.erase(std::remove_if(r.face_samples.begin(), r.face_samples.end(),
+                                        [&](const FaceSample& s) {
+                                            return s.best_resident_id == resident_id;
+                                        }),
+                         r.face_samples.end());
+    if (r.face_samples.size() != before) changed = true;
+    return changed;
+}
+
 TripAssembler::TripAssembler(TripAssemblerConfig config) : config_(std::move(config)) {}
+
+std::size_t TripAssembler::forget_resident(std::int64_t resident_id) {
+    std::size_t changed = 0;
+    const auto  drop_confirmations = [&](std::vector<ResidentConfirmation>& list) {
+        const auto before = list.size();
+        list.erase(std::remove_if(list.begin(), list.end(),
+                                  [&](const ResidentConfirmation& c) {
+                                      return c.resident_id == resident_id;
+                                  }),
+                   list.end());
+        return list.size() != before;
+    };
+    const auto scrub_active = [&](ActiveTrip& trip) {
+        bool touched = drop_confirmations(trip.confirmations);
+        if (touched) {
+            // The face samples were collected while this person was believed to be the
+            // deleted resident; none of them may survive as an anonymous visitor.
+            trip.record.face_samples.clear();
+        }
+        if (scrub_resident_from_trip(trip.record, resident_id)) touched = true;
+        if (touched) ++changed;
+    };
+    for (auto& entry : open_trips_) scrub_active(entry.second);
+    for (ActiveTrip& trip : awaiting_trips_) scrub_active(trip);
+    for (auto& entry : pending_by_track_) {
+        PendingIdentityBucket& bucket  = entry.second;
+        bool                   touched = drop_confirmations(bucket.confirmations);
+        if (touched) bucket.samples.clear();
+        const auto before = bucket.samples.size();
+        bucket.samples.erase(std::remove_if(bucket.samples.begin(), bucket.samples.end(),
+                                            [&](const FaceSample& s) {
+                                                return s.best_resident_id == resident_id;
+                                            }),
+                             bucket.samples.end());
+        if (bucket.samples.size() != before) touched = true;
+        if (bucket.suggested_resident_id == resident_id) {
+            bucket.suggested_resident_id  = -1;
+            bucket.suggested_resident_sim = -1.0f;
+            touched                       = true;
+        }
+        if (touched) ++changed;
+    }
+    for (AutoCallLink& link : recent_auto_calls_) {
+        if (link.resident_id == resident_id) {
+            link.resident_id = -1;
+            ++changed;
+        }
+    }
+    return changed;
+}
 
 std::string TripAssembler::next_trip_key() {
     return make_trip_key(config_.session_hex, config_.slave, next_trip_seq_++);

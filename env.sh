@@ -41,6 +41,10 @@ export FACE_PERSON_LOW_THR="${FACE_PERSON_LOW_THR:-0.1}"
 # Ngưỡng tin cậy riêng cho cảnh báo động vật (chó/mèo), độc lập với person.
 export FACE_ANIMAL_THR="${FACE_ANIMAL_THR:-0.8}"
 export FACE_TRACK_LOST_MS="${FACE_TRACK_LOST_MS:-1200}"
+# Personal-data retention purge (spec face-data-retention). OFF by default: set
+# FACE_RETENTION_CONFIG=$FACE_ROOT/config/retention.json to enable the hourly purge.
+# The periods in that file are proposals until anh Sy / legal counsel approve them.
+export FACE_RETENTION_CONFIG="${FACE_RETENTION_CONFIG-}"
 # This installation serves physical cabin/elevator 2.
 export FACE_CABIN_ID="${FACE_CABIN_ID:-2}"
 # Direct floor-call Socket.IO is opt-in for manual runs. The production
@@ -164,6 +168,10 @@ face_cabin() {
     if [ -f "$occ_config" ]; then
         occupancy_args=(--occupancy-config "$occ_config" --occupancy-state "$occ_state")
     fi
+    local retention_args=()
+    if [ -n "${FACE_RETENTION_CONFIG:-}" ] && [ -f "$FACE_RETENTION_CONFIG" ]; then
+        retention_args=(--retention-config "$FACE_RETENTION_CONFIG")
+    fi
     if [ -n "${FACE_TRAFFIC_DB:-}" ] && [ -f "$occ_config" ]; then
         traffic_args=(--traffic-db "$FACE_TRAFFIC_DB"
                       --elevator-slave "$FACE_ELEVATOR_SLAVE"
@@ -202,6 +210,7 @@ face_cabin() {
         "${inference_args[@]}" \
         "${occupancy_args[@]}" \
         "${traffic_args[@]}" \
+        "${retention_args[@]}" \
         "${record_args[@]}")
 }
 

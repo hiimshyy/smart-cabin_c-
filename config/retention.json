@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "match_events_days": 30,
+  "match_event_snapshot_days": 7,
+  "trip_face_image_days": 30,
+  "trip_embedding_days": 90,
+  "trip_days": 730,
+  "visitor_embedding_days": 90,
+  "audit_days": 730,
+  "record_video_days": 7,
+  "animal_snapshot_days": 30,
+  "inactive_resident_days": 30,
+  "stale_resident_days": 365,
+  "delete_orphan_match_events": true,
+  "batch_rows": 500,
+  "interval_s": 3600,
+  "face_scan_rows": 2000
+}

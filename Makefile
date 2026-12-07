@@ -58,6 +58,9 @@ APP_ONLY_SRCS := $(SRC_DIR)/app_config.cpp \
                  $(SRC_DIR)/traffic_db.cpp \
                  $(SRC_DIR)/visitor_gallery.cpp \
                  $(SRC_DIR)/traffic_log_writer.cpp \
+                 $(SRC_DIR)/privacy_purge.cpp \
+                 $(SRC_DIR)/privacy_worker.cpp \
+                 $(SRC_DIR)/retention_config.cpp \
                  $(SRC_DIR)/face_quality.cpp \
                  $(SRC_DIR)/resident_self_enroll.cpp \
                  $(SRC_DIR)/track_recog_accumulator.cpp \
@@ -85,6 +88,8 @@ TRAFFIC_ADMIN_SRCS_CPP := $(SRC_DIR)/traffic_admin.cpp \
                           $(SRC_DIR)/edge_json.cpp \
                           $(SRC_DIR)/resident_db.cpp \
                           $(SRC_DIR)/match_engine.cpp \
+                          $(SRC_DIR)/privacy_purge.cpp \
+                          $(SRC_DIR)/retention_config.cpp \
                           $(SRC_DIR)/log/logger.cpp
 
 SDK_SRCS_C := $(AI_SDK)/examples/libawnn_viplite/awnn_lib.c \

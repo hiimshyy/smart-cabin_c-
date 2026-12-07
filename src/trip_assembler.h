@@ -69,6 +69,11 @@ struct PassengerTripRecord {
     std::vector<FaceSample> face_samples;
 };
 
+// RES-R3.2: a resident was deleted. Drops their identity and every biometric trace
+// (embedding, crops, face samples that matched them) from a trip that is still
+// in flight, so it is written as an anonymous ride. Returns true if it changed anything.
+bool scrub_resident_from_trip(PassengerTripRecord& record, std::int64_t resident_id);
+
 struct TripAssemblerConfig {
     int              cabin_id                  = 2;
     int              slave                     = 2;
@@ -117,6 +122,11 @@ public:
 
     TripAssemblerOutput poll(double now_ms);
     TripAssemblerOutput shutdown(double now_ms);
+
+    // RES-R3.2: forget a deleted resident in every in-flight structure (open trips,
+    // trips waiting for a stop, pending identity buckets, auto-call links).
+    // Returns how many structures changed.
+    std::size_t forget_resident(std::int64_t resident_id);
 
     std::size_t open_trip_count() const {
         return open_trips_.size();

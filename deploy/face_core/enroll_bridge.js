@@ -41,6 +41,11 @@ const RES_DB    = process.env.FACE_RESIDENT_DB|| path.join(FR_ROOT, 'db/resident
 const SCHEMA    = process.env.FACE_SCHEMA     || path.join(FR_ROOT, 'db/schema.sql');
 const ENROLL_TIMEOUT_MS = parseInt(process.env.ENROLL_TIMEOUT_MS, 10) || 30000;
 const DELETE_TIMEOUT_MS = parseInt(process.env.DELETE_TIMEOUT_MS, 10) || 10000;
+// RES-R1/R2: the cascade delete is the C++ `traffic_admin residents purge`.
+const TRAFFIC_ADMIN_BIN = process.env.TRAFFIC_ADMIN_BIN || path.join(FR_ROOT, 'traffic_admin');
+const TRAFFIC_DB        = process.env.FACE_TRAFFIC_DB   || path.join(FR_ROOT, 'db/traffic.db');
+const PEOPLE_DB         = process.env.FACE_PEOPLE_DB    || path.join(FR_ROOT, 'db/people_labels.db');
+const PURGE_TIMEOUT_MS  = parseInt(process.env.PURGE_TIMEOUT_MS, 10) || 60000;
 
 // 14 role hợp lệ (khớp CHECK constraint SQLite schema_version 3).
 const VALID_ROLES = new Set([
@@ -113,7 +118,8 @@ function enrollFace({ imagePath, extId, name, homeFloor, secondaryFloor, role })
  * Xóa resident và toàn bộ embeddings trong SQLite theo ext_id.
  * SQLite là catalog local mà face_recog_app đọc trực tiếp.
  */
-function deleteResident({ extId }) {
+// NOTE: legacy path, see deleteResident() below. Kept behind RESIDENT_PURGE_LEGACY=1 only.
+function deleteResidentLegacy({ extId }) {
   return new Promise((resolve) => {
     const value = String(extId || '').trim();
     if (!value) return resolve({ ok: false, error: 'no_ext_id' });
@@ -148,4 +154,56 @@ function deleteResident({ extId }) {
   });
 }
 
-module.exports = { enrollFace, deleteResident, VALID_ROLES };
+/**
+ * RES-R1/R2: delete a resident and everything on this edge that references them, in one
+ * journaled, idempotent command (`traffic_admin residents purge`): residents + embeddings +
+ * match_events, cabin portraits, trip identities/embeddings/images, visitors promoted to
+ * them, audit references and people-ui rows. The caller removes Mongo and the enrolment
+ * photo directory (S5) only when this resolves ok.
+ *
+ * Resolves { ok, ext_id, deleted, images_removed, stores } (numbers only) or { ok:false, error }.
+ * Nothing here ever logs or returns a name or a path.
+ */
+function deleteResident({ extId }) {
+  if (process.env.RESIDENT_PURGE_LEGACY === '1') return deleteResidentLegacy({ extId });
+  return new Promise((resolve) => {
+    const value = String(extId || '').trim();
+    if (!value) return resolve({ ok: false, error: 'no_ext_id' });
+    if (!/^[A-Za-z0-9_-]+$/.test(value)) {
+      return resolve({ ok: false, error: 'invalid_ext_id' });
+    }
+
+    const argv = [
+      '--db', TRAFFIC_DB,
+      'residents', 'purge',
+      '--ext-id', value,
+      '--resident-db', RES_DB,
+      '--people-labels-db', PEOPLE_DB,
+      '--yes', '--json',
+    ];
+    execFile(TRAFFIC_ADMIN_BIN, argv, { timeout: PURGE_TIMEOUT_MS, cwd: FR_ROOT },
+      (err, stdout) => {
+        const lastLine = String(stdout || '').trim().split('\n').filter(Boolean).pop();
+        let parsed = null;
+        if (lastLine) { try { parsed = JSON.parse(lastLine); } catch (_) {} }
+
+        if (parsed && parsed.ok === true) {
+          const stores = parsed.stores || {};
+          const count = (name, field) => Number((stores[name] || {})[field]) || 0;
+          return resolve({
+            ok: true,
+            ext_id: value,
+            deleted: count('S1.residents', 'deleted'),
+            images_removed: count('S7.face_images', 'files') + count('S4.cabin_faces', 'files'),
+            stores,
+          });
+        }
+        // A failed purge keeps its journal row, so calling this again finishes the job.
+        const reason = err
+          ? (err.killed ? 'timeout' : `purge_error:${err.code ?? 'exit'}`)
+          : 'purge_failed';
+        return resolve({ ok: false, ext_id: value, error: reason });
+      });
+  });
+}
+module.exports = { enrollFace, deleteResident, deleteResidentLegacy, VALID_ROLES };

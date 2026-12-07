@@ -1,6 +1,8 @@
 #include "traffic_db.h"
 
 #include "log/logger.h"
+#include "privacy_purge.h"
+#include "retention_config.h"
 
 #include <chrono>
 #include <cstdio>
@@ -91,6 +93,10 @@ void print_global_help() {
         "  visitors promote  Promote a visitor into residents.db (audited)\n"
         "  visitors suggest  List high-similarity visitor <-> resident promotion candidates\n"
         "  export            Export traffic tables to CSV files (includes floor labels B, 1..9)\n"
+        "  residents purge   Delete a resident and everything that references them (RES-R1)\n"
+        "  privacy audit     Count what still references a resident / what is overdue (RES-R5)\n"
+        "  privacy purge     Run the retention purge once (RET-R2/R3)\n"
+        "  privacy cleanup   Remove leftovers of earlier resident deletes (RES-R4)\n"
         "\n"
         "Examples:\n"
         "  traffic_admin visitors list --status active --limit 20\n"
@@ -429,6 +435,185 @@ int handle_export(const TrafficDB& db, const std::vector<std::string>& args) {
     return 0;
 }
 
+void print_privacy_help() {
+    std::printf(
+        "Usage: traffic_admin [--db TRAFFIC_DB] residents purge (<resident_id> | --ext-id X) [options]\n"
+        "       traffic_admin [--db TRAFFIC_DB] privacy audit [--resident-id N] [--strict] [options]\n"
+        "       traffic_admin [--db TRAFFIC_DB] privacy purge [options]\n"
+        "       traffic_admin [--db TRAFFIC_DB] privacy cleanup [options]\n"
+        "\n"
+        "Options:\n"
+        "  --resident-db PATH       residents.db (default db/residents.db)\n"
+        "  --people-labels-db PATH  people_labels.db (default db/people_labels.db, used if it exists)\n"
+        "  --retention-config PATH  retention JSON (default: built-in proposal values)\n"
+        "  --record-dir DIR         event video directory (S12), enables its retention rule\n"
+        "  --animal-dir DIR         animal snapshot directory (S13)\n"
+        "  --stale-report PATH      write ids of residents not recognised for stale_resident_days\n"
+        "  --json                   print one JSON line (numbers only)\n"
+        "  --yes                    do not ask for confirmation\n"
+        "\n"
+        "The traffic DB given by --db is used only if it already exists (it is never created here).\n"
+        "Output carries numbers only: no names, apartments, embeddings or image paths.\n"
+        "Back up residents.db and traffic.db before 'privacy cleanup' on existing data.\n");
+}
+
+void print_report(const PurgeReport& report, bool json, std::int64_t resident_id) {
+    if (json) {
+        std::printf("{\"ok\":%s", report.ok ? "true" : "false");
+        if (resident_id > 0) std::printf(",\"resident_id\":%lld", (long long)resident_id);
+        std::printf(",\"transactions\":%lld,\"max_rows_per_tx\":%lld,\"stores\":{",
+                    (long long)report.transactions, (long long)report.max_rows_per_tx);
+        bool first = true;
+        for (const StoreResult& s : report.stores) {
+            std::printf("%s\"%s\":{\"deleted\":%lld,\"nulled\":%lld,\"files\":%lld}", first ? "" : ",",
+                        s.store.c_str(), (long long)s.deleted, (long long)s.nulled, (long long)s.files);
+            first = false;
+        }
+        std::printf("}%s}\n", report.ok ? "" : ",\"error\":\"failed\"");
+        return;
+    }
+    std::printf("%-24s %9s %9s %9s\n", "STORE", "DELETED", "NULLED", "FILES");
+    for (const StoreResult& s : report.stores) {
+        std::printf("%-24s %9lld %9lld %9lld\n", s.store.c_str(), (long long)s.deleted,
+                    (long long)s.nulled, (long long)s.files);
+    }
+    if (!report.ok) std::printf("FAILED: %s\n", report.error.c_str());
+}
+
+// `residents ...` and `privacy ...`. They never open or create the traffic DB through
+// TrafficDB (a cabin without traffic logging has none), the purger opens existing files itself.
+int handle_privacy(const std::string& cmd, const std::vector<std::string>& args,
+                   const std::string& traffic_db_path) {
+    if (args.empty() || args[0] == "-h" || args[0] == "--help") {
+        print_privacy_help();
+        return args.empty() ? 1 : 0;
+    }
+    const std::string& sub = args[0];
+    if ((cmd == "residents" && sub != "purge") ||
+        (cmd == "privacy" && sub != "audit" && sub != "purge" && sub != "cleanup")) {
+        std::fprintf(stderr, "Unknown %s subcommand: %s\n", cmd.c_str(), sub.c_str());
+        print_privacy_help();
+        return 1;
+    }
+
+    PrivacyPaths    paths;
+    RetentionConfig cfg;
+    paths.resident_db      = "db/residents.db";
+    paths.traffic_db       = traffic_db_path;
+    paths.people_labels_db = "db/people_labels.db";
+    std::string retention_path;
+    ResidentRef ref;
+    bool        json = false, assume_yes = false, strict = false;
+    std::int64_t audit_id = -1;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (a == "--resident-db" && i + 1 < args.size()) {
+            paths.resident_db = args[++i];
+        } else if (a == "--people-labels-db" && i + 1 < args.size()) {
+            paths.people_labels_db = args[++i];
+        } else if (a == "--retention-config" && i + 1 < args.size()) {
+            retention_path = args[++i];
+        } else if (a == "--record-dir" && i + 1 < args.size()) {
+            paths.record_dir = args[++i];
+        } else if (a == "--animal-dir" && i + 1 < args.size()) {
+            paths.animal_dir = args[++i];
+        } else if (a == "--stale-report" && i + 1 < args.size()) {
+            paths.stale_report_path = args[++i];
+        } else if (a == "--ext-id" && i + 1 < args.size()) {
+            ref.ext_id = args[++i];
+        } else if (a == "--resident-id" && i + 1 < args.size()) {
+            audit_id = std::strtoll(args[++i].c_str(), nullptr, 10);
+        } else if (a == "--json") {
+            json = true;
+        } else if (a == "--yes" || a == "-y") {
+            assume_yes = true;
+        } else if (a == "--strict") {
+            strict = true;
+        } else if (cmd == "residents" && !a.empty() && a[0] != '-' && ref.id <= 0) {
+            ref.id = std::strtoll(a.c_str(), nullptr, 10);
+        } else {
+            std::fprintf(stderr, "Unknown/incomplete option: %s\n", a.c_str());
+            return 1;
+        }
+    }
+    if (!retention_path.empty()) {
+        std::string error;
+        if (!load_retention_config(retention_path, cfg, error)) {
+            std::fprintf(stderr, "Invalid retention config: %s\n", error.c_str());
+            return 1;
+        }
+    }
+    PrivacyPurger purger(paths, cfg);
+    const std::int64_t now_ms = now_epoch_ms();
+
+    if (cmd == "residents") {
+        if (ref.id <= 0 && ref.ext_id.empty()) {
+            std::fprintf(stderr, "Usage: traffic_admin residents purge (<resident_id> | --ext-id X) [--yes]\n");
+            return 1;
+        }
+        if (!ref.ext_id.empty()) {
+            for (char c : ref.ext_id) {
+                const bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                                (c >= 'a' && c <= 'z') || c == '_' || c == '-';
+                if (!ok) {
+                    std::fprintf(stderr, "Invalid --ext-id (letters, digits, _ and - only)\n");
+                    return 1;
+                }
+            }
+        }
+        if (!confirm_action("Delete this resident and every record that references them?", assume_yes)) {
+            std::printf("Cancelled.\n");
+            return 0;
+        }
+        PurgeReport report;
+        const bool  ok = purger.purge_resident(ref, now_ms, report);
+        print_report(report, json, ref.id);
+        return ok ? 0 : 1;
+    }
+
+    if (sub == "audit") {
+        AuditReport audit;
+        std::string error;
+        if (!purger.audit(audit_id, now_ms, audit, error)) {
+            std::fprintf(stderr, "Audit failed: %s\n", error.c_str());
+            return 1;
+        }
+        bool any = false;
+        if (json) {
+            std::printf("{\"ok\":true");
+            if (audit_id > 0) std::printf(",\"resident_id\":%lld", (long long)audit_id);
+            std::printf(",\"counts\":{");
+            bool first = true;
+            for (const auto& kv : audit.counts) {
+                std::printf("%s\"%s\":%lld", first ? "" : ",", kv.first.c_str(), (long long)kv.second);
+                first = false;
+            }
+            std::printf("}}\n");
+        } else {
+            std::printf("%-36s %10s\n", "STORE", "COUNT");
+            for (const auto& kv : audit.counts) {
+                std::printf("%-36s %10lld\n", kv.first.c_str(), (long long)kv.second);
+            }
+        }
+        for (const auto& kv : audit.counts) {
+            if (kv.second > 0 && kv.first.rfind("report.", 0) != 0) any = true;
+        }
+        return strict && any ? 3 : 0;
+    }
+
+    if (sub == "cleanup" &&
+        !confirm_action("Have residents.db and traffic.db been backed up? Remove leftovers now?",
+                        assume_yes)) {
+        std::printf("Cancelled.\n");
+        return 0;
+    }
+    PurgeReport report;
+    const bool  ok = sub == "purge" ? purger.run_retention(now_ms, report)
+                                    : purger.cleanup_orphans(now_ms, report);
+    print_report(report, json, -1);
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -459,6 +644,11 @@ int main(int argc, char** argv) {
     if (rest.empty() || rest[0] == "-h" || rest[0] == "--help") {
         print_global_help();
         return 0;
+    }
+
+    if (rest[0] == "residents" || rest[0] == "privacy") {
+        return handle_privacy(rest[0], std::vector<std::string>(rest.begin() + 1, rest.end()),
+                              db_path);
     }
 
     TrafficDB db;

@@ -104,6 +104,9 @@ void print_usage(const char* prog) {
         "    --traffic-retention-days N  Traffic record retention days (default 730)\n"
         "    --visitor-retention-days N  Visitor embedding retention days (default 90)\n"
         "    --face-retention-days N     Saved face JPEG retention days (default 30)\n"
+        "    --retention-config PATH     Enable the hourly personal-data purge with the periods in this\n"
+        "                                JSON (config/retention.json). Off when not set. The three flags\n"
+        "                                above win over the JSON when both are given.\n"
         "    --traffic-min-free-mb N     Pause face JPEG saving below N MB free (default 4096)\n"
         "    --traffic-floor-min N       Min valid floor index [0, 15] (default 0 = B)\n"
         "    --traffic-floor-max N       Max valid floor index [0, 15] (default 9)\n"
@@ -384,6 +387,7 @@ ParseResult parse_args(int argc, char** argv, AppConfig& cfg) {
                 res.invalid_args = true;
                 return res;
             }
+            cfg.passed.traffic_retention_days = true;
             ++i;
         } else if (std::strcmp(a, "--visitor-retention-days") == 0) {
             if (i + 1 >= argc ||
@@ -392,6 +396,7 @@ ParseResult parse_args(int argc, char** argv, AppConfig& cfg) {
                 res.invalid_args = true;
                 return res;
             }
+            cfg.passed.visitor_retention_days = true;
             ++i;
         } else if (std::strcmp(a, "--face-retention-days") == 0) {
             if (i + 1 >= argc ||
@@ -400,7 +405,15 @@ ParseResult parse_args(int argc, char** argv, AppConfig& cfg) {
                 res.invalid_args = true;
                 return res;
             }
+            cfg.passed.face_retention_days = true;
             ++i;
+        } else if (std::strcmp(a, "--retention-config") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+                std::fprintf(stderr, "--retention-config requires a non-empty path\n");
+                res.invalid_args = true;
+                return res;
+            }
+            cfg.retention_config_path = argv[++i];
         } else if (std::strcmp(a, "--traffic-min-free-mb") == 0) {
             if (i + 1 >= argc ||
                 !parse_int_in_range(argv[i + 1], 1, INT_MAX, cfg.traffic_min_free_mb)) {

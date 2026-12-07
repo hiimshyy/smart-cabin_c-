@@ -46,4 +46,41 @@ EXP_OUT="$("$BIN" --db "$DB" export --out-dir "$TMP/out")"
 echo "$EXP_OUT" | grep -q "passenger_trips.csv: 1 rows"
 grep -q ",B,5," "$TMP/out/passenger_trips.csv"
 
+
+# ---- RES-R1 / RES-R5: residents purge and privacy audit (fake data only) ----
+RDB="$TMP/res_purge.db"
+RID="$(python3 - "$RDB" "$DB" <<'PY'
+import sqlite3, sys
+res = sqlite3.connect(sys.argv[1])
+res.executescript(open("db/schema.sql", encoding="utf-8", errors="replace").read())
+res.execute("INSERT INTO residents(name, apartment, ext_id) VALUES ('CLI_TEST_NAME', 'CLI_TEST_APT', 'CLI-7')")
+rid = res.execute("SELECT id FROM residents WHERE ext_id='CLI-7'").fetchone()[0]
+res.execute("INSERT INTO embeddings(resident_id, vector) VALUES (?, x'00000000')", (rid,))
+res.execute("INSERT INTO match_events(cabin_id, resident_id, action) VALUES (1, ?, 'matched')", (rid,))
+res.commit()
+trip = sqlite3.connect(sys.argv[2])
+trip.execute("INSERT INTO passenger_trips(trip_key,cabin_id,entered_at_ms,identity_kind,resident_id,confidence,face_embedding) VALUES ('cli-r-1',2,1700000100000,'resident',?, 'high', x'0A0B')", (rid,))
+trip.commit()
+print(rid)
+PY
+)"
+BEFORE="$("$BIN" --db "$DB" privacy audit --resident-id "$RID" --resident-db "$RDB")"
+echo "$BEFORE" | grep -q "S1.residents  *1"
+echo "$BEFORE" | grep -q "S8.face_embedding  *1"
+if "$BIN" --db "$DB" privacy audit --resident-id "$RID" --resident-db "$RDB" --strict >/dev/null; then
+    echo "audit --strict must fail while data remains" >&2; exit 1
+fi
+PURGE_OUT="$("$BIN" --db "$DB" residents purge --ext-id CLI-7 --resident-db "$RDB" --yes --json)"
+echo "$PURGE_OUT" | grep -q '"ok":true'
+if echo "$PURGE_OUT" | grep -q "CLI_TEST"; then echo "purge output leaked a name" >&2; exit 1; fi
+"$BIN" --db "$DB" privacy audit --resident-id "$RID" --resident-db "$RDB" --strict >/dev/null
+# running it again is a quiet success
+"$BIN" --db "$DB" residents purge --ext-id CLI-7 --resident-db "$RDB" --yes >/dev/null
+# an ext-id that could inject SQL/paths is refused
+if "$BIN" --db "$DB" residents purge --ext-id "x'; DROP TABLE residents;--" --resident-db "$RDB" --yes >/dev/null 2>&1; then
+    echo "unsafe ext-id accepted" >&2; exit 1
+fi
+# the purge never creates a traffic DB that is not there
+"$BIN" --db "$TMP/no_such_traffic.db" privacy audit --resident-db "$RDB" >/dev/null
+[ ! -e "$TMP/no_such_traffic.db" ]
 echo "[test_traffic_admin] PASS"
