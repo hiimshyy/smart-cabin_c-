@@ -1,7 +1,8 @@
 #include "occupancy_guard.h"
 
 OccupancyGuard::OccupancyGuard(const OccupancyGuardConfig& cfg)
-    : empty_reconcile_ms_(cfg.empty_reconcile_s * 1000.0), empty_max_gap_ms_(cfg.empty_max_gap_ms) {}
+    : empty_reconcile_ms_(cfg.empty_reconcile_s * 1000.0), empty_max_gap_ms_(cfg.empty_max_gap_ms),
+      require_known_door_(cfg.require_known_door) {}
 
 bool OccupancyGuard::on_yolo_run(OccupancyCounter& counter, const PersonObservation& obs) {
     if (!obs.frame_valid) {
@@ -19,7 +20,10 @@ bool OccupancyGuard::on_yolo_run(OccupancyCounter& counter, const PersonObservat
         empty_since_ms_      = obs.ts_ms;
         return false;
     }
-    if (obs.door_open) {
+    // An open door blocks. An unknown door (no scheduler, or Degraded) blocks too unless the
+    // config says otherwise: "closed" must be known, it is never assumed.
+    if (obs.door == GuardDoorState::Open ||
+        (obs.door == GuardDoorState::Unknown && require_known_door_)) {
         empty_since_ms_ = obs.ts_ms;
         return false;
     }
@@ -36,6 +40,10 @@ bool OccupancyGuard::on_yolo_run(OccupancyCounter& counter, const PersonObservat
     last_visual_empty_ms_ = obs.ts_ms;
     if (!counter.needs_reconcile()) return false;
     counter.reconcile_visual_empty(obs.ts_ms);
+    // A reconcile consumes its window. If something keeps knocking the count back to Uncertain
+    // (prediction-only tracks, a flapping scheduler) the next reset needs a whole new window
+    // instead of firing on every YOLO run.
+    empty_since_ms_ = obs.ts_ms;
     return true;
 }
 

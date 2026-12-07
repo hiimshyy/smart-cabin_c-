@@ -120,3 +120,11 @@ Dòng health thêm `occ_in occ_out occ_unassigned_exit occ_over_cap occ_reconcil
 
 ### OCC-R11: `PresenceView`
 `OccupancyGuard::view()`: `count, certain, drift_suspect, persons_visible, last_person_seen_ms, last_visual_empty_ms, last_yolo_ms`. Chỉ đọc, cập nhật tại ranh giới frame.
+
+## Cập nhật 07/12/2026 theo quyết định anh Sỹ và review QA
+
+- **Sức chứa tối đa 14 người (~1000 kg)** (quyết định anh Sỹ 07/12 10:32): `max_count` mặc định 14 (`config/sos1_pet_alone.json`, `OccupancyGuardConfig`), `--traffic-cabin-capacity` mặc định 14, `TripAssemblerConfig::cabin_capacity` 14. Thay mọi chỗ ghi "15" ở OCC-R7 phía trên.
+- **Khởi động lại luôn `Uncertain`** (QA P1): kể cả state lưu `0/Certain`. Chỉ cửa sổ visual-empty hợp lệ mới trả về `0/Certain`.
+- **Visual-empty hợp lệ cần biết chắc cửa đóng** (QA P0): `guard_door_state()` ánh xạ scheduler sang `GuardDoorState`. Adaptive tắt hoặc scheduler `Degraded` = `Unknown` và **không** reconcile (`require_known_door`, mặc định bật; tắt trong JSON nếu triển khai không có tín hiệu cửa). Trước đây `door_open=false` khi adaptive tắt nên cửa mở vẫn bị reset.
+- **Reconcile tiêu thụ cửa sổ** (QA P0): sau mỗi lần reconcile cửa sổ bắt đầu lại, nên khi pipeline liên tục đánh dấu `Uncertain` (prediction-only, Degraded) vẫn không reconcile ở mỗi lần YOLO.
+- **Hàng đợi SosEvent có người nhận** (QA P1): `SosEventQueue::drain()` và `stats()`; `main.cpp` drain mỗi vòng và log `event queue pushed/delivered/dropped/pending` mỗi 60 s khi có thay đổi. Gửi sang IoT Core vẫn ngoài phạm vi.

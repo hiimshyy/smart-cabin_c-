@@ -13,15 +13,35 @@
 //
 // Runs synchronously on the frame loop: no I/O, no locks, no allocation.
 
+#include "door_inference.h"
 #include "occupancy_counter.h"
 #include "sos1_config.h"
 
+// What the guard may assume about the door. Unknown covers "no door scheduler" (adaptive
+// inference off) and a Degraded scheduler (door register stale): in both the door might be open
+// and nobody can say otherwise, so it is NOT evidence that the cabin may be reset.
+enum class GuardDoorState { Unknown, Closed, Open };
+
+// The single place that maps the door scheduler to the guard (main.cpp calls this; the unit
+// tests call it too, so the wiring itself is tested).
+inline GuardDoorState guard_door_state(bool adaptive_enabled, DoorInferenceState scheduler_state) {
+    if (!adaptive_enabled) return GuardDoorState::Unknown;
+    switch (scheduler_state) {
+        case DoorInferenceState::DoorOpen: return GuardDoorState::Open;
+        case DoorInferenceState::Degraded: return GuardDoorState::Unknown;
+        case DoorInferenceState::Idle:
+        case DoorInferenceState::Occupied:
+        case DoorInferenceState::EmptyGrace: return GuardDoorState::Closed;
+    }
+    return GuardDoorState::Unknown;
+}
+
 struct PersonObservation {
-    double ts_ms            = 0.0;  // steady clock, same as tracker_frame.timestamp_ms
-    int    confirmed_tracks = 0;    // person tracks in Tracked or Lost state
-    int    person_dets      = 0;    // raw YOLO person detections >= person_thr
-    bool   door_open        = false; // scheduler state == DoorOpen
-    bool   frame_valid      = true;  // false during an RTSP outage
+    double         ts_ms            = 0.0; // steady clock, same as tracker_frame.timestamp_ms
+    int            confirmed_tracks = 0;   // person tracks in Tracked or Lost state
+    int            person_dets      = 0;   // raw YOLO person detections >= person_thr
+    GuardDoorState door             = GuardDoorState::Closed;
+    bool           frame_valid      = true; // false during an RTSP outage
 };
 
 struct PresenceView {
@@ -53,6 +73,7 @@ public:
 private:
     double empty_reconcile_ms_;
     double empty_max_gap_ms_;
+    bool   require_known_door_;
     double empty_since_ms_       = -1.0;
     double last_yolo_ms_         = -1.0;
     double last_person_seen_ms_  = -1.0;

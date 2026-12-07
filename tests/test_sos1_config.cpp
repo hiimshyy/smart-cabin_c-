@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
     CHECK(defaults.occupancy.empty_reconcile_s == 20.0 &&
               defaults.occupancy.empty_max_gap_ms == 1500.0 &&
               defaults.occupancy.idle_person_interval_ms == 1000.0 &&
-              defaults.occupancy.max_count == 0,
+              defaults.occupancy.max_count == 14 && defaults.occupancy.require_known_door,
           "occupancy defaults follow the spec proposal");
     CHECK(defaults.pet.alone_hold_s == 10.0 && defaults.pet.end_clear_s == 5.0 &&
               defaults.pet.cooldown_s == 30.0 && defaults.pet.animal_window_runs == 5 &&
@@ -83,9 +83,16 @@ int main(int argc, char** argv) {
     CHECK(!overridden.pet.enable && overridden.pet.alone_hold_s == 8.5 &&
               !overridden.pet.require_certain_count && overridden.pet.cooldown_s == 30.0,
           "pet values override, bool accepts false and 0");
-    CHECK(resolve_max_count(overridden.occupancy, 15) == 12 &&
-              resolve_max_count(defaults.occupancy, 15) == 15,
-          "max_count 0 falls back to --traffic-cabin-capacity");
+    CHECK(resolve_max_count(overridden.occupancy, 14) == 12 &&
+              resolve_max_count(defaults.occupancy, 15) == 14,
+          "max_count 14 by default (anh Sy), an override wins");
+    OccupancyGuardConfig zero;
+    zero.max_count = 0;
+    CHECK(resolve_max_count(zero, 14) == 14, "max_count 0 falls back to --traffic-cabin-capacity");
+    Sos1Config strict_door;
+    CHECK(load_sos1_config(write_temp("door.json", R"({"occupancy":{"require_known_door":false}})"),
+                           strict_door, error) && !strict_door.occupancy.require_known_door,
+          "require_known_door can be switched off in the JSON");
 
     // Rejections leave the output untouched and say why.
     Sos1Config untouched = defaults;

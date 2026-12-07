@@ -114,7 +114,7 @@ void print_usage(const char* prog) {
         "    --traffic-floor-tolerance-ms N Stop-floor match tolerance ms (default 10000)\n"
         "    --traffic-run-timeout-ms N  Max silent Running duration before gap (default 60000)\n"
         "    --traffic-call-confirm-ms N Auto call confirmation window ms (default 15000)\n"
-        "    --traffic-cabin-capacity N  Plausible cabin occupancy limit (default 15)\n"
+        "    --traffic-cabin-capacity N  Plausible cabin occupancy limit (default 14)\n"
         "    --no-preview          Disable OpenCV preview window (headless mode)\n"
         "    --windowed / --fullscreen\n"
         "    --log-level L         trace|debug|info|warn|error (default info)\n"

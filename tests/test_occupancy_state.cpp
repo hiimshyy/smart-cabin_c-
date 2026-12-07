@@ -201,28 +201,29 @@ static void test_restore_policy() {
     std::string error;
 
     OccupancyState state = save_and_reload("restore-1492.json", 1492, OccupancyConfidence::Certain,
-                                           15, error);
+                                           14, error);
     CHECK(state.count == 0 && state.confidence == OccupancyConfidence::Uncertain &&
               state.drift_suspect,
           "UT-OCC-2: count=1492 loads as 0, Uncertain, drift_suspect");
 
-    state = save_and_reload("restore-3.json", 3, OccupancyConfidence::Certain, 15, error);
+    state = save_and_reload("restore-3.json", 3, OccupancyConfidence::Certain, 14, error);
     CHECK(state.count == 3 && state.confidence == OccupancyConfidence::Uncertain &&
               !state.drift_suspect,
           "UT-OCC-3: count=3 certain loads as 3, Uncertain");
 
-    state = save_and_reload("restore-15.json", 15, OccupancyConfidence::Certain, 15, error);
-    CHECK(state.count == 15 && state.confidence == OccupancyConfidence::Uncertain &&
+    state = save_and_reload("restore-14.json", 14, OccupancyConfidence::Certain, 14, error);
+    CHECK(state.count == 14 && state.confidence == OccupancyConfidence::Uncertain &&
               !state.drift_suspect,
-          "count == max_count is plausible");
+          "count == max_count (14) is plausible");
 
-    state = save_and_reload("restore-16.json", 16, OccupancyConfidence::Certain, 15, error);
+    state = save_and_reload("restore-15.json", 15, OccupancyConfidence::Certain, 14, error);
     CHECK(state.count == 0 && state.drift_suspect, "count == max_count + 1 is implausible");
 
-    state = save_and_reload("restore-0.json", 0, OccupancyConfidence::Certain, 15, error);
-    CHECK(state.count == 0 && state.confidence == OccupancyConfidence::Certain &&
+    // QA P1 (07/12): a restart never restores certainty, an empty cabin included.
+    state = save_and_reload("restore-0.json", 0, OccupancyConfidence::Certain, 14, error);
+    CHECK(state.count == 0 && state.confidence == OccupancyConfidence::Uncertain &&
               !state.drift_suspect,
-          "an empty certain cabin stays certain");
+          "QA: a persisted 0/Certain comes back 0/Uncertain");
 
     state = save_and_reload("restore-nocap.json", 1492, OccupancyConfidence::Certain, 0, error);
     CHECK(state.count == 1492 && state.confidence == OccupancyConfidence::Uncertain &&

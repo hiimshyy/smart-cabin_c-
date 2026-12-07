@@ -161,7 +161,7 @@ int main() {
               d.cfg.face_retention_days == 30 && d.cfg.traffic_min_free_mb == 4096 &&
               d.cfg.traffic_floor_min == 0 && d.cfg.traffic_floor_max == 9 &&
               d.cfg.traffic_floor_tolerance_ms == 10000 && d.cfg.traffic_run_timeout_ms == 60000 &&
-              d.cfg.traffic_call_confirm_ms == 15000 && d.cfg.traffic_cabin_capacity == 15,
+              d.cfg.traffic_call_confirm_ms == 15000 && d.cfg.traffic_cabin_capacity == 14,
           "traffic defaults match specification");
 
     auto traffic_ok = parse({"app",

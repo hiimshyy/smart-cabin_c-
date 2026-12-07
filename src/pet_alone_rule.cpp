@@ -12,7 +12,8 @@ constexpr int CAT_BIT = 2;
 const char* species_name(int mask) {
     if (mask == (DOG_BIT | CAT_BIT)) return "cat_dog";
     if (mask == CAT_BIT) return "cat";
-    return "dog";
+    if (mask == DOG_BIT) return "dog";
+    return "unknown"; // never guess a species: an empty mask must not read as "dog"
 }
 
 } // namespace
@@ -23,6 +24,7 @@ PetAloneRule::PetAloneRule(const PetAloneConfig& cfg, double empty_max_gap_ms, i
 const char* PetAloneRule::species() const {
     int mask = 0;
     for (const int bits : history_) mask |= bits;
+    if (mask == 0) mask = last_hit_mask_; // the window emptied: fall back to the last sighting
     return species_name(mask);
 }
 
@@ -64,6 +66,7 @@ std::vector<SosEvent> PetAloneRule::update(const PetObservation& obs) {
     if (hit) {
         last_hit_ms_    = obs.ts_ms;
         last_hit_score_ = obs.best_score;
+        last_hit_mask_  = mask;
     }
     const int hits =
         static_cast<int>(std::count_if(history_.begin(), history_.end(), [](int b) { return b != 0; }));
@@ -80,7 +83,11 @@ std::vector<SosEvent> PetAloneRule::update(const PetObservation& obs) {
         if (animal_present_ && clear) {
             if (alone_since_ms_ < 0.0) alone_since_ms_ = obs.ts_ms;
             const bool held = obs.ts_ms - alone_since_ms_ >= cfg_.alone_hold_s * 1000.0;
-            if (held && obs.ts_ms >= cooldown_until_ms_) {
+            // The Start must be backed by a sighting in THIS run. animal_present_ is debounced
+            // and can outlive the animal by animal_clear_s; without this a Start could fire with
+            // the animal already gone (wrong species, and a snapshot of an empty cabin). The
+            // hold timer keeps running, so the Start comes with the next sighting.
+            if (held && hit && obs.ts_ms >= cooldown_until_ms_) {
                 active_           = true;
                 episode_start_ms_ = obs.ts_ms;
                 episode_species_  = species();

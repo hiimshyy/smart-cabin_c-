@@ -87,7 +87,7 @@ struct AppConfig {
     int              traffic_floor_tolerance_ms = 10000;
     int              traffic_run_timeout_ms     = 60000;
     int              traffic_call_confirm_ms    = 15000;
-    int              traffic_cabin_capacity     = 15;
+    int              traffic_cabin_capacity     = 14; // ~1000 kg (anh Sy, 07/12)
 
     // The greedy fallback consumes only high-confidence detections. ByteTrack
     // needs the low tier for its second association pass.

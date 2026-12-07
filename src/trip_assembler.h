@@ -76,7 +76,7 @@ struct TripAssemblerConfig {
     TrafficSaveFaces save_faces                = TrafficSaveFaces::Off;
     double           floor_tolerance_ms        = 10000.0;
     double           max_trip_ms               = 900000.0; // 15 min
-    int              cabin_capacity            = 15;
+    int              cabin_capacity            = 14;
     int              max_face_samples_per_trip = 5;
     double           pending_identity_ttl_ms   = 10000.0;
     float            suggest_min_sim           = 0.20f;

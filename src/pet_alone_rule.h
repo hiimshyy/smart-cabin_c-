@@ -65,6 +65,7 @@ private:
     double          last_hit_ms_    = -1.0;
     float           last_hit_score_ = 0.0f;
 
+    int    last_hit_mask_    = 0;    // species of the last sighting
     double last_yolo_ms_     = -1.0;
     double alone_since_ms_   = -1.0; // condition (animal_present && alone) true since
     double false_since_ms_   = -1.0; // inside an episode: end condition false since

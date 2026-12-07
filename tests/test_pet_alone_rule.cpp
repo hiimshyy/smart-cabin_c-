@@ -67,7 +67,7 @@ struct Sim {
     std::vector<SosEvent> all;
 
     explicit Sim(OccupancyState initial, PetAloneConfig pet = {}, OccupancyGuardConfig occ = {})
-        : counter(make_config(), initial, {}, {}, OccupancyLimits{15}), guard(occ),
+        : counter(make_config(), initial, {}, {}, OccupancyLimits{14}), guard(occ),
           rule(pet, occ.empty_max_gap_ms, 2) {}
 
     // One YOLO run. Returns the events it produced.
@@ -90,7 +90,7 @@ struct Sim {
         person_obs.ts_ms            = ts;
         person_obs.confirmed_tracks = static_cast<int>(persons.size());
         person_obs.person_dets      = person_dets;
-        person_obs.door_open        = door_open;
+        person_obs.door             = door_open ? GuardDoorState::Open : GuardDoorState::Closed;
         guard.on_yolo_run(counter, person_obs);
 
         PetObservation obs;
@@ -352,6 +352,69 @@ static void test_species_and_queue() {
     CHECK(SosEventQueue(0).capacity() == 1, "capacity is at least 1");
 }
 
+// QA P1: the species is never invented and a Start needs a sighting in the same run.
+static void test_species_and_start_need_a_current_sighting() {
+    std::printf("test_species_and_start_need_a_current_sighting\n");
+    // A cat seen for 9 s at 5 Hz, then gone. animal_present stays up for 5 s after the last
+    // sighting while the 5-run window (1 s) is already empty, so the old code Started when the
+    // 10 s hold elapsed with nothing in view and reported species "dog" for a cat.
+    Sim sim(state_of(0, OccupancyConfidence::Certain));
+    const std::vector<Animal> cat{{COCO_CAT, 0.80f}};
+    for (int i = 0; i < 45; ++i) sim.step(200.0, cat);       // t = 0.2..9 s: the cat is there
+    for (int i = 0; i < 25; ++i) sim.step(200.0);            // t = 9.2..14 s: gone, hold elapses at ~10.6 s
+    CHECK(sim.starts() == 0, "QA: no Start while the animal is not in the current run");
+    for (const SosEvent& event : sim.all) {
+        CHECK(event.species != "dog", "QA: a cat is never reported as a dog");
+    }
+
+    // If the cat comes back before animal_present drops, the Start comes with that sighting.
+    Sim back(state_of(0, OccupancyConfidence::Certain));
+    for (int i = 0; i < 4; ++i) back.step(1000.0, cat);
+    for (int i = 0; i < 6; ++i) back.step(1000.0);           // 6 s without it: present dropped at 5 s
+    CHECK(back.starts() == 0, "setup: nothing started while the cat was away");
+    for (int i = 0; i < 14; ++i) back.step(1000.0, cat);
+    CHECK(back.starts() == 1 && back.all.front().species == "cat",
+          "QA: after a fresh hold with the cat in view the Start says cat");
+
+    // Sighting present at the moment of the Start: species and score come from it.
+    Sim steady(state_of(0, OccupancyConfidence::Certain));
+    const std::vector<Animal> kitten{{COCO_CAT, 0.70f}};
+    for (int i = 0; i < 16; ++i) steady.step(1000.0, kitten);
+    CHECK(steady.starts() == 1 && steady.all.front().species == "cat", "a steady cat starts as cat");
+
+    // Flicker: a missed run exactly at the hold boundary only delays the Start by a run.
+    Sim flicker(state_of(0, OccupancyConfidence::Certain));
+    const std::vector<Animal> dog{{COCO_DOG, 0.80f}};
+    for (int i = 0; i < 40; ++i) {
+        // miss the 13th run, the first one on which the 10 s hold (from the 3rd sighting) has elapsed
+        flicker.step(1000.0, i == 12 ? std::vector<Animal>{} : dog);
+    }
+    CHECK(flicker.starts() == 1, "a single missed run does not cancel the Start");
+    CHECK(flicker.event_ts(SosEventPhase::Start, 0) >= 14000.0,
+          "QA: the Start was held back to the next run with a sighting");
+}
+
+// Queue contract: drain + counters (QA P1, the bounded queue has a metric and a consumer hook).
+static void test_queue_drain_and_stats() {
+    std::printf("test_queue_drain_and_stats\n");
+    SosEventQueue queue(3);
+    for (int i = 0; i < 5; ++i) {
+        SosEvent event;
+        event.ts_ms = i;
+        queue.push(event);
+    }
+    SosEventQueueStats stats = queue.stats();
+    CHECK(stats.pushed == 5 && stats.dropped == 2 && stats.size == 3 && stats.popped == 0,
+          "QA: pushed/dropped/size are observable");
+    std::vector<SosEvent> out;
+    CHECK(queue.drain(out) == 3 && out.size() == 3 && out.front().ts_ms == 2.0 && out.back().ts_ms == 4.0,
+          "drain hands over everything, oldest first");
+    stats = queue.stats();
+    CHECK(stats.popped == 3 && stats.size == 0 && stats.pushed == stats.popped + stats.dropped + stats.size,
+          "pushed == popped + dropped + size");
+    CHECK(queue.drain(out) == 0, "draining an empty queue is a no-op");
+}
+
 // Config switch: pet rule thresholds come from PetAloneConfig, none hard-coded.
 static void test_config_drives_thresholds() {
     std::printf("test_config_drives_thresholds\n");
@@ -378,6 +441,8 @@ int main() {
     test_certain_count_required();
     test_species_and_queue();
     test_config_drives_thresholds();
+    test_species_and_start_need_a_current_sighting();
+    test_queue_drain_and_stats();
     std::printf("\n[test_pet_alone_rule] %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

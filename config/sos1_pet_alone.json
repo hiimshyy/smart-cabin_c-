@@ -1,10 +1,11 @@
 {
   "version": 1,
   "occupancy": {
-    "max_count": 0,
+    "max_count": 14,
     "empty_reconcile_s": 20,
     "empty_max_gap_ms": 1500,
-    "idle_person_interval_ms": 1000
+    "idle_person_interval_ms": 1000,
+    "require_known_door": 1
   },
   "pet_alone": {
     "enable": 1,

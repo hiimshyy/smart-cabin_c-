@@ -124,7 +124,8 @@ bool load_sos1_config(const std::string& path, Sos1Config& out, std::string& err
             !read_number(*occ, "empty_reconcile_s", loaded.occupancy.empty_reconcile_s, error) ||
             !read_number(*occ, "empty_max_gap_ms", loaded.occupancy.empty_max_gap_ms, error) ||
             !read_number(*occ, "idle_person_interval_ms", loaded.occupancy.idle_person_interval_ms,
-                         error)) {
+                         error) ||
+            !read_bool(*occ, "require_known_door", loaded.occupancy.require_known_door, error)) {
             return false;
         }
     }

@@ -54,19 +54,19 @@ struct Rig {
     double           ts = 0.0;
     int              reconciles = 0;
 
-    Rig(OccupancyState initial, int max_count = 15, OccupancyGuardConfig cfg = {})
+    Rig(OccupancyState initial, int max_count = 14, OccupancyGuardConfig cfg = {})
         : counter(make_config(), initial, {}, {}, OccupancyLimits{max_count}), guard(cfg) {}
 
     // Returns true if the guard reconciled on this run.
     bool run(double dt_ms, const std::vector<TrackView>& tracks, int person_dets = 0,
-             bool door_open = false) {
+             GuardDoorState door = GuardDoorState::Closed, bool unreliable = false) {
         ts += dt_ms;
-        counter.update(tracks, 640, 480, ts, true, false);
+        counter.update(tracks, 640, 480, ts, true, unreliable);
         PersonObservation obs;
         obs.ts_ms            = ts;
         obs.confirmed_tracks = static_cast<int>(tracks.size());
         obs.person_dets      = person_dets;
-        obs.door_open        = door_open;
+        obs.door             = door;
         const bool reconciled = guard.on_yolo_run(counter, obs);
         if (reconciled) ++reconciles;
         return reconciled;
@@ -84,9 +84,10 @@ struct Rig {
     }
     // `seconds` of empty cabin at 1 Hz YOLO (the Idle cadence). Returns the
     // number of seconds after which the first reconcile happened, or -1.
-    int empty_seconds(int seconds, bool door_open = false) {
+    int empty_seconds(int seconds, GuardDoorState door = GuardDoorState::Closed,
+                      bool unreliable = false) {
         for (int s = 1; s <= seconds; ++s) {
-            if (run(1000.0, {}, 0, door_open)) return s;
+            if (run(1000.0, {}, 0, door, unreliable)) return s;
         }
         return -1;
     }
@@ -120,7 +121,7 @@ static void test_gap_boundary() {
 static void test_door_open_blocks() {
     std::printf("test_door_open_blocks\n");
     Rig rig(certain_count(2));
-    CHECK(rig.empty_seconds(25, /*door_open=*/true) == -1 && rig.counter.count() == 2,
+    CHECK(rig.empty_seconds(25, GuardDoorState::Open) == -1 && rig.counter.count() == 2,
           "25 s empty with the door open never reconciles");
     // Closing the door starts the window; 20 s later it reconciles.
     CHECK(rig.empty_seconds(19) == -1, "window counts from the last open-door run");
@@ -228,17 +229,17 @@ static void test_thousand_trips_no_drift() {
                 rig.run(16.0, {track(churn_id, 0.5f, 0.35f)});
                 ++leaked;
             }
-            if (rig.counter.count() < 0 || rig.counter.count() > 15) ++bad_range;
+            if (rig.counter.count() < 0 || rig.counter.count() > 14) ++bad_range;
         }
         if (leaked > 0 && rig.counter.count() > 0) ++drifted_trips;
         rig.empty_seconds(25);
         if (rig.counter.count() != 0) ++not_zero_after;
-        if (rig.counter.count() < 0 || rig.counter.count() > 15) ++bad_range;
+        if (rig.counter.count() < 0 || rig.counter.count() > 14) ++bad_range;
     }
     std::printf("  trips=1000 entries=%lld drifted_trips=%d reconciles=%d over_cap=%llu\n",
                 total_entries, drifted_trips, rig.reconciles,
                 static_cast<unsigned long long>(rig.counter.diagnostics().over_capacity_entries));
-    CHECK(bad_range == 0, "UT-OCC-1: count stays within [0, 15] on every step");
+    CHECK(bad_range == 0, "UT-OCC-1: count stays within [0, 14] on every step");
     CHECK(not_zero_after == 0, "UT-OCC-1: count returns to 0 after every 25 s empty period");
     CHECK(drifted_trips > 100, "UT-OCC-1: the scenario really produces drift to recover from");
     CHECK(rig.counter.diagnostics().reconcile_visual_empty ==
@@ -246,7 +247,87 @@ static void test_thousand_trips_no_drift() {
           "occ_reconcile diagnostic matches the number of reconciles");
 }
 
+// ---- QA regression tests (07/12) ------------------------------------------------------------
+
+// QA P0: while the scheduler is Degraded the count is Uncertain on every update. The guard
+// must never turn that into 0/Certain, and certainly not on every YOLO run.
+static bool door_is_unknown_when_degraded() {
+    return guard_door_state(true, DoorInferenceState::Degraded) == GuardDoorState::Unknown;
+}
+
+static void test_degraded_never_reconciles() {
+    std::printf("test_degraded_never_reconciles\n");
+    Rig rig(certain_count(3));
+    int reconciles = 0;
+    for (int s = 0; s < 200; ++s) {
+        // main.cpp: Degraded => door Unknown (guard_door_state) and tracking_unreliable=true.
+        const GuardDoorState door = guard_door_state(true, DoorInferenceState::Degraded);
+        if (rig.run(1000.0, {}, 0, door, /*unreliable=*/true)) ++reconciles;
+    }
+    CHECK(door_is_unknown_when_degraded(), "Degraded maps to an unknown door");
+    CHECK(reconciles == 0 && rig.reconciles == 0, "QA: no reconcile in 200 s of Degraded");
+    CHECK(rig.counter.count() == 3 && rig.counter.confidence() == OccupancyConfidence::Uncertain,
+          "QA: the count stays as it was and Uncertain");
+    CHECK(rig.counter.diagnostics().reconcile_visual_empty == 0, "occ_reconcile stays 0");
+
+    // Even with the door known, an unreliable pipeline that keeps the count Uncertain must not
+    // make the guard fire on every run: one reconcile per full window at most.
+    Rig flapping(certain_count(2));
+    int fired = 0;
+    for (int s = 0; s < 100; ++s) {
+        if (flapping.run(1000.0, {}, 0, GuardDoorState::Closed, /*unreliable=*/true)) ++fired;
+    }
+    CHECK(fired >= 1 && fired <= 5, "QA: reconciles are spaced by a full window, not once per YOLO run");
+    CHECK(fired < 100 / 10, "QA: far fewer reconciles than runs");
+}
+
+// QA P0: adaptive inference off => the door is unknown => no reset (unless explicitly allowed).
+static void test_unknown_door_blocks_reconcile() {
+    std::printf("test_unknown_door_blocks_reconcile\n");
+    CHECK(guard_door_state(false, DoorInferenceState::Idle) == GuardDoorState::Unknown &&
+              guard_door_state(false, DoorInferenceState::DoorOpen) == GuardDoorState::Unknown,
+          "QA: adaptive off maps to Unknown, never to Closed");
+    CHECK(guard_door_state(true, DoorInferenceState::DoorOpen) == GuardDoorState::Open &&
+              guard_door_state(true, DoorInferenceState::Idle) == GuardDoorState::Closed &&
+              guard_door_state(true, DoorInferenceState::Occupied) == GuardDoorState::Closed &&
+              guard_door_state(true, DoorInferenceState::EmptyGrace) == GuardDoorState::Closed &&
+              guard_door_state(true, DoorInferenceState::Degraded) == GuardDoorState::Unknown,
+          "the scheduler-to-guard mapping");
+
+    Rig rig(certain_count(2));
+    const GuardDoorState door = guard_door_state(false, DoorInferenceState::Idle);
+    CHECK(rig.empty_seconds(60, door) == -1 && rig.counter.count() == 2,
+          "QA: 60 s empty with adaptive off never resets the count");
+
+    OccupancyGuardConfig loose;
+    loose.require_known_door = false; // explicit opt-in for a deployment without a door signal
+    Rig opt_in(certain_count(2), 14, loose);
+    CHECK(opt_in.empty_seconds(60, GuardDoorState::Unknown) == 21 && opt_in.counter.count() == 0,
+          "require_known_door=false lets an unknown door reconcile (config switch)");
+    Rig still_open(certain_count(2), 14, loose);
+    CHECK(still_open.empty_seconds(60, GuardDoorState::Open) == -1, "an Open door blocks even then");
+}
+
+// Max count 14 (anh Sy, 07/12).
+static void test_max_count_is_fourteen() {
+    std::printf("test_max_count_is_fourteen\n");
+    CHECK(OccupancyGuardConfig{}.max_count == 14, "default max_count is 14");
+    OccupancyCounter counter(make_config(), OccupancyState{}, {}, {}, OccupancyLimits{14});
+    double           ts = 0.0;
+    for (int id = 1; id <= 15; ++id) {
+        counter.update({track(id, 0.5f, 0.35f)}, 640, 480, ts += 16.0, true, false);
+        counter.update({track(id, 0.5f, 0.50f)}, 640, 480, ts += 16.0, true, false);
+        counter.update({track(id, 0.5f, 0.70f)}, 640, 480, ts += 16.0, true, false);
+    }
+    CHECK(counter.count() == 14 && counter.diagnostics().over_capacity_entries == 1 &&
+              counter.drift_suspect(),
+          "the 15th entry is refused: count 14, occ_over_cap=1");
+}
+
 int main() {
+    test_degraded_never_reconciles();
+    test_unknown_door_blocks_reconcile();
+    test_max_count_is_fourteen();
     test_gap_restarts_window();
     test_gap_boundary();
     test_door_open_blocks();

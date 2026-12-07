@@ -10,10 +10,13 @@
 #include <string>
 
 struct OccupancyGuardConfig {
-    int    max_count               = 0;      // 0 => use --traffic-cabin-capacity
+    int    max_count               = 14;     // cabin limit (~1000 kg), anh Sy 07/12; 0 => --traffic-cabin-capacity
     double empty_reconcile_s       = 20.0;   // visual-empty window before count is reset
     double empty_max_gap_ms        = 1500.0; // max gap between YOLO runs inside that window
     double idle_person_interval_ms = 1000.0; // YOLO cadence while the scheduler is Idle (0 = off)
+    // Reset the count only when the door is KNOWN to be closed. With adaptive inference off, or
+    // while the scheduler is Degraded, the door state is unknown and nothing is reset.
+    bool   require_known_door      = true;
 };
 
 struct PetAloneConfig {

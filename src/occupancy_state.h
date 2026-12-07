@@ -37,8 +37,8 @@ public:
 
     // Missing or invalid files reset to 0/Uncertain, return false, and warn.
     // A loaded count above max_count resets to 0/Uncertain with drift_suspect;
-    // any loaded count > 0 comes back Uncertain because track lineage is lost
-    // across a restart (OCC-R7.3, R7.4).
+    // every loaded state comes back Uncertain, 0 included, because the cabin may have changed while
+    // the app was down and track lineage is lost (OCC-R7.3, R7.4, QA 07/12).
     bool load(std::string& error, OccupancyLoadStatus* status = nullptr);
 
     // Synchronous save for setup/tools/tests only. The frame loop uses request_save().

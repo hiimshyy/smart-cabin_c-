@@ -433,21 +433,21 @@ static void test_occupant_lineage_and_same_id_ghost_recovery() {
           "restored slot without observed entry emits occupant_id=0");
 }
 
-// UT-OCC-4 (OCC-R7.1/R7.2): 16 consecutive ENTRY stop at 15.
+// UT-OCC-4 (OCC-R7.1/R7.2): the 15th consecutive ENTRY stops at max_count 14.
 static void test_capacity_cap_and_drift_suspect() {
     std::printf("test_capacity_cap_and_drift_suspect\n");
-    OccupancyCounter counter(make_config(), OccupancyState{}, {}, {}, OccupancyLimits{15});
+    OccupancyCounter counter(make_config(), OccupancyState{}, {}, {}, OccupancyLimits{14});
     double           timestamp = 0.0;
-    for (int id = 1; id <= 15; ++id) enter(counter, id, timestamp);
-    CHECK(counter.count() == 15 && counter.diagnostics().entries == 15 &&
+    for (int id = 1; id <= 14; ++id) enter(counter, id, timestamp);
+    CHECK(counter.count() == 14 && counter.diagnostics().entries == 14 &&
               counter.diagnostics().over_capacity_entries == 0 && !counter.drift_suspect(),
-          "15 entries fill the cabin without tripping the cap");
+          "14 entries fill the cabin without tripping the cap");
 
     OccupancySnapshot snap;
-    update(counter, {track(16, 0.5f, 0.35f)}, timestamp);
-    update(counter, {track(16, 0.5f, 0.50f)}, timestamp);
-    snap = update(counter, {track(16, 0.5f, 0.70f)}, timestamp);
-    CHECK(counter.count() == 15 && snap.events.empty(), "16th ENTRY does not raise the count");
+    update(counter, {track(15, 0.5f, 0.35f)}, timestamp);
+    update(counter, {track(15, 0.5f, 0.50f)}, timestamp);
+    snap = update(counter, {track(15, 0.5f, 0.70f)}, timestamp);
+    CHECK(counter.count() == 14 && snap.events.empty(), "15th ENTRY does not raise the count");
     CHECK(counter.diagnostics().over_capacity_entries == 1 && counter.drift_suspect() &&
               counter.confidence() == OccupancyConfidence::Uncertain,
           "UT-OCC-4: occ_over_cap=1, Uncertain, drift_suspect");
@@ -465,7 +465,7 @@ static void test_capacity_cap_and_drift_suspect() {
     OccupancyState restored;
     restored.count      = 1492;
     restored.confidence = OccupancyConfidence::Certain;
-    OccupancyCounter implausible(make_config(), restored, {}, {}, OccupancyLimits{15});
+    OccupancyCounter implausible(make_config(), restored, {}, {}, OccupancyLimits{14});
     CHECK(implausible.count() == 0 && implausible.confidence() == OccupancyConfidence::Uncertain &&
               implausible.drift_suspect(),
           "an implausible initial count is reset defensively");

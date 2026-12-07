@@ -10,6 +10,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <vector>
 
 enum class SosEventType : std::uint8_t { PetAlone, Fall };
 enum class SosEventPhase : std::uint8_t { Start, End };
@@ -24,7 +25,18 @@ struct SosEvent {
     long long     duration_ms = 0;   // End only
 };
 
-// Thread-safe, bounded, drop-oldest. push() never blocks on a consumer.
+// Counters since construction: pushed == popped + dropped + size().
+struct SosEventQueueStats {
+    std::uint64_t pushed  = 0;
+    std::uint64_t popped  = 0;
+    std::uint64_t dropped = 0;
+    std::size_t   size    = 0;
+};
+
+// Thread-safe, bounded, drop-oldest. push() never blocks on a consumer. The consumer contract
+// is drain(): the delivery side (IoT Core, out of scope for W6) calls it and gets everything
+// queued, oldest first. The app drains once per loop and logs the counters, so an event is
+// never silently stuck here and a slow consumer shows up as `dropped`.
 class SosEventQueue {
 public:
     explicit SosEventQueue(std::size_t capacity = 32) : capacity_(capacity ? capacity : 1) {}
@@ -36,6 +48,7 @@ public:
             ++dropped_;
         }
         queue_.push_back(std::move(event));
+        ++pushed_;
     }
 
     bool pop(SosEvent& out) {
@@ -43,7 +56,23 @@ public:
         if (queue_.empty()) return false;
         out = std::move(queue_.front());
         queue_.pop_front();
+        ++popped_;
         return true;
+    }
+
+    // Moves every queued event into `out` (appended, oldest first). Returns how many.
+    std::size_t drain(std::vector<SosEvent>& out) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const std::size_t n = queue_.size();
+        for (SosEvent& event : queue_) out.push_back(std::move(event));
+        queue_.clear();
+        popped_ += n;
+        return n;
+    }
+
+    SosEventQueueStats stats() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return {pushed_, popped_, dropped_, queue_.size()};
     }
 
     std::size_t size() const {
@@ -63,4 +92,6 @@ private:
     mutable std::mutex       mutex_;
     std::deque<SosEvent>     queue_;
     std::uint64_t            dropped_ = 0;
+    std::uint64_t            pushed_  = 0;
+    std::uint64_t            popped_  = 0;
 };

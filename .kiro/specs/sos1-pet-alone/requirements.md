@@ -28,3 +28,10 @@ Mọi ngưỡng bên dưới là **đề xuất chưa được anh Sỹ chốt**
 
 ## Chưa có bằng chứng
 Mọi tiêu chí AC-PET-* trên board và AC-OCC-5 (fps/nhiệt khi YOLO 1 Hz lúc Idle) **chưa có bằng chứng trên board** (không vào được 100.89.0.72).
+
+## Cập nhật 07/12/2026 theo quyết định anh Sỹ và review QA
+
+- **Có báo thú cưng ở một mình** (quyết định anh Sỹ): giữ rule `pet_alone`. Khi Start có lưu ảnh qua `AnimalSnapshotWriter`; vì Start chỉ xảy ra khi không thấy người (không person track, không detection người ≥ `person_thr`) trong chính lần chạy đó, ảnh không chứa người mà detector nhìn thấy. Ảnh dùng cùng thời hạn lưu animal snapshot (30 ngày) của spec Face.
+- **Start cần thấy thú ở lần chạy hiện tại** (QA P1): `animal_present` có độ trễ 5 s nên có thể còn bật khi thú đã đi; trước đây Start có thể phát khi đã hết thú (ảnh cabin trống). Nay Start chờ lần chạy tiếp có thú; đồng hồ giữ 10 s vẫn chạy.
+- **Loài không bao giờ đoán** (QA P1): mask rỗng không còn đọc thành `dog`; dùng loài của lần thấy cuối, hoặc `unknown`.
+- **`max_count` 14**, restart luôn `Uncertain`, cửa phải biết chắc là đóng: xem `.kiro/specs/cabin-occupancy/requirements.md`, mục cập nhật 07/12.

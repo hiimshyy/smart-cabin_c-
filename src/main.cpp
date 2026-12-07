@@ -919,6 +919,7 @@ int main(int argc, char** argv) {
     DoorInferenceState     previous_door_state      = DoorInferenceState::Degraded;
     double                 next_reason_log_ms       = now_ms() + 60000.0;
     std::uint64_t          last_reason_total        = 0;
+    std::uint64_t          last_sos_pushed          = 0;
     bool                   door_state_logged        = false;
     double                 next_occupancy_update_ms = occupancy_counter ? now_ms() + 1000.0 : -1.0;
     OccupancySnapshot      occ_update;
@@ -1162,6 +1163,19 @@ int main(int argc, char** argv) {
 
         drain_traffic_inputs(now_ms());
 
+        // SOS events: the delivery side (IoT Core) is out of scope for W6. Drain the bounded queue
+        // once per loop so nothing sits in it unseen, and log the counters below.
+        {
+            std::vector<SosEvent> handed_over;
+            if (sos_events.drain(handed_over) > 0) {
+                for (const SosEvent& event : handed_over) {
+                    LOG_DEBUG("sos1", "event type=%d phase=%d cabin=%d ts_ms=%.0f",
+                              static_cast<int>(event.type), static_cast<int>(event.phase),
+                              event.cabin_id, event.ts_ms);
+                }
+            }
+        }
+
         // Why the count is Uncertain: cumulative reason counts, once a minute
         // and only when something changed.
         if (occupancy_counter && now_ms() >= next_reason_log_ms) {
@@ -1178,6 +1192,14 @@ int main(int argc, char** argv) {
             if (total != last_reason_total) {
                 last_reason_total = total;
                 LOG_INFO("occupancy", "uncertain_reasons %s", summary.c_str());
+            }
+            const SosEventQueueStats queue_stats = sos_events.stats();
+            if (queue_stats.pushed != last_sos_pushed) {
+                last_sos_pushed = queue_stats.pushed;
+                LOG_INFO("sos1", "event queue pushed=%llu delivered=%llu dropped=%llu pending=%zu",
+                         (unsigned long long)queue_stats.pushed,
+                         (unsigned long long)queue_stats.popped,
+                         (unsigned long long)queue_stats.dropped, queue_stats.size);
             }
         }
 
@@ -1385,8 +1407,7 @@ int main(int argc, char** argv) {
                     person_obs.ts_ms            = tracker_frame.timestamp_ms;
                     person_obs.confirmed_tracks = confirmed_tracks;
                     person_obs.person_dets      = person_dets;
-                    person_obs.door_open        = adaptive && previous_door_state ==
-                                                                  DoorInferenceState::DoorOpen;
+                    person_obs.door = guard_door_state(adaptive, previous_door_state);
                     person_obs.frame_valid      = true;
                     if (occupancy_guard->on_yolo_run(*occupancy_counter, person_obs)) {
                         occ_update.count      = occupancy_counter->count();

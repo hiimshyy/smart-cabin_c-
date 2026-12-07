@@ -142,7 +142,10 @@ bool OccupancyStateHolder::load(std::string& error, OccupancyLoadStatus* status)
         loaded.count         = 0;
         loaded.confidence    = OccupancyConfidence::Uncertain;
         loaded.drift_suspect = true;
-    } else if (loaded.count > 0) {
+    } else {
+        // Every restart begins Uncertain, an empty cabin included: while the app was down
+        // somebody may have got in or out. Only a valid visual-empty window (OccupancyGuard)
+        // earns 0/Certain back.
         loaded.confidence = OccupancyConfidence::Uncertain;
     }
     {
