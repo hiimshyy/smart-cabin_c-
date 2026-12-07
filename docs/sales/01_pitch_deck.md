@@ -158,7 +158,7 @@ nhau thì số đếm có thể lệch.
 1920×1080 @ 25 FPS (có bật điều phối AI theo cửa): tốc độ toàn luồng đạt trung vị 24,5 FPS khi có người
 trong cabin (P10–P95: 23,7–25,0 FPS) và 24,8 FPS khi cabin trống; thời gian chạy từng mô hình trên NPU
 gồm YOLOv5s trung vị ~36,2 ms (P95: 64,7 ms), SCRFD ~10,7 ms (P95: 13,8 ms), MobileFaceNet P95 ~3,7 ms.
-Độ chính xác nhận diện (đo qua People UI trên tập đã xác nhận gồm 14 cư dân / 76 mẫu thử và 92 người lạ / 794 mẫu thử, DB `id_photo + cabin`, `margin = 0,06`, đánh giá theo từng mẫu đơn lẻ trước bước xác nhận 5 khung hình liên tiếp): tại ngưỡng đang cấu hình cho service (`0,42`), tỉ lệ nhận nhầm giữa các cư dân bằng **0%**, tỉ lệ người lạ vượt ngưỡng (**Stranger-FAR**) là **0,25%** (`2/794`), và tỉ lệ nhận đúng cư dân (**TAR**) đạt **68,4%** (`52/76`). *(Lưu ý: quy mô mẫu kiểm thử còn nhỏ; `[CẦN ĐIỀN: bổ sung số liệu trên tập dữ liệu lớn hơn nếu có]`)*
+Độ chính xác nhận diện (đo qua People UI trên tập đã xác nhận gồm 14 cư dân / 76 mẫu thử và 92 người lạ / 794 mẫu thử, DB `id_photo + cabin`, `margin = 0,06`, đánh giá theo từng mẫu đơn lẻ trước bước xác nhận 5 khung hình liên tiếp): tại ngưỡng đang cấu hình cho service **Cabin 2** (`0,42`; mặc định phần mềm là `0,35`), tỉ lệ nhận nhầm giữa các cư dân bằng **0%**, tỉ lệ người lạ vượt ngưỡng (**Stranger-FAR**) là **0,25%** (`2/794`), và tỉ lệ nhận đúng cư dân (**TAR**) đạt **68,4%** (`52/76`). *(Lưu ý: quy mô mẫu kiểm thử còn nhỏ; `[CẦN ĐIỀN: bổ sung số liệu trên tập dữ liệu lớn hơn nếu có]`)*
 
 ---
 
@@ -195,7 +195,10 @@ Chi tiết trong tài liệu FAQ. Không cam kết thay khách hàng về tuân 
 - Đăng ký khuôn mặt bằng ảnh qua giao diện quản trị web (API REST trên thiết bị).
 - Mỗi cư dân có thể có nhiều ảnh; mỗi ảnh tạo một mẫu đặc trưng, so khớp lấy mẫu giống nhất.
 - Người mới được nhận diện ngay sau khi đăng ký, không cần khởi động lại (hệ thống kiểm tra thay đổi mỗi 1 giây).
-- Xóa cư dân trên web thì dữ liệu khuôn mặt của cư dân đó trên thiết bị cũng bị xóa.
+- Xóa cư dân trên web thì hồ sơ, thư mục ảnh đăng ký và các mẫu đặc trưng của cư dân đó trong cơ sở
+  dữ liệu nhận diện trên thiết bị bị xóa (hệ thống ngừng nhận diện người này); riêng ảnh chân dung
+  tự chụp trong cabin (`db/resident_cabin_faces/<id>/`) và dữ liệu lịch sử đã thu thập trước đó
+  không tự động bị xóa theo.
 - Camera của từng cabin chọn trong phần cấu hình camera trên web; ngưỡng nhận diện là tham số cài đặt
   trên từng thiết bị.
 
@@ -214,7 +217,7 @@ một kênh có bảo mật.
 
 - Thành phần cho mỗi cabin:
   - 1 camera IP (RTSP) trong cabin;
-  - 1 thiết bị AI Orange Pi A733;
+  - 1 thiết bị AI Orange Pi 4 Pro (Allwinner A733);
   - kết nối tới IoT Core để đọc trạng thái và gửi lệnh tới bộ điều khiển thang máy.
 - Đã tích hợp với bộ điều khiển thang máy INVT qua bảng thanh ghi.
   Các hãng khác: `[CẦN ĐIỀN: danh sách hãng/bộ điều khiển đã hoặc có thể tích hợp]`

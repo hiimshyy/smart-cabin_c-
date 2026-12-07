@@ -56,7 +56,7 @@ riêng từ lúc khớp đủ 5 khung hình liên tiếp đến khi lệnh đư�
 khoảng **0,1 giây** (P95: ~0,23 giây).
 
 **10. Độ chính xác nhận diện là bao nhiêu?**
-Trên tập kiểm thử đã xác nhận tại công trình (14 cư dân / 76 mẫu thử, 92 người lạ / 794 mẫu thử, DB gồm ảnh đăng ký `id_photo` kết hợp ảnh thực tế `cabin`, `margin top-2 = 0,06`), tại ngưỡng đang cấu hình cho service (`0,42`):
+Trên tập kiểm thử đã xác nhận tại công trình (14 cư dân / 76 mẫu thử, 92 người lạ / 794 mẫu thử, DB gồm ảnh đăng ký `id_photo` kết hợp ảnh thực tế `cabin`, `margin top-2 = 0,06`), tại ngưỡng đang cấu hình cho service **Cabin 2** (`0,42`; mặc định phần mềm là `0,35`):
 - **Nhầm giữa các cư dân với nhau:** **0%** (`0/76`).
 - **Người lạ vượt ngưỡng (Stranger-FAR):** **0,25%** (`2/794` mẫu đơn lẻ).
 - **Nhận đúng cư dân (TAR):** **68,4%** (`52/76` mẫu đơn lẻ).
@@ -112,7 +112,7 @@ không cho phép đếm chắc chắn (mất camera, mất dấu người ở v�
 ## B. Câu hỏi kỹ thuật và vận hành
 
 **21. Phần cứng gồm những gì?**
-Bo mạch Orange Pi A733 có NPU tích hợp, chạy 3 mô hình AI: YOLOv5s (phát hiện người, chó, mèo),
+Bo mạch Orange Pi 4 Pro (Allwinner A733) có NPU tích hợp, chạy 3 mô hình AI: YOLOv5s (phát hiện người, chó, mèo),
 SCRFD 2.5G (phát hiện khuôn mặt), MobileFaceNet (trích đặc trưng khuôn mặt 512 chiều). Thêm một
 camera IP (RTSP) trong cabin. Chi tiết xem Datasheet.
 
@@ -170,8 +170,9 @@ theo ngày, giữ 14 ngày (mặc định). `[CẦN ĐIỀN: kênh giám sát t�
 `[CẦN ĐIỀN: bộ phận pháp chế DAT Group rà soát và xác nhận phần này trước khi phát hành]`
 
 **30. Hệ thống có lưu ảnh khuôn mặt không?**
-Có, với cư dân đã đăng ký: ảnh đăng ký được lưu trên thiết bị, cùng với mẫu đặc trưng khuôn mặt dạng
-vector số dùng để so khớp.
+Có, với cư dân đã đăng ký: trên thiết bị lưu **ảnh đăng ký** và **ảnh chân dung tự chụp trong cabin**
+(ảnh PNG cắt quanh khuôn mặt khi hệ thống tự bổ sung mẫu từ camera cabin để cải thiện nhận diện, lưu
+tại `db/resident_cabin_faces/<id>/`), cùng với các mẫu đặc trưng khuôn mặt dạng vector số dùng để so khớp.
 
 Với mọi người trong cabin, kể cả người chưa đăng ký:
 
@@ -224,11 +225,14 @@ lai kèm một mã số ẩn danh, không có tên. Dù bật hay tắt, ngườ
 ảnh cảnh báo chó/mèo và trong video sự kiện nếu bật (xem câu 30).
 
 **35. Cư dân yêu cầu xóa dữ liệu thì làm thế nào?**
-Quản trị viên xóa cư dân trên giao diện quản trị. Hệ thống xóa hồ sơ, thư mục ảnh và toàn bộ mẫu khuôn
-mặt của cư dân đó trên thiết bị. Dữ liệu khách vãng lai được xóa bằng công cụ quản trị trên thiết bị.
+Quản trị viên xóa cư dân trên giao diện quản trị. Hệ thống xóa hồ sơ cư dân, thư mục ảnh đăng ký và
+toàn bộ mẫu khuôn mặt của cư dân đó trong cơ sở dữ liệu nhận diện trên thiết bị. Dữ liệu khách vãng
+lai được xóa bằng công cụ quản trị trên thiết bị.
 
 Thao tác xóa cư dân hiện **chưa** xóa các dữ liệu sau:
 
+- Thư mục ảnh chân dung tự chụp trong cabin (`db/resident_cabin_faces/<id>/`): vẫn còn trên thiết bị
+  sau khi xóa cư dân (cần xóa thủ công trên thiết bị nếu có yêu cầu).
 - Lịch sử chuyến đi gắn mã cư dân (tầng vào, tầng ra, thời gian) trong dữ liệu lưu lượng: giữ đến khi
   hết thời hạn lưu lượng (mặc định 730 ngày).
 - Nhật ký nhận diện (thời gian, cabin, điểm tương đồng): các dòng vẫn còn nhưng không còn liên kết với
@@ -237,7 +241,7 @@ Thao tác xóa cư dân hiện **chưa** xóa các dữ liệu sau:
   thời hạn (mặc định 30 ngày, tối đa 5 GB).
 - Ảnh cảnh báo chó/mèo và video sự kiện (nếu bật) có hình cư dân: giữ theo thời hạn cài đặt của người dùng (mặc định 30 ngày).
 
-`[CẦN ĐIỀN: cần thảo luận với bộ phận pháp chế DAT Group để chốt chính sách và quy trình xóa bổ sung nếu có. Theo định hướng vận hành hiện tại: sau khi xóa cư dân, hệ thống không còn thu thập/sử dụng hình ảnh mới của cư dân đó; các dữ liệu/hình ảnh đã thu thập trước thời điểm xóa vẫn giữ và sử dụng bình thường theo thời hạn lưu trữ hiện hành]`
+`[CẦN ĐIỀN — PHÁP CHẾ RÀ SOÁT: nội bộ đang cân nhắc hướng giữ và dùng tiếp dữ liệu đã thu thập trước thời điểm xóa (chỉ ngừng thu thập/nhận diện mới), tuy nhiên cách xử lý này có thể trái với quyền yêu cầu xóa dữ liệu cá nhân của cư dân theo Luật 91/2025/QH15. Bộ phận pháp chế DAT Group cần xem xét và chốt chính sách/quy trình xóa bổ sung cho các dữ liệu còn lại trên thiết bị trước khi phát hành]`
 
 **36. Dữ liệu được giữ bao lâu?**
 
@@ -247,7 +251,7 @@ Thao tác xóa cư dân hiện **chưa** xóa các dữ liệu sau:
 | Mẫu khuôn mặt khách vãng lai (nếu bật) | 90 ngày từ lần thấy cuối; sau đó chỉ còn mã số ẩn danh |
 | Ảnh khuôn mặt theo chuyến (nếu bật) | 30 ngày, tối đa 5 GB |
 | Nhật ký hệ thống | 14 ngày |
-| Dữ liệu cư dân đã đăng ký | Đến khi bị xóa thủ công |
+| Dữ liệu cư dân đã đăng ký | Đến khi bị xóa thủ công; riêng ảnh chân dung tự chụp trong cabin (`db/resident_cabin_faces/<id>/`) chưa tự động xóa kể cả khi xóa cư dân |
 | Nhật ký nhận diện cư dân | Phiên bản hiện tại chưa có xóa tự động; giữ đến khi xóa thủ công. `[CẦN ĐIỀN: chính sách và cách xóa định kỳ]` |
 | Ảnh cảnh báo chó/mèo (nguyên khung hình) | 30 ngày (cài đặt được tùy theo mục đích sử dụng) |
 | Video sự kiện (nếu bật) | 30 ngày (cài đặt được tùy theo mục đích sử dụng) |
@@ -276,7 +280,7 @@ Nhật ký hệ thống được giữ 14 ngày.
 | Khách nói | Cách trả lời | Căn cứ |
 |---|---|---|
 | "Lo ngại quyền riêng tư, cư dân không thích bị camera nhận diện." | Xử lý tại chỗ, không gửi video lên cloud. Chỉ cư dân đồng ý mới được đăng ký. Nhận diện lại và lưu ảnh khách vãng lai là tùy chọn, công trình có thể tắt; khi tắt, người không đăng ký không bị lưu mẫu khuôn mặt hay ảnh khuôn mặt theo chuyến. Nói rõ: ảnh cảnh báo chó/mèo là nguyên khung hình nên có thể có hình người trong cabin; ảnh nằm trên thiết bị, chỉ dùng cho gỡ lỗi nội bộ và R&D của DAT Group, không cung cấp ra ngoài. Văn bản đồng ý của cư dân do tòa nhà soạn cần nêu mục đích này. Nhật ký hệ thống không ghi tên. Cư dân không muốn tham gia vẫn đi thang bằng nút bấm. Lưu ý nội bộ: cấu hình triển khai mẫu hiện tại đang **bật** cả hai tính năng này; chỉ hứa "tắt" khi cấu hình bàn giao đã được xác nhận tắt. | Mục C.30, C.31, C.33, C.34; `[CẦN ĐIỀN: cấu hình bàn giao cho khách hàng]` |
-| "Nhận nhầm người thì gọi sai tầng." | Hệ thống chỉ xác nhận khi khớp ổn định qua nhiều khung hình, ngưỡng điều chỉnh theo cabin. Nếu nhận nhầm, thang dừng thêm ở một tầng không cần thiết; nút bấm vẫn dùng được. Số liệu độ chính xác: hẹn gửi sau. | Mục A.8, A.10; `[CẦN ĐIỀN: số liệu độ chính xác]` |
+| "Nhận nhầm người thì gọi sai tầng." | Hệ thống chỉ xác nhận khi khớp ổn định qua 5 khung hình liên tiếp, ngưỡng điều chỉnh theo cabin. Trên tập kiểm thử ban đầu (14 cư dân / 76 mẫu, 92 người lạ / 794 mẫu, ngưỡng Cabin 2 `0,42`): 0% nhầm giữa các cư dân, 0,25% người lạ vượt ngưỡng ở từng mẫu đơn lẻ (trước bước lọc 5 khung hình). Nếu nhận nhầm, thang dừng thêm ở một tầng không cần thiết; nút bấm vẫn dùng được. *(Lưu ý: quy mô mẫu thử còn nhỏ; bổ sung số liệu trên tập lớn hơn khi có.)* | Mục A.8, A.10 |
 | "Cầm ảnh in là lừa được." | Trả lời thẳng: phiên bản hiện tại chưa có chống giả mạo bằng ảnh/video. Vì sản phẩm chỉ chọn tầng, không mở cửa hay cấp quyền ra vào, nên giả mạo chỉ làm thang dừng thêm ở một tầng. Không hứa tính năng chống giả mạo khi chưa có lộ trình. | Datasheet mục 13; `[CẦN ĐIỀN: lộ trình chống giả mạo, nếu có]` |
 | "Thang máy của tôi hãng khác." | Hiện đã tích hợp bộ điều khiển INVT qua IoT Core. Với hãng khác, đề nghị khảo sát kỹ thuật trước khi cam kết. | `[CẦN ĐIỀN: danh sách hãng tương thích]` |
 | "Tòa nhà tôi đã có thẻ từ." | Sản phẩm không thay thẻ từ; sản phẩm bổ sung chọn tầng tự động và dữ liệu lưu lượng thang máy. Tích hợp với hệ thống thẻ: chưa có. | Mục A.4 |
@@ -300,10 +304,11 @@ Nhật ký hệ thống được giữ 14 ngày.
 - Không nói nhận diện lại khách vãng lai "mặc định tắt" khi chưa xác nhận cấu hình bàn giao.
 - Không nói người không đăng ký không bao giờ bị chụp ảnh hay ghi hình: ảnh cảnh báo chó/mèo là nguyên
   khung hình camera, và video sự kiện (nếu bật) ghi hình mọi người trong cabin.
-- Không nói mọi dữ liệu đều tự động xóa khi hết hạn: nhật ký nhận diện và dữ liệu cư dân đã đăng ký
-  chưa có xóa tự động.
-- Không nói xóa cư dân là xóa toàn bộ dữ liệu liên quan: lịch sử chuyến đi, nhật ký nhận diện, ảnh theo
-  chuyến (chế độ "tất cả") và ảnh/video có hình cư dân vẫn còn (xem câu 35).
+- Không nói mọi dữ liệu đều tự động xóa khi hết hạn: nhật ký nhận diện, dữ liệu cư dân đã đăng ký và
+  ảnh chân dung tự chụp trong cabin (`db/resident_cabin_faces/<id>/`) chưa có xóa tự động.
+- Không nói xóa cư dân là xóa toàn bộ dữ liệu liên quan: thư mục ảnh chân dung tự chụp trong cabin
+  (`db/resident_cabin_faces/<id>/`), lịch sử chuyến đi, nhật ký nhận diện, ảnh theo chuyến (chế độ
+  "tất cả") và ảnh/video có hình cư dân vẫn còn (xem câu 35).
 - Không trình bày đếm người và dữ liệu từng hành khách như tính năng đã hoàn thiện.
 - Không cam kết "tuân thủ pháp luật" thay khách hàng; chỉ nói sản phẩm hỗ trợ đơn vị vận hành thực hiện
   nghĩa vụ.

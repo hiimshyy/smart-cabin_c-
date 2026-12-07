@@ -34,6 +34,8 @@ Mỗi tiến trình phần mềm phục vụ một cabin.
 | Nhiệt độ / độ ẩm hoạt động | `[CẦN ĐIỀN]` |
 | Chứng nhận (CE, FCC, hợp quy...) | Bo mạch Orange Pi 4 Pro đạt chuẩn CE, FCC (theo công bố nhà sản xuất); `[CẦN ĐIỀN: hồ sơ hợp quy cho bộ thiết bị hoàn chỉnh]` |
 
+> **Nguồn thông số phần cứng:** Cấu trúc CPU 8 nhân (`2× Cortex-A76 + 6× Cortex-A55`), dung lượng RAM (`~3,8 GiB`), bộ nhớ (`~60 GB`) và hệ điều hành (`Debian 12 bookworm`) được kiểm tra trực tiếp trên bo mạch phát triển; riêng hiệu năng NPU (`3 TOPS INT8`), xung nhịp tối đa, nguồn cấp `5 V / 3 A`, kích thước `89 × 56 mm` và `CE/FCC` trích theo tài liệu công bố của nhà sản xuất Orange Pi 4 Pro (không suy ra từ mã nguồn repo) — cần đối chiếu lại với lô phần cứng thương mại bàn giao.
+
 ### Camera
 
 | Hạng mục | Thông số |
@@ -63,7 +65,7 @@ Mỗi tiến trình phần mềm phục vụ một cabin.
 | Tham số | Mặc định | Phạm vi |
 |---|---|---|
 | Phương pháp so khớp | Độ tương đồng cosine, lấy giá trị cao nhất trên mọi mẫu của mỗi cư dân | — |
-| Ngưỡng nhận diện | 0,35 | 0,05 – 0,95 |
+| Ngưỡng nhận diện | 0,35 (mặc định phần mềm / `db/schema.sql`; service Cabin 2 đang cấu hình 0,42) | 0,05 – 0,95 |
 | Số khung hình liên tiếp để xác nhận | 5 | ≥ 1 |
 | Thời gian chờ giữa hai lần xác nhận cùng người | 3 000 ms | ≥ 0 |
 | Thời gian để kết luận "người lạ" | 2 000 ms | ≥ 0 |
@@ -96,11 +98,16 @@ Phần mềm có hai chế độ chạy:
 Ở chế độ vận hành, điều phối AI theo tín hiệu cửa (mục 6) giới hạn tần suất phát hiện người: tối đa
 15 lần/giây khi cửa mở, thấp hơn khi cửa đóng. Vì vậy tốc độ xử lý thay đổi theo trạng thái cabin.
 
+Độ chính xác nhận diện (tập mẫu ban đầu qua People UI):
+
+| Chỉ số | Giá trị |
+|---|---|
+| Tỉ lệ nhận nhầm (FAR) / tỉ lệ bỏ sót (FRR) | Đo trên tập đã xác nhận tại People UI (14 cư dân / 76 mẫu thử, 92 người lạ / 794 mẫu thử, DB `id_photo + cabin`, `margin top-2 = 0,06`, đánh giá từng mẫu đơn lẻ chưa tính xác nhận 5 khung hình liên tiếp): tại ngưỡng cấu hình service **Cabin 2** (`0,42`; mặc định phần mềm là `0,35`): **TAR 68,4%** (`52/76`, FRR đơn mẫu 31,6%), **nhầm giữa các cư dân 0%** (`0/76`), **Stranger-FAR 0,25%** (`2/794`). Tại ngưỡng `0,45`: TAR 65,8%, Stranger-FAR 0,00%. *(Quy mô mẫu thử còn nhỏ; `[CẦN ĐIỀN: bổ sung số liệu trên tập lớn hơn nếu cần]`)* |
+
 Chưa đo hoặc chưa xác nhận:
 
 | Chỉ số | Giá trị |
 |---|---|
-| Tỉ lệ nhận nhầm (FAR) / tỉ lệ bỏ sót (FRR) | Đo trên tập đã xác nhận tại People UI (14 cư dân / 76 mẫu thử, 92 người lạ / 794 mẫu thử, DB `id_photo + cabin`, `margin top-2 = 0,06`, đánh giá từng mẫu đơn lẻ chưa tính xác nhận 5 khung hình liên tiếp): ở ngưỡng vận hành Cabin 2 (`0,42`): **TAR 68,4%** (`52/76`, FRR đơn mẫu 31,6%), **nhầm giữa các cư dân 0%** (`0/76`), **Stranger-FAR 0,25%** (`2/794`). Ở ngưỡng `0,45`: TAR 65,8%, Stranger-FAR 0,00%. *(Ghi chú: quy mô mẫu thử còn nhỏ; `[CẦN ĐIỀN: bổ sung số liệu trên tập lớn hơn nếu cần]`)* |
 | Số cư dân tối đa đã kiểm chứng | `[CẦN ĐIỀN]` |
 | Độ chính xác đếm người | `[CẦN ĐIỀN]` |
 
@@ -195,7 +202,7 @@ kiểm chứng tại công trình. Không dùng số đếm này cho cam kết v
 | Thông tin cư dân | Mã cư dân, họ tên, tầng chính, tầng phụ, vai trò, tên chào, căn hộ, ngôn ngữ |
 | Hiệu lực sau đăng ký | Không cần khởi động lại; thiết bị kiểm tra thay đổi mỗi 1 s (cấu hình được) |
 | Tính toàn vẹn | Ghi đăng ký theo giao dịch nguyên tử: không có trạng thái "đăng ký dở dang" |
-| Xóa cư dân | Xóa hồ sơ, thư mục ảnh và toàn bộ mẫu đặc trưng của cư dân |
+| Xóa cư dân | Xóa hồ sơ cư dân, thư mục ảnh đăng ký và toàn bộ mẫu đặc trưng trong cơ sở dữ liệu; không tự động xóa thư mục ảnh chân dung tự chụp trong cabin (`db/resident_cabin_faces/<id>/`) và dữ liệu lịch sử đã thu thập trước đó |
 | Khách vãng lai | Tùy chọn nhận diện lại qua nhiều chuyến (bật/tắt theo từng công trình); quản trị viên xem, gộp, xóa hoặc chuyển thành cư dân |
 | Camera của cabin | Chọn trong phần cấu hình camera trên web; có hiệu lực sau khi khởi động lại dịch vụ |
 | Ngưỡng nhận diện | Tham số cài đặt trên từng thiết bị; có hiệu lực sau khi khởi động lại dịch vụ |
@@ -208,7 +215,7 @@ kiểm chứng tại công trình. Không dùng số đếm này cho cam kết v
 | Hạng mục | Thông số |
 |---|---|
 | Nơi xử lý AI | Trên thiết bị, không gửi video lên cloud |
-| Dữ liệu cư dân lưu trên thiết bị | Hồ sơ cư dân, ảnh đăng ký, mẫu đặc trưng 512 chiều, nhật ký nhận diện (mã cư dân, điểm tương đồng, thời gian) |
+| Dữ liệu cư dân lưu trên thiết bị | Hồ sơ cư dân, ảnh đăng ký, ảnh chân dung tự chụp trong cabin (PNG lưu tại `db/resident_cabin_faces/<id>/` khi hệ thống tự bổ sung mẫu từ camera cabin), mẫu đặc trưng 512 chiều (từ ảnh đăng ký và mẫu tự học trong cabin), nhật ký nhận diện (mã cư dân, điểm tương đồng, thời gian) |
 | Hồ sơ cư dân trên nền tảng quản trị (IoT Core) | Vị trí lưu trữ: `[CẦN ĐIỀN]` |
 | Nội dung nhật ký hệ thống | Chỉ mã số (mã cư dân, mã khách, mã chuyến, tầng); không có tên, tên chào, căn hộ, vector, đường dẫn ảnh |
 | Thông tin đăng nhập camera | Được ẩn trong nhật ký |
@@ -253,7 +260,7 @@ kiểm chứng tại công trình. Không dùng số đếm này cho cam kết v
   camera không thấy hết cửa hoặc người chồng lấn.
 - API quản trị trên thiết bị chưa có xác thực và chưa mã hóa kết nối.
 - Kết nối thiết bị ↔ IoT Core chưa mã hóa và chưa xác thực.
-- Nhật ký nhận diện cư dân chưa có xóa tự động.
+- Nhật ký nhận diện cư dân và thư mục ảnh chân dung tự chụp trong cabin (`db/resident_cabin_faces/<id>/`) chưa có xóa tự động (kể cả khi xóa cư dân trên web).
 - NPU một lõi dùng chung: khi đang đăng ký khuôn mặt, tốc độ xử lý có thể chững lại trong thời gian ngắn.
 
 ---

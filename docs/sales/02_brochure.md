@@ -61,7 +61,7 @@ Toàn bộ xử lý AI chạy ngay trên thiết bị, không gửi video lên c
 | Tốc độ xử lý (chế độ vận hành: phát hiện người + khuôn mặt + theo dõi) | ~24,5 FPS (trung vị trên camera IP RTSP 1920×1080 @ 25 FPS) |
 | Bộ điều khiển thang máy đã tích hợp | INVT (qua IoT Core). Hãng khác: `[CẦN ĐIỀN]` |
 | Số cư dân tối đa | `[CẦN ĐIỀN]` |
-| Độ chính xác nhận diện | Đo trên tập kiểm thử (14 cư dân / 76 mẫu, 92 người lạ / 794 mẫu, ngưỡng service `0,42`): **0%** nhầm giữa cư dân, **0,25%** người lạ vượt ngưỡng, **68,4%** nhận đúng trên từng mẫu đơn lẻ (vận hành thực tế còn lọc qua 5 khung hình liên tiếp) |
+| Độ chính xác nhận diện | Đo trên tập kiểm thử (14 cư dân / 76 mẫu, 92 người lạ / 794 mẫu, ngưỡng service Cabin 2 `0,42`, mặc định phần mềm `0,35`): **0%** nhầm giữa cư dân, **0,25%** người lạ vượt ngưỡng, **68,4%** nhận đúng trên từng mẫu đơn lẻ (vận hành thực tế còn lọc qua 5 khung hình liên tiếp) |
 
 Chi tiết xem tài liệu **Thông số kỹ thuật (Datasheet)**.
 
