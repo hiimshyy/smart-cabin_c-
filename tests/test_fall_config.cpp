@@ -50,7 +50,7 @@ static bool same(const FallConfig& a, const FallConfig& b) {
            near(a.evidence_max_age_ms, b.evidence_max_age_ms) &&
            near(a.min_real_ratio, b.min_real_ratio) &&
            a.log_post_trip_standing == b.log_post_trip_standing &&
-           near(a.recover_hold_s, b.recover_hold_s) && near(a.end_missing_s, b.end_missing_s) &&
+           near(a.recover_hold_s, b.recover_hold_s) && near(a.recover_max_gap_ms, b.recover_max_gap_ms) && near(a.end_missing_s, b.end_missing_s) &&
            near(a.lost_hold_s, b.lost_hold_s) && near(a.handoff_ms, b.handoff_ms) &&
            near(a.handoff_radius, b.handoff_radius) && a.max_tracks == b.max_tracks &&
            a.max_samples == b.max_samples && near(a.min_sample_interval_ms, b.min_sample_interval_ms);
@@ -66,7 +66,7 @@ int main(int argc, char** argv) {
     CHECK(defaults.stop_hold_s == 30.0 && defaults.min_run_s == 3.0 &&
               defaults.min_onboard_run_s == 3.0 && defaults.low_hold_s == 5.0 &&
               defaults.min_sample_interval_ms == 0.0 && defaults.recover_hold_s == 2.0 &&
-              defaults.evidence_max_age_ms == 1000.0 &&
+              defaults.evidence_max_age_ms == 1000.0 && defaults.recover_max_gap_ms == 600.0 &&
               defaults.log_post_trip_standing,
           "defaults follow the spec proposal");
     CHECK(validate_fall_config(defaults, error), "defaults validate");
@@ -125,6 +125,7 @@ int main(int argc, char** argv) {
         {"b12.json", R"({"min_real_ratio":0})", "min_real_ratio 0"},
         {"b13.json", R"({"signal_max_age_s":0})", "signal_max_age_s below 1 s"},
         {"b14.json", R"({"recover_hold_s":0})", "recover_hold_s 0"},
+        {"b16.json", R"({"recover_max_gap_ms":0})", "recover_max_gap_ms 0"},
         {"b15.json", R"({"min_sample_interval_ms":-1})", "negative sample interval"},
     };
     for (const Bad& item : bad) {

@@ -47,6 +47,9 @@ struct FallConfig {
 
     // ---- Event end and track memory ------------------------------------------------------------
     double recover_hold_s = 2.0;  // on its feet this long ends the event
+    // Two standing samples further apart than this are not "unbroken": the time between them is
+    // not counted (must exceed the slowest YOLO cadence while occupied, 500 ms when Degraded).
+    double recover_max_gap_ms = 600.0;
     double end_missing_s  = 60.0; // an open event closes when its track is gone this long
     double lost_hold_s    = 10.0; // memory of a track that went Lost/missing while low
     double handoff_ms     = 2000.0;

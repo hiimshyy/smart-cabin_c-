@@ -18,6 +18,7 @@
   "min_real_ratio": 0.5,
   "log_post_trip_standing": 1,
   "recover_hold_s": 2,
+  "recover_max_gap_ms": 600,
   "end_missing_s": 60,
   "lost_hold_s": 10,
   "handoff_ms": 2000,

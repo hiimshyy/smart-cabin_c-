@@ -18,14 +18,20 @@ public:
         : slave_(primary_slave), max_age_ms_(max_age_ms) {}
 
     // Feeds one CONN_DATA update. Only the primary slave's 8480 entry is used; every other
-    // entry is ignored. `received_ms` is the steady-clock time the message arrived.
-    void on_registers(const std::vector<RegisterValueEntry>& values, double received_ms);
+    // entry is ignored. `received_ms` is the steady-clock time the message arrived. `session` is
+    // the Socket.IO session the packet came in on and `current_session` the session the client
+    // is in now: a packet from an older session (it sat in the inbox across a reconnect) is
+    // dropped, and a value is only ever used inside the session it arrived in.
+    void on_registers(const std::vector<RegisterValueEntry>& values, double received_ms,
+                      std::uint64_t session, std::uint64_t current_session);
 
     // The link dropped: the cached value says nothing about the cabin any more.
     void reset();
 
-    // valid = link up AND an 8480 value that is at most max_age_ms old.
-    CabinSignals signals(double now_ms, bool link_up) const;
+    // valid = link up AND an 8480 value from the CURRENT session that is at most max_age_ms old.
+    // A reconnect (new session) therefore forgets the cached value even when no loop iteration
+    // happened to see the link down.
+    CabinSignals signals(double now_ms, bool link_up, std::uint64_t current_session) const;
 
     double last_status_ms() const {
         return status_ms_;
@@ -34,6 +40,7 @@ public:
 private:
     int           slave_;
     double        max_age_ms_;
+    std::uint64_t session_  = 0;
     bool          have_     = false;
     bool          running_  = false;
     double        status_ms_ = -1.0;

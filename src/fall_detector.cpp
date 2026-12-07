@@ -144,6 +144,7 @@ int FallDetector::inherit(const TrackView& view, double ts_ms) {
 }
 
 void FallDetector::apply_real(Mem& m, const TrackView& view, double ts_ms) {
+    const double prev_real_ms = m.last_real_ms; // the sighting before this one
     // Onboard time: only the part of [last sighting, now] that lies inside the CURRENT run. A
     // sighting made while the cabin was stopped must not add the stopped time when the first
     // sighting after the cabin set off arrives (QA re-review P1).
@@ -168,17 +169,18 @@ void FallDetector::apply_real(Mem& m, const TrackView& view, double ts_ms) {
                 m.low_real     = 0;
                 m.low_total    = 0;
             }
-            m.last_low_ms      = ts_ms;
-            m.recover_since_ms = -1.0;
+            m.last_low_ms = ts_ms;
+            m.recover_ms  = 0.0;
             ++m.low_real;
             ++m.low_total;
             break;
         case Posture::Standing: {
-            // Standing counts as "recovered" only when it is unbroken: a gap longer than
-            // low_gap_s between two standing samples starts the recovery clock again.
-            if (m.recover_since_ms < 0.0 || ts_ms - m.last_standing_ms > gap_ms) {
-                m.recover_since_ms = ts_ms;
-            }
+            // Recovery time is the sum of the intervals between CONSECUTIVE standing samples that
+            // were seen no more than recover_max_gap_ms apart. A stretch without frames (camera
+            // outage, track lost) adds nothing and restarts the count (QA round 3).
+            const bool continuous = prev_real_ms >= 0.0 && prev_real_ms == m.last_standing_ms &&
+                                    ts_ms - prev_real_ms <= cfg_.recover_max_gap_ms;
+            m.recover_ms       = continuous ? m.recover_ms + (ts_ms - prev_real_ms) : 0.0;
             m.last_standing_ms = ts_ms;
             m.low_since_ms     = -1.0; // the person is on its feet: the low period is over
             m.low_real         = 0;
@@ -198,7 +200,7 @@ void FallDetector::apply_real(Mem& m, const TrackView& view, double ts_ms) {
         }
         case Posture::Mid:
         case Posture::Unknown:
-            m.recover_since_ms = -1.0;
+            m.recover_ms = 0.0;
             if (m.low_since_ms >= 0.0) {
                 ++m.low_total; // a real sample that is not low: counts against the low period
                 if (ts_ms - m.last_low_ms > gap_ms) {
@@ -374,8 +376,7 @@ void FallDetector::check_recovered(double ts_ms, std::vector<SosEvent>& events) 
     // sample followed by a camera outage or a lost track must not close the alert.
     const bool standing_now = m.last_standing_ms >= 0.0 && m.last_standing_ms == m.last_real_ms &&
                               ts_ms - m.last_standing_ms <= cfg_.evidence_max_age_ms;
-    if (standing_now && m.recover_since_ms >= 0.0 &&
-        ts_ms - m.recover_since_ms >= cfg_.recover_hold_s * 1000.0) {
+    if (standing_now && m.recover_ms >= cfg_.recover_hold_s * 1000.0) {
         end_alert("recovered", ts_ms, events);
     }
 }
@@ -403,6 +404,10 @@ void FallDetector::decide(double ts_ms, std::vector<SosEvent>& events) {
         const double low_ms = m.last_low_ms - m.low_since_ms;
         if (low_ms < cfg_.low_hold_s * 1000.0) continue;
         if (m.last_standing_ms > m.last_low_ms) continue;
+        // The NEWEST real sample must itself be a lying/sitting one. If it is Mid or Unknown
+        // (a stoop, a box on the frame edge) the person is not seen low right now, whatever the
+        // older low samples say: no Start until a new low sample arrives (QA round 3).
+        if (m.last_real_ms != m.last_low_ms) continue;
 
         const double ratio =
             m.low_total > 0 ? static_cast<double>(m.low_real) / m.low_total : 0.0;
@@ -429,7 +434,7 @@ void FallDetector::decide(double ts_ms, std::vector<SosEvent>& events) {
     alert_open_      = true;
     alert_id_        = m.id;
     alert_start_ms_  = ts_ms;
-    m.recover_since_ms = -1.0;
+    m.recover_ms     = 0.0;
     ++stats_.alerts;
     LOG_WARN("fall", "confirmed track=%d cabin=%d stop_ms=%d low_ms=%d onboard_ms=%d", m.id,
              cabin_id_, static_cast<int>(ts_ms - stop_since_ms_), static_cast<int>(best_low),

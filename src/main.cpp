@@ -964,7 +964,9 @@ int main(int argc, char** argv) {
                              double ts) {
         if (!fall_detector) return;
         next_fall_tick_ms = ts + kFallTickMs;
-        const CabinSignals signals = cabin_status.signals(ts, iot_socket && iot_socket->connected());
+        const CabinSignals signals =
+            cabin_status.signals(ts, iot_socket && iot_socket->connected(),
+                                 iot_socket ? iot_socket->session() : 0);
         for (SosEvent& event : fall_detector->update(tracks, frame_w, frame_h, ts, signals)) {
             if (event.phase == SosEventPhase::Start) {
                 // FALL-R4.4: no image is saved; point QA at the raw recording instead.
@@ -1000,7 +1002,8 @@ int main(int argc, char** argv) {
                          upd.invalid_values);
                 last_reg_invalid_warn_ms = pkt.received_ms;
             }
-            cabin_status.on_registers(upd.values, upd.received_ms);
+            cabin_status.on_registers(upd.values, upd.received_ms, upd.session,
+                                      iot_socket ? iot_socket->session() : 0);
             bool touched_primary = false;
             for (const auto& entry : upd.values) {
                 if (entry.slave == cfg.elevator_slave) {

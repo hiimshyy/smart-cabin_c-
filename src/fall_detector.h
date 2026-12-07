@@ -108,7 +108,7 @@ private:
         double last_standing_ms = -1.0;
         int    low_real         = 0;    // real samples in the low period
         int    low_total        = 0;    // + ticks where the track was predicted/missing
-        double recover_since_ms = -1.0; // standing since (used after an alert)
+        double recover_ms       = 0.0;  // summed unbroken standing time (used after an alert)
 
         bool overlapping        = false; // IoU with another visible track above overlap_iou
         bool standing_logged    = false;

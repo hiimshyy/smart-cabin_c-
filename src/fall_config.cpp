@@ -82,6 +82,10 @@ bool validate_fall_config(const FallConfig& c, std::string& error) {
         error = "require low_hold_s >= 0, low_gap_s >= 0, evidence_max_age_ms > 0, min_real_ratio in (0, 1]";
         return false;
     }
+    if (!(c.recover_max_gap_ms > 0.0) || c.recover_max_gap_ms > 5000.0) {
+        error = "recover_max_gap_ms must be in (0, 5000]";
+        return false;
+    }
     if (!(c.recover_hold_s > 0.0) || !(c.end_missing_s > 0.0) || !(c.lost_hold_s >= 0.0) ||
         c.handoff_ms < 0.0 || c.handoff_radius < 0.0) {
         error = "recover_hold_s and end_missing_s must be > 0; lost_hold_s, handoff_ms, handoff_radius >= 0";
@@ -140,6 +144,7 @@ bool load_fall_config(const std::string& path, FallConfig& out, std::string& err
         read_number(root, "min_real_ratio", c.min_real_ratio, error) &&
         read_bool(root, "log_post_trip_standing", c.log_post_trip_standing, error) &&
         read_number(root, "recover_hold_s", c.recover_hold_s, error) &&
+        read_number(root, "recover_max_gap_ms", c.recover_max_gap_ms, error) &&
         read_number(root, "end_missing_s", c.end_missing_s, error) &&
         read_number(root, "lost_hold_s", c.lost_hold_s, error) &&
         read_number(root, "handoff_ms", c.handoff_ms, error) &&

@@ -590,6 +590,84 @@ static void test_performance() {
     CHECK(us < 200.0, "update() stays far below one loop iteration");
 }
 
+// QA round 3: Start only when the NEWEST real sample is itself lying/sitting. A Mid/Unknown
+// sample at the decision point blocks it, whatever the older low samples say.
+static void test_start_needs_the_newest_sample_to_be_low() {
+    std::printf("test_start_needs_the_newest_sample_to_be_low\n");
+    // Unknown: the box is clipped by the bottom frame edge for 41800..42200.
+    {
+        Sim s(FallConfig{});
+        const ViewsFn person = [](int t) {
+            if (t >= 41800 && t < 42200) return one(1, LIE, 300.0, 539.0); // edge: posture unknown
+            return one(1, LIE);
+        };
+        s.drive(0, 12000, true, [](int) { return one(1, LIE); });
+        s.drive(12000, 60000, false, person);
+        CHECK(s.starts() == 1, "the alert still comes");
+        CHECK(s.ts_of(SosEventPhase::Start) >= 42200.0 && s.ts_of(SosEventPhase::Start) <= 42200.0,
+              "QA round 3: no Start while the newest real sample is Unknown (42.0 s); it comes with the next low sample");
+    }
+    // Mid: a stoop (ratio 0.8, between sitting and standing) after a standing baseline.
+    {
+        Sim s(FallConfig{});
+        const ViewsFn person = [](int t) {
+            if (t >= 41800 && t < 42200) return one(1, Pose{160.0, 0.5}); // Mid
+            return one(1, SIT);
+        };
+        s.drive(0, 6000, true, [](int) { return one(1, STAND); });
+        s.drive(6000, 12000, true, [](int) { return one(1, SIT); });
+        s.drive(12000, 60000, false, person);
+        CHECK(s.starts() == 1 && within(s.ts_of(SosEventPhase::Start), 42200.0, 42200.0),
+              "QA round 3: no Start while the newest real sample is Mid either");
+    }
+    // The newest sample stays Unknown: nothing is reported for as long as that lasts.
+    {
+        Sim s(FallConfig{});
+        s.drive(0, 12000, true, [](int) { return one(1, LIE); });
+        s.drive(12000, 41800, false, [](int) { return one(1, LIE); });
+        s.drive(41800, 46000, false, [](int) { return one(1, LIE, 300.0, 539.0); });
+        CHECK(s.starts() == 0, "a person who is only seen as Unknown is not reported");
+    }
+}
+
+// QA round 3: time without frames is not recovery time.
+static void test_recovery_does_not_count_missing_frames() {
+    std::printf("test_recovery_does_not_count_missing_frames\n");
+    const ViewsFn lie = [](int) { return one(1, LIE); };
+    {
+        Sim s(FallConfig{});
+        s.drive(0, 12000, true, lie);
+        s.drive(12000, 50000, false, lie);
+        CHECK(s.starts() == 1, "precondition: alert open");
+        const Views standing = one(1, STAND);
+        s.tick(50000, false, &standing);
+        s.idle(50100, 51600, false);                                      // 1.6 s without frames
+        s.drive(51600, 52200, false, [](int) { return one(1, STAND); }); // standing again
+        CHECK(s.ends() == 0,
+              "QA round 3: 1.6 s of no frames between two standing samples are not counted (0.6 s observed)");
+        s.drive(52200, 53800, false, [](int) { return one(1, STAND); });
+        CHECK(s.ends() == 1 && within(s.ts_of(SosEventPhase::End), 53600.0, 53600.0),
+              "it ends once 2 s of standing have really been observed after the outage");
+    }
+    {
+        // Samples 0.5 s apart (the slowest cadence while occupied) still add up.
+        Sim s(FallConfig{});
+        s.drive(0, 12000, true, lie);
+        s.drive(12000, 50000, false, lie);
+        s.drive(50000, 53000, false, [](int) { return one(1, STAND); }, 500);
+        CHECK(s.ends() == 1 && within(s.ts_of(SosEventPhase::End), 52000.0, 52000.0),
+              "control: standing samples 0.5 s apart end it after 2 s");
+    }
+    {
+        // Missing frames between samples 0.9 s apart (> recover_max_gap_ms 0.6 s): never adds up.
+        Sim s(FallConfig{});
+        s.drive(0, 12000, true, lie);
+        s.drive(12000, 50000, false, lie);
+        s.drive(50000, 60000, false, [](int) { return one(1, STAND); }, 900);
+        CHECK(s.ends() == 0, "samples 0.9 s apart never accumulate recovery time");
+    }
+}
+
 // QA re-review P1: onboard time must not include the time the cabin was standing still.
 static void test_onboard_time_excludes_stopped_time() {
     std::printf("test_onboard_time_excludes_stopped_time\n");
@@ -693,6 +771,8 @@ int main() {
     test_event_end_reasons();
     test_onboard_time_excludes_stopped_time();
     test_recovery_needs_unbroken_standing();
+    test_start_needs_the_newest_sample_to_be_low();
+    test_recovery_does_not_count_missing_frames();
     test_next_trip_alerts_again();
     test_alert_survives_id_change();
     test_disabled();
