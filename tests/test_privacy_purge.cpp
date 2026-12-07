@@ -1040,6 +1040,48 @@ static void test_identity_mismatch_is_refused() {
         CHECK(crashy.purge_resident(ref, NOW, second) && second.ok,
               "the same id + ext-id resume from the journal row");
     }
+    {
+        // QA round 4: the journal row (id, OLD) is exact, but a resident row with the same id and
+        // another ext-id now exists. The exact journalled pair must still resume, and the other
+        // resident must not be touched.
+        const std::int64_t d = env.add_resident("IDOLD", "TEST_NAME_D");
+        PrivacyPurger      crashy(env.paths, RetentionConfig{});
+        crashy.fail_after_step = 1; // the resident row is gone, the journal says step 1
+        ResidentRef ref;
+        ref.id     = d;
+        ref.ext_id = "IDOLD";
+        PurgeReport first;
+        CHECK(!crashy.purge_resident(ref, NOW, first), "setup: the purge stops after step 1");
+        exec(env.res, "INSERT INTO residents (id, name, apartment, active, ext_id) VALUES (" +
+                          std::to_string(d) + ", 'TEST_NAME_NEW', 'TEST_APT_NEW', 1, 'IDNEW');");
+        crashy.fail_after_step = -1;
+        PurgeReport second;
+        CHECK(crashy.purge_resident(ref, NOW, second) && second.ok,
+              "QA round 4: the exact journal pair resumes although another resident now has this id");
+        CHECK(scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(d) +
+                                  " AND ext_id='IDNEW'") == 1,
+              "and that other resident is untouched");
+        // Asking for the other pair is checked against the residents table as before.
+        PurgeReport third;
+        ResidentRef other;
+        other.id     = d;
+        other.ext_id = "IDWRONG";
+        CHECK(!crashy.purge_resident(other, NOW, third), "a pair that is exact nowhere is still refused");
+    }
+    {
+        // A journal that has not removed the resident row yet must not take another resident with it.
+        const std::int64_t e = env.add_resident("IDE", "TEST_NAME_E");
+        exec(env.res, "INSERT INTO pending_purges (resident_id, ext_id, step, requested_at_ms) VALUES (" +
+                          std::to_string(e) + ", 'IDE_OLD', 0, 1);");
+        PrivacyPurger purger2(env.paths, RetentionConfig{});
+        PurgeReport   report;
+        ResidentRef   ref;
+        ref.id     = e;
+        ref.ext_id = "IDE_OLD";
+        CHECK(!purger2.purge_resident(ref, NOW, report) &&
+                  scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(e)) == 1,
+              "a step-0 journal never deletes a different resident that carries the id");
+    }
 }
 
 // QA re-review P1: embeddings go in batches too (the FK cascade would take them in one go).

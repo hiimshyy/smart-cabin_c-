@@ -727,42 +727,43 @@ bool PrivacyPurger::purge_resident(const ResidentRef& ref, std::int64_t now_ms,
     if (!res.open(paths_.resident_db, error)) return fail(report, "residents.db", error);
     if (!ensure_journal(res, error)) return fail(report, "journal", error);
 
-    // Both identifiers given: they must name the SAME resident, and that resident (or its
-    // interrupted-purge journal row) must exist. A pair that matches nothing is refused too:
-    // trusting the numeric id alone would purge whatever orphan data carries it. All refusals
-    // happen before the journal is written or a single row is deleted.
+    // Both identifiers given: the PAIR must be exact in the residents table OR in the journal of an
+    // interrupted purge (either one is enough: a purge that was journalled must stay resumable
+    // even if something else now carries the same id). A pair that is exact in neither is refused,
+    // whether it names two different residents or none at all: trusting the numeric id alone
+    // would purge whatever orphan data carries it. Refusals happen before the journal is written
+    // or a single row is deleted.
     if (ref.id > 0 && !ref.ext_id.empty()) {
-        bool confirmed = false;
-        std::int64_t by_ext = 0;
-        const bool   have_by_ext =
-            scalar_int(res, "SELECT id FROM residents WHERE ext_id=?1;", bind_text(ref.ext_id), by_ext) ||
-            scalar_int(res, "SELECT resident_id FROM pending_purges WHERE ext_id=?1;",
-                       bind_text(ref.ext_id), by_ext);
-        if (have_by_ext && by_ext != ref.id) {
-            return fail(report, "identity check",
-                        "resident id and ext-id refer to different residents; nothing was deleted");
-        }
-        for (const char* sql : {"SELECT ext_id FROM residents WHERE id=?1;",
-                                "SELECT ext_id FROM pending_purges WHERE resident_id=?1;"}) {
+        const auto exact_row = [&](const char* sql, std::int64_t* step_out) {
             Stmt st;
-            if (!st.prepare(res.get(), sql)) continue;
+            if (!st.prepare(res.get(), sql)) return false;
             sqlite3_bind_int64(st.get(), 1, ref.id);
-            if (sqlite3_step(st.get()) != SQLITE_ROW) continue;
-            const unsigned char* v = sqlite3_column_text(st.get(), 0);
-            const std::string    stored = v ? reinterpret_cast<const char*>(v) : "";
-            if (stored != ref.ext_id) {
-                return fail(report, "identity check",
-                            "resident id and ext-id refer to different residents; nothing was deleted");
-            }
-            confirmed = true;
-            break;
-        }
-        if (!confirmed) {
+            sqlite3_bind_text(st.get(), 2, ref.ext_id.c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(st.get()) != SQLITE_ROW) return false;
+            if (step_out) *step_out = sqlite3_column_int64(st.get(), 0);
+            return true;
+        };
+        std::int64_t pending_step = 0;
+        const bool   exact_resident =
+            exact_row("SELECT id FROM residents WHERE id=?1 AND ext_id=?2;", nullptr);
+        const bool exact_pending = exact_row(
+            "SELECT step FROM pending_purges WHERE resident_id=?1 AND ext_id=?2;", &pending_step);
+        if (!exact_resident && !exact_pending) {
             return fail(report, "identity check",
-                        "no resident (or pending purge) matches this id and ext-id; nothing was deleted");
+                        "resident id and ext-id refer to different residents, or to none; nothing "
+                        "was deleted");
+        }
+        if (!exact_resident && exact_pending && pending_step < 1) {
+            // The journal matches but the resident row has not been removed yet, and the row that
+            // carries this id has another ext-id: step 1 would delete THAT resident.
+            std::int64_t other = 0;
+            if (scalar_int(res, "SELECT id FROM residents WHERE id=?1;", bind_int64(ref.id), other)) {
+                return fail(report, "identity check",
+                            "the journalled purge would delete a different resident with this id; "
+                            "nothing was deleted");
+            }
         }
     }
-
     std::int64_t id  = ref.id;
     std::string  ext = ref.ext_id;
     if (id <= 0 && !ext.empty()) {
