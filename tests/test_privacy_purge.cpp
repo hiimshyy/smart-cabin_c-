@@ -993,6 +993,27 @@ static void test_identity_mismatch_is_refused() {
         CHECK(untouched(), "the resident that owns the ext-id survives");
     }
     {
+        // QA round 3: neither identifier exists. Orphan data that still carries the number (a
+        // late trip, a portrait directory, a people_labels row) must NOT be purged on the
+        // strength of the id alone.
+        const std::int64_t ghost = 987654;
+        env.add_trip("orphan_trip", 0, std::to_string(ghost), "NULL", true, false);
+        const fs::path portrait_dir = fs::path(env.paths.cabin_faces_dir) / std::to_string(ghost);
+        fs::create_directories(portrait_dir);
+        std::ofstream(portrait_dir / "p.png") << "x";
+        PurgeReport report;
+        ResidentRef ref;
+        ref.id     = ghost;
+        ref.ext_id = "NO_SUCH_EXT";
+        CHECK(!purger.purge_resident(ref, NOW, report) && !report.ok &&
+                  report.error.find("nothing was deleted") != std::string::npos,
+              "QA round 3: id and ext-id that match no resident are refused");
+        CHECK(scalar(env.traf, "SELECT COUNT(*) FROM passenger_trips WHERE trip_key='orphan_trip' AND "
+                               "resident_id=" + std::to_string(ghost) + " AND face_embedding IS NOT NULL") == 1 &&
+                  fs::exists(portrait_dir / "p.png") && untouched(),
+              "QA round 3: the orphan trip, its embedding and the portrait directory are untouched, no journal row");
+    }
+    {
         PurgeReport report;
         ResidentRef ref;
         ref.id     = a;
@@ -1002,6 +1023,22 @@ static void test_identity_mismatch_is_refused() {
                   scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(b)) == 1 &&
                   scalar(env.res, "SELECT COUNT(*) FROM embeddings WHERE resident_id=" + std::to_string(b)) == 1,
               "only A is gone, B is intact");
+    }
+    {
+        // A purge interrupted after the resident row went: asking again with the same id AND
+        // ext-id still works, because the journal row confirms the pair.
+        const std::int64_t c = env.add_resident("IDC", "TEST_NAME_C");
+        PrivacyPurger      crashy(env.paths, RetentionConfig{});
+        crashy.fail_after_step = 1;
+        ResidentRef ref;
+        ref.id     = c;
+        ref.ext_id = "IDC";
+        PurgeReport first;
+        CHECK(!crashy.purge_resident(ref, NOW, first), "setup: the purge stops after step 1");
+        crashy.fail_after_step = -1;
+        PurgeReport second;
+        CHECK(crashy.purge_resident(ref, NOW, second) && second.ok,
+              "the same id + ext-id resume from the journal row");
     }
 }
 

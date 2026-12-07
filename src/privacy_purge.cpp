@@ -727,9 +727,12 @@ bool PrivacyPurger::purge_resident(const ResidentRef& ref, std::int64_t now_ms,
     if (!res.open(paths_.resident_db, error)) return fail(report, "residents.db", error);
     if (!ensure_journal(res, error)) return fail(report, "journal", error);
 
-    // Both identifiers given: they must name the same resident. Anything else is refused before
-    // the journal is written or a single row is deleted.
+    // Both identifiers given: they must name the SAME resident, and that resident (or its
+    // interrupted-purge journal row) must exist. A pair that matches nothing is refused too:
+    // trusting the numeric id alone would purge whatever orphan data carries it. All refusals
+    // happen before the journal is written or a single row is deleted.
     if (ref.id > 0 && !ref.ext_id.empty()) {
+        bool confirmed = false;
         std::int64_t by_ext = 0;
         const bool   have_by_ext =
             scalar_int(res, "SELECT id FROM residents WHERE ext_id=?1;", bind_text(ref.ext_id), by_ext) ||
@@ -751,7 +754,12 @@ bool PrivacyPurger::purge_resident(const ResidentRef& ref, std::int64_t now_ms,
                 return fail(report, "identity check",
                             "resident id and ext-id refer to different residents; nothing was deleted");
             }
+            confirmed = true;
             break;
+        }
+        if (!confirmed) {
+            return fail(report, "identity check",
+                        "no resident (or pending purge) matches this id and ext-id; nothing was deleted");
         }
     }
 
