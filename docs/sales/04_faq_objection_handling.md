@@ -171,8 +171,8 @@ theo ngày, giữ 14 ngày (mặc định). `[CẦN ĐIỀN: kênh giám sát t�
 
 **30. Hệ thống có lưu ảnh khuôn mặt không?**
 Có, với cư dân đã đăng ký: trên thiết bị lưu **ảnh đăng ký** và **ảnh chân dung tự chụp trong cabin**
-(ảnh PNG cắt quanh khuôn mặt khi hệ thống tự bổ sung mẫu từ camera cabin để cải thiện nhận diện, lưu
-tại `db/resident_cabin_faces/<id>/`), cùng với các mẫu đặc trưng khuôn mặt dạng vector số dùng để so khớp.
+(ảnh cắt quanh khuôn mặt khi hệ thống tự bổ sung mẫu từ camera cabin để cải thiện nhận diện), cùng với
+các mẫu đặc trưng khuôn mặt dạng vector số dùng để so khớp.
 
 Với mọi người trong cabin, kể cả người chưa đăng ký:
 
@@ -208,8 +208,8 @@ trong từng hợp đồng: `[CẦN ĐIỀN]`. Trước khi vận hành, đơn v
 1. Niêm yết thông báo tại thang máy: mục đích thu thập, phạm vi xử lý, đầu mối liên hệ.
 2. Có căn cứ xử lý cho từng cư dân đăng ký (ví dụ văn bản đồng ý). `[CẦN ĐIỀN: mẫu văn bản đồng ý — cần thảo luận với bộ phận pháp chế DAT Group]`
    Văn bản đồng ý về sử dụng hình ảnh mà cư dân ký khi vào ở cần nêu đủ các mục đích: chọn tầng tự
-   động, thống kê lưu lượng, ảnh cảnh báo chó/mèo dùng cho gỡ lỗi nội bộ và R&D của DAT Group, video sự
-   kiện (nếu bật). Thông báo niêm yết ở mục 1 cũng cần nêu các mục đích này cho khách đến tòa nhà.
+   động, tự bổ sung mẫu đặc trưng và lưu ảnh chân dung chụp trong cabin để cải thiện nhận diện, thống kê
+   lưu lượng, ảnh cảnh báo chó/mèo dùng cho gỡ lỗi nội bộ và R&D của DAT Group, video sự kiện (nếu bật). Thông báo niêm yết ở mục 1 cũng cần nêu các mục đích này cho khách đến tòa nhà.
    Soạn và thu văn bản đồng ý là trách nhiệm của đơn vị vận hành tòa nhà.
 3. Xác định thời hạn lưu và quy trình xóa khi có yêu cầu.
 4. Kiểm soát người được truy cập thiết bị và dữ liệu.
@@ -231,8 +231,8 @@ lai được xóa bằng công cụ quản trị trên thiết bị.
 
 Thao tác xóa cư dân hiện **chưa** xóa các dữ liệu sau:
 
-- Thư mục ảnh chân dung tự chụp trong cabin (`db/resident_cabin_faces/<id>/`): vẫn còn trên thiết bị
-  sau khi xóa cư dân (cần xóa thủ công trên thiết bị nếu có yêu cầu).
+- Thư mục ảnh chân dung tự chụp trong cabin: vẫn còn trên thiết bị sau khi xóa cư dân (cần xóa thủ
+  công trên thiết bị nếu có yêu cầu).
 - Lịch sử chuyến đi gắn mã cư dân (tầng vào, tầng ra, thời gian) trong dữ liệu lưu lượng: giữ đến khi
   hết thời hạn lưu lượng (mặc định 730 ngày).
 - Nhật ký nhận diện (thời gian, cabin, điểm tương đồng): các dòng vẫn còn nhưng không còn liên kết với
@@ -251,7 +251,7 @@ Thao tác xóa cư dân hiện **chưa** xóa các dữ liệu sau:
 | Mẫu khuôn mặt khách vãng lai (nếu bật) | 90 ngày từ lần thấy cuối; sau đó chỉ còn mã số ẩn danh |
 | Ảnh khuôn mặt theo chuyến (nếu bật) | 30 ngày, tối đa 5 GB |
 | Nhật ký hệ thống | 14 ngày |
-| Dữ liệu cư dân đã đăng ký | Đến khi bị xóa thủ công; riêng ảnh chân dung tự chụp trong cabin (`db/resident_cabin_faces/<id>/`) chưa tự động xóa kể cả khi xóa cư dân |
+| Dữ liệu cư dân đã đăng ký | Đến khi bị xóa thủ công; riêng ảnh chân dung tự chụp trong cabin chưa tự động xóa kể cả khi xóa cư dân |
 | Nhật ký nhận diện cư dân | Phiên bản hiện tại chưa có xóa tự động; giữ đến khi xóa thủ công. `[CẦN ĐIỀN: chính sách và cách xóa định kỳ]` |
 | Ảnh cảnh báo chó/mèo (nguyên khung hình) | 30 ngày (cài đặt được tùy theo mục đích sử dụng) |
 | Video sự kiện (nếu bật) | 30 ngày (cài đặt được tùy theo mục đích sử dụng) |

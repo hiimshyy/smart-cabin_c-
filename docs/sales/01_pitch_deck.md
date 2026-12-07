@@ -134,7 +134,7 @@ Phiên bản hiện tại xuất dữ liệu qua công cụ trên thiết bị, 
 
 **Ghi chú người thuyết trình:** Cảnh báo động vật hiện chỉ ghi trên thiết bị, chưa đẩy ra ứng dụng
 hay hệ thống ngoài. Ảnh cảnh báo là nguyên khung hình camera nên có thể có hình người trong cabin; ảnh
-chỉ dùng cho gỡ lỗi nội bộ và R&D của DAT Group và chưa có xóa tự động. Bộ đếm người chưa qua thử nghiệm tải nhiều người và thử nghiệm dài hạn; không hứa
+chỉ dùng cho gỡ lỗi nội bộ và R&D của DAT Group với thời hạn lưu mặc định 30 ngày (cấu hình được theo mục đích sử dụng). Bộ đếm người chưa qua thử nghiệm tải nhiều người và thử nghiệm dài hạn; không hứa
 độ chính xác. Số đếm phụ thuộc góc camera: nếu camera không thấy hết cửa hoặc nhiều người chồng lên
 nhau thì số đếm có thể lệch.
 
@@ -167,14 +167,17 @@ gồm YOLOv5s trung vị ~36,2 ms (P95: 64,7 ms), SCRFD ~10,7 ms (P95: 13,8 ms),
 **Nội dung trên slide**
 
 - Xử lý AI hoàn toàn trên thiết bị trong tòa nhà; không gửi video lên cloud.
-- Lưu đặc trưng khuôn mặt dạng vector số để so khớp.
+- Dữ liệu cư dân lưu trên thiết bị gồm ảnh đăng ký, ảnh chân dung tự chụp trong cabin (khi hệ thống tự
+  bổ sung mẫu từ camera cabin), mẫu đặc trưng khuôn mặt dạng vector số 512 chiều và nhật ký nhận diện
+  (chỉ ghi mã cư dân).
 - Nhật ký hệ thống chỉ ghi mã số, không ghi tên, căn hộ, vector hay ảnh.
 - Nhận diện lại khách vãng lai và lưu ảnh khuôn mặt khách là **tính năng tùy chọn**, bật hay tắt
   theo từng công trình; chỉ bật sau khi hoàn tất thủ tục pháp lý.
 - Dữ liệu lưu lượng, mẫu khuôn mặt khách vãng lai, ảnh khuôn mặt theo chuyến, ảnh cảnh báo chó/mèo,
   video sự kiện (nếu bật) và nhật ký hệ thống có thời hạn lưu cấu hình được (mặc định 30 ngày cho ảnh
   theo chuyến, ảnh cảnh báo chó/mèo và video sự kiện).
-- Dữ liệu cư dân và nhật ký nhận diện cư dân được giữ đến khi xóa thủ công.
+- Dữ liệu cư dân và nhật ký nhận diện cư dân được giữ đến khi xóa thủ công; riêng ảnh chân dung tự chụp
+  trong cabin chưa tự động xóa theo thao tác xóa cư dân trên web.
 - Hỗ trợ đơn vị vận hành đáp ứng Luật Bảo vệ dữ liệu cá nhân số 91/2025/QH15.
 
 **Hình ảnh gợi ý:** biểu tượng khiên/ổ khóa, sơ đồ "dữ liệu ở lại tòa nhà".
@@ -197,8 +200,7 @@ Chi tiết trong tài liệu FAQ. Không cam kết thay khách hàng về tuân 
 - Người mới được nhận diện ngay sau khi đăng ký, không cần khởi động lại (hệ thống kiểm tra thay đổi mỗi 1 giây).
 - Xóa cư dân trên web thì hồ sơ, thư mục ảnh đăng ký và các mẫu đặc trưng của cư dân đó trong cơ sở
   dữ liệu nhận diện trên thiết bị bị xóa (hệ thống ngừng nhận diện người này); riêng ảnh chân dung
-  tự chụp trong cabin (`db/resident_cabin_faces/<id>/`) và dữ liệu lịch sử đã thu thập trước đó
-  không tự động bị xóa theo.
+  tự chụp trong cabin và dữ liệu lịch sử đã thu thập trước đó không tự động bị xóa theo.
 - Camera của từng cabin chọn trong phần cấu hình camera trên web; ngưỡng nhận diện là tham số cài đặt
   trên từng thiết bị.
 

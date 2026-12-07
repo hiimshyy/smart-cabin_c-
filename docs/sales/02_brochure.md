@@ -67,11 +67,14 @@ Chi tiết xem tài liệu **Thông số kỹ thuật (Datasheet)**.
 
 ### Quyền riêng tư
 
-- Lưu đặc trưng khuôn mặt dạng vector số; nhật ký hệ thống chỉ ghi mã số, không ghi tên hay ảnh.
+- Dữ liệu cư dân lưu trên thiết bị gồm ảnh đăng ký, ảnh chân dung tự chụp trong cabin (khi hệ thống tự
+  bổ sung mẫu từ camera cabin) và mẫu đặc trưng khuôn mặt dạng vector số; nhật ký hệ thống chỉ ghi
+  mã số, không ghi tên hay ảnh.
 - Nhận diện lại khách vãng lai và lưu ảnh khuôn mặt khách: tùy chọn, bật hay tắt theo từng công trình.
 - Dữ liệu lưu lượng, dữ liệu khách vãng lai, ảnh theo chuyến, ảnh cảnh báo chó/mèo, video sự kiện
   (nếu bật) và nhật ký hệ thống: thời hạn lưu cấu hình được (mặc định 30 ngày cho ảnh theo chuyến,
-  ảnh cảnh báo và video sự kiện). Dữ liệu cư dân và nhật ký nhận diện: giữ đến khi xóa thủ công.
+  ảnh cảnh báo và video sự kiện). Dữ liệu cư dân, ảnh chân dung tự chụp trong cabin và nhật ký nhận
+  diện: giữ đến khi xóa thủ công.
 - Ảnh cảnh báo chó/mèo là nguyên khung hình camera, lưu trên thiết bị, chỉ dùng cho gỡ lỗi nội bộ và
   R&D của DAT Group.
 - Hỗ trợ đơn vị vận hành thực hiện nghĩa vụ theo Luật Bảo vệ dữ liệu cá nhân số 91/2025/QH15.

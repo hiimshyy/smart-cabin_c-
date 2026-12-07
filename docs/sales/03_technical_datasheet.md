@@ -202,7 +202,7 @@ kiểm chứng tại công trình. Không dùng số đếm này cho cam kết v
 | Thông tin cư dân | Mã cư dân, họ tên, tầng chính, tầng phụ, vai trò, tên chào, căn hộ, ngôn ngữ |
 | Hiệu lực sau đăng ký | Không cần khởi động lại; thiết bị kiểm tra thay đổi mỗi 1 s (cấu hình được) |
 | Tính toàn vẹn | Ghi đăng ký theo giao dịch nguyên tử: không có trạng thái "đăng ký dở dang" |
-| Xóa cư dân | Xóa hồ sơ cư dân, thư mục ảnh đăng ký và toàn bộ mẫu đặc trưng trong cơ sở dữ liệu; không tự động xóa thư mục ảnh chân dung tự chụp trong cabin (`db/resident_cabin_faces/<id>/`) và dữ liệu lịch sử đã thu thập trước đó |
+| Xóa cư dân | Xóa hồ sơ cư dân, thư mục ảnh đăng ký và toàn bộ mẫu đặc trưng trong cơ sở dữ liệu; không tự động xóa thư mục ảnh chân dung tự chụp trong cabin và dữ liệu lịch sử đã thu thập trước đó |
 | Khách vãng lai | Tùy chọn nhận diện lại qua nhiều chuyến (bật/tắt theo từng công trình); quản trị viên xem, gộp, xóa hoặc chuyển thành cư dân |
 | Camera của cabin | Chọn trong phần cấu hình camera trên web; có hiệu lực sau khi khởi động lại dịch vụ |
 | Ngưỡng nhận diện | Tham số cài đặt trên từng thiết bị; có hiệu lực sau khi khởi động lại dịch vụ |
@@ -215,7 +215,7 @@ kiểm chứng tại công trình. Không dùng số đếm này cho cam kết v
 | Hạng mục | Thông số |
 |---|---|
 | Nơi xử lý AI | Trên thiết bị, không gửi video lên cloud |
-| Dữ liệu cư dân lưu trên thiết bị | Hồ sơ cư dân, ảnh đăng ký, ảnh chân dung tự chụp trong cabin (PNG lưu tại `db/resident_cabin_faces/<id>/` khi hệ thống tự bổ sung mẫu từ camera cabin), mẫu đặc trưng 512 chiều (từ ảnh đăng ký và mẫu tự học trong cabin), nhật ký nhận diện (mã cư dân, điểm tương đồng, thời gian) |
+| Dữ liệu cư dân lưu trên thiết bị | Hồ sơ cư dân, ảnh đăng ký, ảnh chân dung tự chụp trong cabin (lưu khi hệ thống tự bổ sung mẫu từ camera cabin), mẫu đặc trưng 512 chiều (từ ảnh đăng ký và mẫu tự học trong cabin), nhật ký nhận diện (mã cư dân, điểm tương đồng, thời gian) |
 | Hồ sơ cư dân trên nền tảng quản trị (IoT Core) | Vị trí lưu trữ: `[CẦN ĐIỀN]` |
 | Nội dung nhật ký hệ thống | Chỉ mã số (mã cư dân, mã khách, mã chuyến, tầng); không có tên, tên chào, căn hộ, vector, đường dẫn ảnh |
 | Thông tin đăng nhập camera | Được ẩn trong nhật ký |
@@ -260,7 +260,7 @@ kiểm chứng tại công trình. Không dùng số đếm này cho cam kết v
   camera không thấy hết cửa hoặc người chồng lấn.
 - API quản trị trên thiết bị chưa có xác thực và chưa mã hóa kết nối.
 - Kết nối thiết bị ↔ IoT Core chưa mã hóa và chưa xác thực.
-- Nhật ký nhận diện cư dân và thư mục ảnh chân dung tự chụp trong cabin (`db/resident_cabin_faces/<id>/`) chưa có xóa tự động (kể cả khi xóa cư dân trên web).
+- Nhật ký nhận diện cư dân và thư mục ảnh chân dung tự chụp trong cabin chưa có xóa tự động (kể cả khi xóa cư dân trên web).
 - NPU một lõi dùng chung: khi đang đăng ký khuôn mặt, tốc độ xử lý có thể chững lại trong thời gian ngắn.
 
 ---
