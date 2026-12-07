@@ -1138,6 +1138,102 @@ static void test_retention_pass_can_be_cancelled() {
           "the same pass completes once it is not cancelled");
 }
 
+// QA round 6: a journal that names another resident, or none, is never acted on by ANY path that
+// works by numeric id: resume, the inactive-resident scan (same pass and later passes) or an
+// operator asking by number.
+static void test_conflicted_journal_blocks_every_numeric_path() {
+    std::printf("test_conflicted_journal_blocks_every_numeric_path\n");
+    Env env("conflict_paths");
+    PrivacyPurger purger(env.paths, RetentionConfig{}); // inactive_resident_days = 30
+    {   // create the journal table the way the app does
+        PurgeReport r;
+        purger.resume_pending(NOW, r);
+    }
+    const char* kOld = "2020-01-01 00:00:00"; // long past the 30-day inactivity limit
+    // id 7 is IDNEW now: inactive and old enough for the inactive scan, with an embedding and an
+    // event. The journal still says (7, IDOLD), step 0.
+    exec(env.res, std::string("INSERT INTO residents (id, name, apartment, active, ext_id, updated_at) VALUES "
+                              "(7, 'TEST_NAME_NEW', 'APT_NEW', 0, 'IDNEW', '") + kOld + "');"
+                  "INSERT INTO embeddings (resident_id, vector) VALUES (7, x'00000000');"
+                  "INSERT INTO match_events (ts, cabin_id, resident_id, action) VALUES ('2026-12-07 10:00:00', 1, 7, 'matched');"
+                  "INSERT INTO pending_purges (resident_id, ext_id, step, requested_at_ms) VALUES (7, 'IDOLD', 0, 1);");
+    // A control: an inactive resident with no journal at all must still be purged by the same pass.
+    const std::int64_t ctl = env.add_resident("IDCTL", "TEST_NAME_CTL", /*active=*/0, kOld);
+
+    const auto new_resident_intact = [&] {
+        return scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=7 AND ext_id='IDNEW'") == 1 &&
+               scalar(env.res, "SELECT COUNT(*) FROM embeddings WHERE resident_id=7") == 1 &&
+               scalar(env.res, "SELECT COUNT(*) FROM match_events WHERE resident_id=7") == 1 &&
+               scalar(env.res, "SELECT COUNT(*) FROM pending_purges WHERE resident_id=7") == 1;
+    };
+    for (int pass = 1; pass <= 2; ++pass) {
+        PurgeReport report;
+        CHECK(purger.run_retention(NOW + pass * 1000, report) && report.ok,
+              "the retention pass completes (a skipped journal is not a failure)");
+        CHECK(new_resident_intact(),
+              pass == 1 ? "QA round 6: pass 1: IDNEW is NOT purged by the inactive scan after the journal was skipped"
+                        : "QA round 6: pass 2: still intact, and the journal still waits");
+        CHECK(report.store("J.conflicted_journals").files >= 1 && report.store("J.skipped_inactive").files >= 1,
+              "the conflict is counted twice over: skipped by resume and by the inactive scan");
+    }
+    CHECK(scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(ctl)) == 0,
+          "control: the inactive resident without a journal was purged in the same pass");
+    {   // an operator asking by number, or by the new ext-id, does not get through either
+        PurgeReport r1, r2, r3;
+        ResidentRef by_id;
+        by_id.id = 7;
+        ResidentRef by_ext;
+        by_ext.ext_id = "IDNEW";
+        ResidentRef pair;
+        pair.id     = 7;
+        pair.ext_id = "IDNEW";
+        CHECK(!purger.purge_resident(by_id, NOW, r1) && !purger.purge_resident(by_ext, NOW, r2) &&
+                  !purger.purge_resident(pair, NOW, r3),
+              "QA round 6: purge by number, by ext-id and by the new resident's own pair are all refused");
+        CHECK(new_resident_intact(), "and IDNEW is still intact");
+    }
+
+    // A journal WITHOUT an ext-id is unverified: nothing resumes it by itself, nothing is scanned
+    // into it, an operator names the id by hand.
+    const std::int64_t y = env.add_resident("IDY", "TEST_NAME_Y", /*active=*/0, kOld);
+    exec(env.res, "INSERT INTO pending_purges (resident_id, ext_id, step, requested_at_ms) VALUES (" +
+                      std::to_string(y) + ", NULL, 0, 1);");
+    {
+        PurgeReport report;
+        CHECK(purger.run_retention(NOW + 5000, report) && report.ok &&
+                  scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(y)) == 1 &&
+                  scalar(env.res, "SELECT COUNT(*) FROM pending_purges WHERE resident_id=" + std::to_string(y)) == 1,
+              "QA round 6: a journal without an ext-id is not resumed and its resident is not scanned away");
+        CHECK(report.store("J.unverified_journals").files >= 1, "it is counted as unverified");
+        PurgeReport manual;
+        ResidentRef ref;
+        ref.id = y;
+        CHECK(purger.purge_resident(ref, NOW + 6000, manual) && manual.ok &&
+                  scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(y)) == 0 &&
+                  scalar(env.res, "SELECT COUNT(*) FROM pending_purges WHERE resident_id=" + std::to_string(y)) == 0,
+              "an operator naming the id by hand finishes it");
+    }
+}
+
+// QA round 6: a database error while checking the identity fails closed.
+static void test_identity_check_error_fails_closed() {
+    std::printf("test_identity_check_error_fails_closed\n");
+    Env env("identity_error");
+    PrivacyPurger purger(env.paths, RetentionConfig{});
+    {
+        PurgeReport r;
+        purger.resume_pending(NOW, r);
+    }
+    exec(env.res, "INSERT INTO pending_purges (resident_id, ext_id, step, requested_at_ms) VALUES (11, 'IDQ', 0, 1);");
+    exec(env.res, "PRAGMA foreign_keys=OFF;");
+    exec(env.res, "DROP TABLE residents;"); // the identity query can no longer be answered
+    PurgeReport report;
+    CHECK(!purger.resume_pending(NOW, report) && !report.ok,
+          "QA round 6: when the identity of a journal cannot be checked the resume fails");
+    CHECK(scalar(env.res, "SELECT COUNT(*) FROM pending_purges WHERE resident_id=11") == 1,
+          "and the journal is kept, nothing ran");
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: %s <traffic_schema.sql> <residents_schema.sql>\n", argv[0]);
@@ -1170,6 +1266,8 @@ int main(int argc, char** argv) {
     test_identity_mismatch_is_refused();
     test_embeddings_respect_batch_rows();
     test_retention_pass_can_be_cancelled();
+    test_conflicted_journal_blocks_every_numeric_path();
+    test_identity_check_error_fails_closed();
     std::printf("\n[test_privacy_purge] %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

@@ -556,12 +556,63 @@ PrivacyPurger::PrivacyPurger(PrivacyPaths paths, RetentionConfig cfg)
 
 namespace {
 
+// What the journal of an interrupted purge says about an id, compared with the residents table:
+//   None       no journal row for the id
+//   Verified   the journal names an ext-id and the id is either free or still that resident
+//   Unverified the journal has NO ext-id (older journal, or the resident had none): the numeric id
+//              alone cannot say whose purge it was, so nothing resumes it automatically
+//   Conflict   the id now belongs to a resident with a DIFFERENT ext-id than the journal
+//   Error      the question could not be answered (SQLite error): treated like Conflict
+// Every automatic path (resume, inactive scan) acts only on None/Verified; an operator resumes the
+// others by hand with the exact id + ext-id.
+enum class JournalState { None, Verified, Unverified, Conflict, Error };
+
+JournalState journal_state(Conn& res, std::int64_t id, std::string* journal_ext = nullptr) {
+    std::string ext;
+    {
+        Stmt st;
+        if (!st.prepare(res.get(), "SELECT ext_id FROM pending_purges WHERE resident_id=?1;")) {
+            return JournalState::Error;
+        }
+        sqlite3_bind_int64(st.get(), 1, id);
+        const int rc = sqlite3_step(st.get());
+        if (rc == SQLITE_DONE) return JournalState::None;
+        if (rc != SQLITE_ROW) return JournalState::Error;
+        const unsigned char* v = sqlite3_column_text(st.get(), 0);
+        if (v) ext = reinterpret_cast<const char*>(v);
+    }
+    if (journal_ext) *journal_ext = ext;
+    if (ext.empty()) return JournalState::Unverified;
+    Stmt st;
+    if (!st.prepare(res.get(), "SELECT ext_id FROM residents WHERE id=?1;")) return JournalState::Error;
+    sqlite3_bind_int64(st.get(), 1, id);
+    const int rc = sqlite3_step(st.get());
+    if (rc == SQLITE_DONE) return JournalState::Verified; // the resident row is already gone
+    if (rc != SQLITE_ROW) return JournalState::Error;
+    const unsigned char* v      = sqlite3_column_text(st.get(), 0);
+    const std::string    stored = v ? reinterpret_cast<const char*>(v) : "";
+    return stored == ext ? JournalState::Verified : JournalState::Conflict;
+}
+
 // Runs the steps after `done_step`, journaling each. Returns false on error or injected fault.
 // Every error path leaves the journal row in place so the purge can be resumed.
+// `ext` is the ext-id of the resident being purged ("" = unknown): while the resident row is still
+// there, it must keep carrying that ext-id, or the purge stops (somebody else now has the id).
 bool run_resident_steps(const PrivacyPaths& paths, const RetentionConfig& cfg, Conn& res,
-                        std::int64_t resident_id, int done_step, std::int64_t now_ms,
-                        int fail_after_step, PurgeReport& report) {
+                        std::int64_t resident_id, const std::string& ext, int done_step,
+                        std::int64_t now_ms, int fail_after_step, PurgeReport& report) {
     std::string error;
+    const auto  same_resident = [&]() { // true when the id is free or still `ext`
+        if (ext.empty()) return true;
+        Stmt st;
+        if (!st.prepare(res.get(), "SELECT ext_id FROM residents WHERE id=?1;")) return false;
+        sqlite3_bind_int64(st.get(), 1, resident_id);
+        const int rc = sqlite3_step(st.get());
+        if (rc == SQLITE_DONE) return true;
+        if (rc != SQLITE_ROW) return false;
+        const unsigned char* v = sqlite3_column_text(st.get(), 0);
+        return (v ? std::string(reinterpret_cast<const char*>(v)) : std::string()) == ext;
+    };
     const auto  mark = [&](int step) {
         Stmt st;
         if (!st.prepare(res.get(), "UPDATE pending_purges SET step=?1 WHERE resident_id=?2;")) {
@@ -603,6 +654,10 @@ bool run_resident_steps(const PrivacyPaths& paths, const RetentionConfig& cfg, C
             "DELETE FROM embeddings WHERE id IN (SELECT id FROM embeddings WHERE "
             "resident_id=?1 LIMIT " + std::to_string(cfg.batch_rows) + ");";
         while (true) {
+            if (!same_resident()) {
+                return fail(report, "identity check",
+                            "another resident now has this id; the purge stopped");
+            }
             if (!run_batched(res, events_sql, bind_int64(resident_id), cfg.batch_rows, events,
                              error)) {
                 return fail(report, "match_events purge", error);
@@ -622,6 +677,12 @@ bool run_resident_steps(const PrivacyPaths& paths, const RetentionConfig& cfg, C
                 return fail(report, "residents purge", sqlite3_errmsg(res.get()));
             }
             left += embeddings_left;
+            if (!same_resident()) { // checked inside the write transaction that deletes the row
+                std::string ignored;
+                res.exec("ROLLBACK;", ignored);
+                return fail(report, "identity check",
+                            "another resident now has this id; the purge stopped");
+            }
             if (left > 0) { // the app logged another event/embedding meanwhile: go round again
                 std::string ignored;
                 res.exec("COMMIT;", ignored);
@@ -753,6 +814,17 @@ bool PrivacyPurger::purge_resident(const ResidentRef& ref, std::int64_t now_ms,
                         "resident id and ext-id refer to different residents, or to none; nothing "
                         "was deleted");
         }
+        {   // A journal for this id that names ANOTHER ext-id (or none) is not this request's journal:
+            // INSERT OR IGNORE would keep it and the steps would run with ITS progress.
+            std::string journal_ext;
+            const JournalState js = journal_state(res, ref.id, &journal_ext);
+            if (js == JournalState::Error ||
+                (js != JournalState::None && journal_ext != ref.ext_id)) {
+                return fail(report, "identity check",
+                            "a pending purge for this id names a different (or no) ext-id; resume "
+                            "it with its own id + ext-id; nothing was deleted");
+            }
+        }
         if (!exact_resident && exact_pending && pending_step < 1) {
             // The journal matches but the resident row has not been removed yet, and the row that
             // carries this id has another ext-id: step 1 would delete THAT resident.
@@ -791,6 +863,17 @@ bool PrivacyPurger::purge_resident(const ResidentRef& ref, std::int64_t now_ms,
         LOG_INFO("privacy", "resident purge found nothing to delete");
         return true;
     }
+    if (!(ref.id > 0 && !ref.ext_id.empty())) {
+        // Asked by number only (or by ext-id, resolved to a number): if a journal for this id says
+        // the id now belongs to somebody else, or the query cannot tell, refuse. A journal with no
+        // ext-id is allowed here: an operator naming the id by hand is the only way to finish it.
+        const JournalState js = journal_state(res, id);
+        if (js == JournalState::Conflict || js == JournalState::Error) {
+            return fail(report, "identity check",
+                        "a pending purge for this id names a different resident; resume it with "
+                        "its exact id + ext-id; nothing was deleted");
+        }
+    }
 
     // The journal must be durable BEFORE anything is deleted: without it a crash after the
     // resident row is gone could never be resumed. A failure here aborts the whole purge.
@@ -818,7 +901,7 @@ bool PrivacyPurger::purge_resident(const ResidentRef& ref, std::int64_t now_ms,
         return fail(report, "journal", "journal row is not readable; nothing was deleted");
     }
 
-    const bool ok = run_resident_steps(paths_, cfg_, res, id, static_cast<int>(step), now_ms,
+    const bool ok = run_resident_steps(paths_, cfg_, res, id, ext, static_cast<int>(step), now_ms,
                                        fail_after_step, report);
     if (ok) {
         LOG_INFO("privacy", "resident purged id=%lld", (long long)id);
@@ -855,33 +938,30 @@ bool PrivacyPurger::resume_pending(std::int64_t now_ms, PurgeReport& report) {
     }
     bool all_ok = true;
     for (const Pending& entry : pending) {
-        // The journal names a resident by (id, ext-id). If the residents table now holds a
-        // DIFFERENT resident under that id, every step below (which is keyed by the numeric id
-        // alone) would erase that other person, so nothing is run: the journal stays for an
-        // operator, who can still resume it explicitly with the exact pair. This guard is the
-        // same one purge_resident applies to a pair that was asked for by hand, and it covers the
-        // automatic path of the retention worker (QA round 5).
-        if (!entry.ext.empty()) {
-            Stmt st;
-            if (st.prepare(res.get(), "SELECT ext_id FROM residents WHERE id=?1;")) {
-                sqlite3_bind_int64(st.get(), 1, entry.id);
-                if (sqlite3_step(st.get()) == SQLITE_ROW) {
-                    const unsigned char* v      = sqlite3_column_text(st.get(), 0);
-                    const std::string    stored = v ? reinterpret_cast<const char*>(v) : "";
-                    if (stored != entry.ext) {
-                        ++report.store("J.conflicted_journals").files;
-                        LOG_WARN("privacy",
-                                 "pending purge id=%lld step=%d NOT resumed: another resident now "
-                                 "has this id (resume by hand with the exact id + ext-id)",
-                                 (long long)entry.id, entry.step);
-                        continue;
-                    }
-                }
-            }
+        // Only a VERIFIED journal is resumed by itself: it names an ext-id, and the id is free or
+        // still that resident. A journal whose id now belongs to another resident (conflict), one
+        // without an ext-id (unverified) or one the database cannot answer about (error) runs
+        // nothing, because every step below is keyed by the numeric id alone and would erase
+        // whoever holds it now. The journal stays; an operator resumes it with the exact pair.
+        const JournalState js = journal_state(res, entry.id);
+        if (js == JournalState::Error) {
+            fail(report, "journal identity", sqlite3_errmsg(res.get()));
+            all_ok = false;
+            continue;
         }
-        LOG_WARN("privacy", "resuming interrupted resident purge id=%lld step=%d",
+        if (js == JournalState::Conflict || js == JournalState::Unverified) {
+            ++report.store(js == JournalState::Conflict ? "J.conflicted_journals"
+                                                        : "J.unverified_journals").files;
+            LOG_WARN("privacy",
+                     "pending purge id=%lld step=%d NOT resumed (%s); resume it by hand with the "
+                     "exact id + ext-id",
+                     (long long)entry.id, entry.step,
+                     js == JournalState::Conflict ? "another resident now has this id"
+                                                  : "the journal has no ext-id to verify");
+            continue;
+        }        LOG_WARN("privacy", "resuming interrupted resident purge id=%lld step=%d",
                  (long long)entry.id, entry.step);
-        all_ok = run_resident_steps(paths_, cfg_, res, entry.id, entry.step, now_ms,
+        all_ok = run_resident_steps(paths_, cfg_, res, entry.id, entry.ext, entry.step, now_ms,
                                     fail_after_step, report) &&
                  all_ok;
     }
@@ -1124,6 +1204,16 @@ bool PrivacyPurger::run_retention(std::int64_t now_ms, PurgeReport& report) {
             while (sqlite3_step(st.get()) == SQLITE_ROW) inactive.push_back(sqlite3_column_int64(st.get(), 0));
         }
         for (const std::int64_t rid : inactive) {
+            // The pass that just skipped a conflicted/unverified journal must not come back to the
+            // same id through this scan (QA round 6).
+            const JournalState js = journal_state(res, rid);
+            if (js == JournalState::Conflict || js == JournalState::Unverified ||
+                js == JournalState::Error) {
+                ++report.store("J.skipped_inactive").files;
+                LOG_WARN("privacy", "inactive resident id=%lld skipped: it has a pending purge "
+                                    "journal that is not verified", (long long)rid);
+                continue;
+            }
             ResidentRef ref;
             ref.id = rid;
             if (!purge_resident(ref, now_ms, report)) return false;

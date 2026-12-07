@@ -163,8 +163,8 @@ static void test_worker_does_not_resume_into_another_resident(const std::string&
     // Journal for (7, IDOLD) at step 0, but id 7 now belongs to IDNEW (with an embedding and an event).
     // And a control: journal (8, IDX) whose resident row really is IDX.
     sqlite3_exec(db,
-                 "INSERT INTO residents (id, name, apartment, active, ext_id) VALUES "
-                 "(7, 'TEST_NAME_NEW', 'APT_NEW', 1, 'IDNEW');"
+                 "INSERT INTO residents (id, name, apartment, active, ext_id, updated_at) VALUES "
+                 "(7, 'TEST_NAME_NEW', 'APT_NEW', 0, 'IDNEW', '2020-01-01 00:00:00');" // inactive: the scan wants it
                  "INSERT INTO embeddings (resident_id, vector) VALUES (7, x'00000000');"
                  "INSERT INTO match_events (ts, cabin_id, resident_id, action) VALUES "
                  "('2026-12-07 10:00:00', 1, 7, 'matched');"
@@ -178,14 +178,14 @@ static void test_worker_does_not_resume_into_another_resident(const std::string&
                  nullptr, nullptr, nullptr);
 
     PrivacyPurgeWorker::Options options;
-    options.interval_ms      = 3600000;
+    options.interval_ms      = 30; // several passes: the later ones must not change the outcome
     options.initial_delay_ms = 0;
     options.now_ms           = [] { return std::int64_t{1796644800000LL}; };
     PrivacyPurgeWorker worker(paths, RetentionConfig{}, options);
     worker.start();
-    for (int i = 0; i < 300 && worker.runs() < 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    for (int i = 0; i < 500 && worker.runs() < 3; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     worker.stop();
-    CHECK(worker.runs() >= 1 && worker.failures() == 0, "the worker ran and a conflicted journal is not a failure");
+    CHECK(worker.runs() >= 3 && worker.failures() == 0, "the worker ran three passes; a conflicted journal is not a failure");
     CHECK(scalar(db, "SELECT COUNT(*) FROM residents WHERE id=7 AND ext_id='IDNEW'") == 1 &&
               scalar(db, "SELECT COUNT(*) FROM embeddings WHERE resident_id=7") == 1 &&
               scalar(db, "SELECT COUNT(*) FROM match_events WHERE resident_id=7") == 1,
