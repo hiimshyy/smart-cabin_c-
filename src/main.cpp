@@ -774,14 +774,15 @@ int main(int argc, char** argv) {
             wc.traffic_retention_days  = cfg.traffic_retention_days;
             wc.visitor_retention_days  = cfg.visitor_retention_days;
             wc.face_retention_days     = cfg.face_retention_days;
+            // The legacy hourly purge in TrafficLogWriter exists independently of the opt-in
+            // privacy worker. With a retention JSON its three periods follow the JSON, and 0
+            // means "rule not applied" (it is passed through, not replaced by the old default).
             if (retention_enabled) {
-                if (!cfg.passed.traffic_retention_days && retention_cfg.trip_days > 0) {
-                    wc.traffic_retention_days = retention_cfg.trip_days;
-                }
-                if (!cfg.passed.visitor_retention_days && retention_cfg.visitor_embedding_days > 0) {
+                if (!cfg.passed.traffic_retention_days) wc.traffic_retention_days = retention_cfg.trip_days;
+                if (!cfg.passed.visitor_retention_days) {
                     wc.visitor_retention_days = retention_cfg.visitor_embedding_days;
                 }
-                if (!cfg.passed.face_retention_days && retention_cfg.trip_face_image_days > 0) {
+                if (!cfg.passed.face_retention_days) {
                     wc.face_retention_days = retention_cfg.trip_face_image_days;
                 }
             }

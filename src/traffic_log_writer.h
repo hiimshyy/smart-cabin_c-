@@ -14,6 +14,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -29,6 +30,8 @@ struct TrafficLogWriterConfig {
     int                  recog_dim               = 512;
     bool                 visitor_reid            = false;
     TrafficSaveFaces     save_faces              = TrafficSaveFaces::Off;
+    // Legacy hourly purge (existing behaviour, NOT part of the opt-in privacy worker). 0 = that
+    // rule is not applied (a retention JSON with 0 means "not applied").
     int                  traffic_retention_days  = 730;
     int                  visitor_retention_days  = 90;
     int                  face_retention_days     = 30;
@@ -65,10 +68,10 @@ public:
     void enqueue_calls(const CallStepResult& calls);
     void request_purge_now();
 
-    // RES-R3.2: a resident was deleted. Trips still waiting in the queue are
-    // rewritten as anonymous rides (no identity, no embedding, no crops) so
-    // nothing written after the delete carries the old resident_id. A trip the
-    // worker already took out of the queue is caught by the next orphan cleanup.
+    // RES-R3.2: a resident was deleted. From now on every trip of this process is written as
+    // an anonymous ride (no identity, no embedding, no crops) even if the worker has already
+    // taken it out of the queue, and a sweep queued right behind the trips written so far
+    // clears rows the app wrote before it noticed. Returns how many queued trips changed.
     std::size_t forget_resident(std::int64_t resident_id);
 
     bool is_running() const {
@@ -89,7 +92,9 @@ public:
     }
 
 private:
-    enum class ItemKind : std::uint8_t { Stop, Run, RunPassenger, Trip, CarCall, HallCall, Purge };
+    enum class ItemKind : std::uint8_t {
+        Stop, Run, RunPassenger, Trip, CarCall, HallCall, Purge, ScrubResident
+    };
 
     struct WorkItem {
         ItemKind            kind = ItemKind::Stop;
@@ -99,6 +104,7 @@ private:
         PassengerTripRecord trip;
         CarCallRecord       car_call;
         HallCallRecord      hall_call;
+        std::int64_t        resident_id = -1; // ScrubResident only
     };
 
     void        push_item_locked(WorkItem item);
@@ -108,6 +114,8 @@ private:
     void        run_purge(double steady_now);
     std::string maybe_save_face_jpeg(PassengerTripRecord& trip);
     void        prune_face_files(std::int64_t wall_now_ms);
+    void        scrub_forgotten(PassengerTripRecord& trip) const;
+    void        sweep_forgotten_resident(std::int64_t resident_id);
 
     TrafficLogWriterConfig config_;
     TrafficDB              db_;
@@ -116,6 +124,8 @@ private:
     mutable std::mutex      queue_mtx_;
     std::condition_variable queue_cv_;
     std::deque<WorkItem>    queue_;
+    mutable std::mutex      forgotten_mtx_;
+    std::set<std::int64_t>  forgotten_residents_;
     bool                    stop_requested_ = false;
     std::thread             worker_;
     std::atomic<bool>       running_{false};

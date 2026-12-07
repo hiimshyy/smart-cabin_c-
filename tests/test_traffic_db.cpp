@@ -234,6 +234,12 @@ int main(int argc, char** argv) {
     std::int64_t vis_old = -1, emb_old = -1;
     CHECK(tdb.create_visitor(now_ms, make_unit_vec(8, 4), 0.6f, vis_old, emb_old),
           "create old visitor");
+    // QA: a retention period of 0 means "rule not applied". It must delete nothing, not fall back
+    // to a 1-day period.
+    TrafficPurgeResult purge_off;
+    CHECK(tdb.purge_expired(now_ms + 3650LL * 86400000LL, 0, 0, purge_off, &err) &&
+              purge_off.rows_deleted == 0 && purge_off.visitors_expired == 0,
+          "purge_expired with 0/0 days deletes nothing and expires nothing");
     TrafficPurgeResult purge_res;
     CHECK(tdb.purge_expired(now_ms + 100LL * 86400000LL, 30, 90, purge_res, &err) &&
               purge_res.rows_deleted >= 5 && purge_res.visitors_expired == 1,

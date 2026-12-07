@@ -170,26 +170,44 @@ bool file_exists(const std::string& path) {
     return !path.empty() && ::access(path.c_str(), F_OK) == 0;
 }
 
-// True when `path` is inside `base` after lexical normalisation: refuses "..".
-bool path_inside(const std::string& base, const std::string& path) {
-    if (base.empty() || path.empty()) return false;
+enum class UnlinkResult { Removed, Missing, Refused, Failed };
+
+// Removes a face image only when it is a regular file (never a symlink) whose REAL parent
+// directory (symlinks resolved) lies inside the REAL `base`. A path that escapes through a
+// symlinked directory or an `..` is refused, not followed (QA: symlink containment).
+UnlinkResult safe_unlink(const std::string& base, const std::string& path) {
+    if (base.empty() || path.empty()) return UnlinkResult::Refused;
+    struct stat info {};
+    if (::lstat(path.c_str(), &info) != 0) {
+        return errno == ENOENT || errno == ENOTDIR ? UnlinkResult::Missing : UnlinkResult::Failed;
+    }
+    if (!S_ISREG(info.st_mode)) return UnlinkResult::Refused; // symlink, directory, device...
     std::error_code ec;
-    const fs::path  abs_base = fs::absolute(fs::path(base), ec).lexically_normal();
-    const fs::path  abs_path = fs::absolute(fs::path(path), ec).lexically_normal();
-    if (ec) return false;
-    const fs::path rel = abs_path.lexically_relative(abs_base);
-    if (rel.empty() || rel.is_absolute()) return false;
+    const fs::path  real_base = fs::canonical(fs::path(base), ec);
+    if (ec) return UnlinkResult::Refused;
+    const fs::path real_parent = fs::canonical(fs::absolute(fs::path(path)).parent_path(), ec);
+    if (ec) return UnlinkResult::Refused;
+    const fs::path rel = real_parent.lexically_relative(real_base);
+    if (rel.empty() || rel.is_absolute()) return UnlinkResult::Refused;
     const std::string first = rel.begin() != rel.end() ? rel.begin()->string() : std::string();
-    return first != ".." && first != ".";
+    if (first == "..") return UnlinkResult::Refused;
+    if (::unlink(path.c_str()) == 0) return UnlinkResult::Removed;
+    return errno == ENOENT ? UnlinkResult::Missing : UnlinkResult::Failed;
 }
 
-// Deletes regular files with one of `exts` whose mtime is older than `cutoff_s`,
-// then empty sub-directories. Symlinks are never followed or removed.
-std::int64_t purge_old_files(const std::string& dir, const std::vector<std::string>& exts,
-                             std::time_t cutoff_s) {
+struct FilePurge {
     std::int64_t removed = 0;
+    std::int64_t failed  = 0; // matching files that could not be unlinked
+};
+
+// Deletes regular files with one of `exts` whose mtime is older than `cutoff_s`,
+// then empty sub-directories. Symlinks are never followed or removed. Files that
+// cannot be removed are counted, not hidden.
+FilePurge purge_old_files(const std::string& dir, const std::vector<std::string>& exts,
+                          std::time_t cutoff_s) {
+    FilePurge       result;
     std::error_code ec;
-    if (dir.empty() || !fs::is_directory(dir, ec)) return 0;
+    if (dir.empty() || !fs::is_directory(dir, ec)) return result;
 
     std::vector<fs::path> subdirs;
     for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
@@ -204,18 +222,22 @@ std::int64_t purge_old_files(const std::string& dir, const std::vector<std::stri
         const std::string ext = it->path().extension().string();
         if (std::find(exts.begin(), exts.end(), ext) == exts.end()) continue;
         struct stat info {};
-        if (::stat(it->path().c_str(), &info) != 0) continue;
-        if (info.st_mtime < cutoff_s && ::unlink(it->path().c_str()) == 0) ++removed;
+        if (::lstat(it->path().c_str(), &info) != 0 || !S_ISREG(info.st_mode)) continue;
+        if (info.st_mtime >= cutoff_s) continue;
+        if (::unlink(it->path().c_str()) == 0) {
+            ++result.removed;
+        } else if (errno != ENOENT) {
+            ++result.failed;
+        }
     }
     std::sort(subdirs.begin(), subdirs.end(), [](const fs::path& a, const fs::path& b) {
         return a.string().size() > b.string().size();
     });
     for (const fs::path& sub : subdirs) {
-        if (::rmdir(sub.c_str()) == 0) ++removed; // only succeeds when empty
+        if (::rmdir(sub.c_str()) == 0) ++result.removed; // only succeeds when empty
     }
-    return removed;
+    return result;
 }
-
 // Resets the per-thread transaction counters on entry and publishes them on exit.
 class TxAccounting {
 public:
@@ -277,21 +299,23 @@ bool ensure_journal(Conn& res, std::string& error) {
 
 // ---- traffic.db: de-identify everything that names `resident_id` -------------
 
-bool deidentify_traffic(Conn& traffic, const std::string& traffic_faces_dir,
-                        std::int64_t resident_id, std::int64_t now_ms, int batch,
-                        StoreResult& trips, StoreResult& images, StoreResult& visitors,
-                        StoreResult& audit, std::string& error) {
-    // 1. Face images first (the path is in the row that is about to be cleared).
+// Face image files named by `sql` rows (trip_key, face_image), walked with a trip_key cursor so a
+// row whose file cannot be removed is reported once instead of being selected forever. A column
+// is cleared only when its file is gone; a refused or failed unlink keeps the reference so the
+// image can still be found, audited and retried.
+bool remove_face_images(Conn& traffic, const std::string& faces_dir, const std::string& select_sql,
+                        const Binder& bind_filter, int batch, StoreResult& images,
+                        std::int64_t& unremovable, std::string& error) {
+    std::string cursor;
     while (true) {
         Stmt sel;
-        if (!sel.prepare(traffic.get(),
-                         "SELECT trip_key, face_image FROM passenger_trips "
-                         "WHERE resident_id=?1 AND face_image IS NOT NULL LIMIT ?2;")) {
+        if (!sel.prepare(traffic.get(), select_sql)) {
             error = sqlite3_errmsg(traffic.get());
             return false;
         }
-        sqlite3_bind_int64(sel.get(), 1, resident_id);
-        sqlite3_bind_int(sel.get(), 2, batch);
+        if (bind_filter) bind_filter(sel.get());
+        sqlite3_bind_text(sel.get(), 10, cursor.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(sel.get(), 11, batch);
         std::vector<std::pair<std::string, std::string>> rows;
         while (sqlite3_step(sel.get()) == SQLITE_ROW) {
             const unsigned char* key  = sqlite3_column_text(sel.get(), 0);
@@ -299,12 +323,16 @@ bool deidentify_traffic(Conn& traffic, const std::string& traffic_faces_dir,
             rows.emplace_back(key ? reinterpret_cast<const char*>(key) : "",
                               path ? reinterpret_cast<const char*>(path) : "");
         }
-        if (rows.empty()) break;
+        if (rows.empty()) return true;
         if (!traffic.exec("BEGIN IMMEDIATE;", error)) return false;
         for (const auto& row : rows) {
-            if (path_inside(traffic_faces_dir, row.second) && ::unlink(row.second.c_str()) == 0) {
-                ++images.files;
+            cursor                  = row.first;
+            const UnlinkResult done = safe_unlink(faces_dir, row.second);
+            if (done == UnlinkResult::Refused || done == UnlinkResult::Failed) {
+                ++unremovable;
+                continue;
             }
+            if (done == UnlinkResult::Removed) ++images.files;
             Stmt upd;
             if (!upd.prepare(traffic.get(),
                              "UPDATE passenger_trips SET face_image=NULL WHERE trip_key=?1;")) {
@@ -314,11 +342,36 @@ bool deidentify_traffic(Conn& traffic, const std::string& traffic_faces_dir,
                 return false;
             }
             sqlite3_bind_text(upd.get(), 1, row.first.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_step(upd.get());
+            if (sqlite3_step(upd.get()) != SQLITE_DONE) {
+                error = sqlite3_errmsg(traffic.get());
+                std::string ignored;
+                traffic.exec("ROLLBACK;", ignored);
+                return false;
+            }
             ++images.nulled;
         }
         if (!traffic.exec("COMMIT;", error)) return false;
-        if (static_cast<int>(rows.size()) < batch) break;
+        if (static_cast<int>(rows.size()) < batch) return true;
+    }
+}
+
+bool deidentify_traffic(Conn& traffic, const std::string& traffic_faces_dir,
+                        std::int64_t resident_id, std::int64_t now_ms, int batch,
+                        StoreResult& trips, StoreResult& images, StoreResult& visitors,
+                        StoreResult& audit, std::string& error) {
+    // 1. Face images first (the path is in the row that is about to be cleared). If any file
+    //    cannot be removed we stop before touching the identity columns: the rows still say
+    //    resident_id=N, so a retry finds exactly the images that are left.
+    std::int64_t unremovable = 0;
+    if (!remove_face_images(traffic, traffic_faces_dir,
+                            "SELECT trip_key, face_image FROM passenger_trips WHERE resident_id=?1 "
+                            "AND face_image IS NOT NULL AND trip_key > ?10 ORDER BY trip_key LIMIT ?11;",
+                            bind_int64(resident_id), batch, images, unremovable, error)) {
+        return false;
+    }
+    if (unremovable > 0) {
+        error = std::to_string(unremovable) + " face image file(s) could not be removed";
+        return false;
     }
 
     // 2. Drop the identity and the biometric data; the ride statistics stay.
@@ -365,25 +418,22 @@ bool deidentify_traffic(Conn& traffic, const std::string& traffic_faces_dir,
 
     // 3. One audit row, numeric only, written once per resident.
     const std::string detail = "id=" + std::to_string(resident_id);
-    {
-        Stmt ins;
-        if (!ins.prepare(traffic.get(),
-                         "INSERT INTO admin_audit (at_ms, action, visitor_id, resident_id, detail) "
-                         "SELECT ?1, 'resident_purged', NULL, NULL, ?2 WHERE NOT EXISTS "
-                         "(SELECT 1 FROM admin_audit WHERE action='resident_purged' AND detail=?2);")) {
-            error = sqlite3_errmsg(traffic.get());
-            return false;
-        }
-        sqlite3_bind_int64(ins.get(), 1, now_ms);
-        sqlite3_bind_text(ins.get(), 2, detail.c_str(), -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(ins.get()) != SQLITE_DONE) {
-            error = sqlite3_errmsg(traffic.get());
-            return false;
-        }
+    Stmt              ins;
+    if (!ins.prepare(traffic.get(),
+                     "INSERT INTO admin_audit (at_ms, action, visitor_id, resident_id, detail) "
+                     "SELECT ?1, 'resident_purged', NULL, NULL, ?2 WHERE NOT EXISTS "
+                     "(SELECT 1 FROM admin_audit WHERE action='resident_purged' AND detail=?2);")) {
+        error = sqlite3_errmsg(traffic.get());
+        return false;
+    }
+    sqlite3_bind_int64(ins.get(), 1, now_ms);
+    sqlite3_bind_text(ins.get(), 2, detail.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(ins.get()) != SQLITE_DONE) {
+        error = sqlite3_errmsg(traffic.get());
+        return false;
     }
     return true;
 }
-
 // ---- people_labels.db ---------------------------------------------------------
 
 bool purge_people_for_resident(Conn& people, std::int64_t resident_id, int batch,
@@ -477,17 +527,19 @@ PrivacyPurger::PrivacyPurger(PrivacyPaths paths, RetentionConfig cfg)
 namespace {
 
 // Runs the steps after `done_step`, journaling each. Returns false on error or injected fault.
+// Every error path leaves the journal row in place so the purge can be resumed.
 bool run_resident_steps(const PrivacyPaths& paths, const RetentionConfig& cfg, Conn& res,
                         std::int64_t resident_id, int done_step, std::int64_t now_ms,
                         int fail_after_step, PurgeReport& report) {
     std::string error;
     const auto  mark = [&](int step) {
         Stmt st;
-        if (st.prepare(res.get(), "UPDATE pending_purges SET step=?1 WHERE resident_id=?2;")) {
-            sqlite3_bind_int(st.get(), 1, step);
-            sqlite3_bind_int64(st.get(), 2, resident_id);
-            sqlite3_step(st.get());
+        if (!st.prepare(res.get(), "UPDATE pending_purges SET step=?1 WHERE resident_id=?2;")) {
+            return false;
         }
+        sqlite3_bind_int(st.get(), 1, step);
+        sqlite3_bind_int64(st.get(), 2, resident_id);
+        return sqlite3_step(st.get()) == SQLITE_DONE;
     };
     const auto crash_here = [&](int step) {
         if (fail_after_step == step) {
@@ -497,29 +549,50 @@ bool run_resident_steps(const PrivacyPaths& paths, const RetentionConfig& cfg, C
         }
         return false;
     };
+    const auto finish_step = [&](int step) {
+        if (!mark(step)) {
+            fail(report, "journal update", sqlite3_errmsg(res.get()));
+            return false;
+        }
+        return !crash_here(step);
+    };
 
-    // Step 1: S1/S2/S3 in one transaction, so the app stops recognising the
-    // person at once, and match_events are removed before ON DELETE SET NULL
-    // can orphan them.
+    // Step 1: S3 match_events, then S1/S2. The events go first, in batches, because deleting the
+    // resident row first would turn their resident_id into NULL (ON DELETE SET NULL) and they
+    // could no longer be found by id. The resident row goes last, in a transaction that only
+    // runs when no event is left, so the app keeps recognising the person until then.
     if (done_step < 1) {
-        Timer timer;
-        if (!res.exec("BEGIN IMMEDIATE;", error)) return fail(report, "residents purge", error);
+        Timer        timer;
         std::int64_t embeddings = 0, events = 0, residents = 0;
         scalar_int(res, "SELECT COUNT(*) FROM embeddings WHERE resident_id=?1;",
                    bind_int64(resident_id), embeddings);
-        {
-            Stmt st;
-            if (st.prepare(res.get(), "DELETE FROM match_events WHERE resident_id=?1;")) {
-                sqlite3_bind_int64(st.get(), 1, resident_id);
-                if (sqlite3_step(st.get()) == SQLITE_DONE) events = sqlite3_changes(res.get());
+        const std::string events_sql =
+            "DELETE FROM match_events WHERE id IN (SELECT id FROM match_events WHERE "
+            "resident_id=?1 LIMIT " + std::to_string(cfg.batch_rows) + ");";
+        while (true) {
+            if (!run_batched(res, events_sql, bind_int64(resident_id), cfg.batch_rows, events,
+                             error)) {
+                return fail(report, "match_events purge", error);
             }
-        }
-        {
-            Stmt st;
-            if (!st.prepare(res.get(), "DELETE FROM residents WHERE id=?1;")) {
+            if (!res.exec("BEGIN IMMEDIATE;", error)) return fail(report, "residents purge", error);
+            std::int64_t left = 0;
+            if (!scalar_int(res, "SELECT COUNT(*) FROM match_events WHERE resident_id=?1;",
+                            bind_int64(resident_id), left)) {
                 std::string ignored;
                 res.exec("ROLLBACK;", ignored);
                 return fail(report, "residents purge", sqlite3_errmsg(res.get()));
+            }
+            if (left > 0) { // the app logged another event meanwhile: go round again
+                std::string ignored;
+                res.exec("COMMIT;", ignored);
+                continue;
+            }
+            Stmt st;
+            if (!st.prepare(res.get(), "DELETE FROM residents WHERE id=?1;")) {
+                const std::string msg = sqlite3_errmsg(res.get());
+                std::string       ignored;
+                res.exec("ROLLBACK;", ignored);
+                return fail(report, "residents purge", msg);
             }
             sqlite3_bind_int64(st.get(), 1, resident_id);
             if (sqlite3_step(st.get()) != SQLITE_DONE) {
@@ -529,14 +602,16 @@ bool run_resident_steps(const PrivacyPaths& paths, const RetentionConfig& cfg, C
                 return fail(report, "residents purge", msg);
             }
             residents = sqlite3_changes(res.get());
+            if (!res.exec("COMMIT;", error)) return fail(report, "residents purge", error);
+            ++g_tx_count;
+            g_tx_max_rows = std::max<std::int64_t>(g_tx_max_rows, residents + embeddings);
+            break;
         }
-        if (!res.exec("COMMIT;", error)) return fail(report, "residents purge", error);
         report.store("S1.residents").deleted += residents;
         report.store("S2.embeddings").deleted += residents ? embeddings : 0;
         report.store("S3.match_events").deleted += events;
         report.store("S1.residents").ms += timer.ms();
-        mark(1);
-        if (crash_here(1)) return false;
+        if (!finish_step(1)) return false;
     }
 
     // Step 2: S4 cabin portraits.
@@ -545,13 +620,16 @@ bool run_resident_steps(const PrivacyPaths& paths, const RetentionConfig& cfg, C
         if (!paths.cabin_faces_dir.empty()) {
             std::error_code ec;
             const fs::path  dir = fs::path(paths.cabin_faces_dir) / std::to_string(resident_id);
-            if (fs::exists(dir, ec) && !fs::is_symlink(dir, ec)) {
+            if (fs::is_symlink(dir, ec)) {
+                return fail(report, "cabin faces purge", "portrait directory is a symlink; refused");
+            }
+            if (fs::exists(dir, ec)) {
                 removed = static_cast<std::int64_t>(fs::remove_all(dir, ec));
+                if (ec) return fail(report, "cabin faces purge", "cannot remove portrait directory");
             }
         }
         report.store("S4.cabin_faces").files += removed;
-        mark(2);
-        if (crash_here(2)) return false;
+        if (!finish_step(2)) return false;
     }
 
     // Step 3: traffic.db (S7..S11).
@@ -568,8 +646,7 @@ bool run_resident_steps(const PrivacyPaths& paths, const RetentionConfig& cfg, C
             }
             report.store("S8.S9.trips").ms += timer.ms();
         }
-        mark(3);
-        if (crash_here(3)) return false;
+        if (!finish_step(3)) return false;
     }
 
     // Step 4: people_labels.db (S15).
@@ -584,15 +661,18 @@ bool run_resident_steps(const PrivacyPaths& paths, const RetentionConfig& cfg, C
                 return fail(report, "people_labels purge", error);
             }
         }
-        mark(4);
-        if (crash_here(4)) return false;
+        if (!finish_step(4)) return false;
     }
 
-    // Done: drop the journal row.
+    // Done: drop the journal row. If that fails the data is already gone and the next run
+    // simply finds nothing to do and removes the row.
     Stmt st;
-    if (st.prepare(res.get(), "DELETE FROM pending_purges WHERE resident_id=?1;")) {
-        sqlite3_bind_int64(st.get(), 1, resident_id);
-        sqlite3_step(st.get());
+    if (!st.prepare(res.get(), "DELETE FROM pending_purges WHERE resident_id=?1;")) {
+        return fail(report, "journal cleanup", sqlite3_errmsg(res.get()));
+    }
+    sqlite3_bind_int64(st.get(), 1, resident_id);
+    if (sqlite3_step(st.get()) != SQLITE_DONE) {
+        return fail(report, "journal cleanup", sqlite3_errmsg(res.get()));
     }
     return true;
 }
@@ -603,7 +683,7 @@ bool PrivacyPurger::purge_resident(const ResidentRef& ref, std::int64_t now_ms,
                                    PurgeReport& report) {
     TxAccounting accounting(report);
     std::string  error;
-    Conn        res;
+    Conn         res;
     if (!res.open(paths_.resident_db, error)) return fail(report, "residents.db", error);
     if (!ensure_journal(res, error)) return fail(report, "journal", error);
 
@@ -635,6 +715,8 @@ bool PrivacyPurger::purge_resident(const ResidentRef& ref, std::int64_t now_ms,
         return true;
     }
 
+    // The journal must be durable BEFORE anything is deleted: without it a crash after the
+    // resident row is gone could never be resumed. A failure here aborts the whole purge.
     {
         Stmt st;
         if (!st.prepare(res.get(),
@@ -649,10 +731,15 @@ bool PrivacyPurger::purge_resident(const ResidentRef& ref, std::int64_t now_ms,
             sqlite3_bind_text(st.get(), 2, ext.c_str(), -1, SQLITE_TRANSIENT);
         }
         sqlite3_bind_int64(st.get(), 3, now_ms);
-        sqlite3_step(st.get());
+        if (sqlite3_step(st.get()) != SQLITE_DONE) {
+            return fail(report, "journal", sqlite3_errmsg(res.get()));
+        }
     }
     std::int64_t step = 0;
-    scalar_int(res, "SELECT step FROM pending_purges WHERE resident_id=?1;", bind_int64(id), step);
+    if (!scalar_int(res, "SELECT step FROM pending_purges WHERE resident_id=?1;", bind_int64(id),
+                    step)) {
+        return fail(report, "journal", "journal row is not readable; nothing was deleted");
+    }
 
     const bool ok = run_resident_steps(paths_, cfg_, res, id, static_cast<int>(step), now_ms,
                                        fail_after_step, report);
@@ -662,7 +749,6 @@ bool PrivacyPurger::purge_resident(const ResidentRef& ref, std::int64_t now_ms,
     }
     return ok;
 }
-
 bool PrivacyPurger::resume_pending(std::int64_t now_ms, PurgeReport& report) {
     TxAccounting accounting(report);
     std::string  error;
@@ -696,6 +782,11 @@ bool PrivacyPurger::resume_pending(std::int64_t now_ms, PurgeReport& report) {
 bool PrivacyPurger::cleanup_orphans(std::int64_t now_ms, PurgeReport& report) {
     TxAccounting accounting(report);
     std::string  error;
+    const auto   note_failure = [&report](const char* what) {
+        report.ok = false;
+        if (report.error.empty()) report.error = what;
+        LOG_WARN("privacy", "cleanup: %s", what);
+    };
     Conn        res;
     if (!res.open(paths_.resident_db, error)) return fail(report, "residents.db", error);
 
@@ -717,7 +808,10 @@ bool PrivacyPurger::cleanup_orphans(std::int64_t now_ms, PurgeReport& report) {
                 const long long   rid  = std::strtoll(name.c_str(), &tail, 10);
                 if (tail == name.c_str() || *tail != '\0') continue; // not one of ours
                 if (!resident_ids.count(rid)) {
-                    out.files += static_cast<std::int64_t>(fs::remove_all(it->path(), entry_ec));
+                    std::error_code rm_ec;
+                    const auto      n = fs::remove_all(it->path(), rm_ec);
+                    out.files += static_cast<std::int64_t>(n);
+                    if (rm_ec) note_failure("cannot remove an orphan portrait directory");
                     continue;
                 }
                 std::vector<fs::path> stale;
@@ -729,7 +823,11 @@ bool PrivacyPurger::cleanup_orphans(std::int64_t now_ms, PurgeReport& report) {
                     if (!embedding_ids.count(eid)) stale.push_back(f->path());
                 }
                 for (const fs::path& p : stale) {
-                    if (::unlink(p.c_str()) == 0) ++out.files;
+                    if (::unlink(p.c_str()) == 0) {
+                        ++out.files;
+                    } else if (errno != ENOENT) {
+                        note_failure("cannot remove an orphan portrait file");
+                    }
                 }
             }
         }
@@ -965,42 +1063,29 @@ bool PrivacyPurger::run_retention(std::int64_t now_ms, PurgeReport& report) {
             StoreResult& out = report.store("S7.face_images");
             if (cfg_.trip_face_image_days > 0) {
                 const std::int64_t cut = now_ms - static_cast<std::int64_t>(cfg_.trip_face_image_days) * DAY_MS;
-                while (true) {
-                    Stmt sel;
-                    if (!sel.prepare(traffic.get(),
-                                     "SELECT trip_key, face_image FROM passenger_trips WHERE "
-                                     "face_image IS NOT NULL AND COALESCE(entered_at_ms, "
-                                     "exited_at_ms) < ?1 LIMIT ?2;")) {
-                        return fail(report, "face image purge", sqlite3_errmsg(traffic.get()));
-                    }
-                    sqlite3_bind_int64(sel.get(), 1, cut);
-                    sqlite3_bind_int(sel.get(), 2, batch);
-                    std::vector<std::pair<std::string, std::string>> rows;
-                    while (sqlite3_step(sel.get()) == SQLITE_ROW) {
-                        const unsigned char* k = sqlite3_column_text(sel.get(), 0);
-                        const unsigned char* p = sqlite3_column_text(sel.get(), 1);
-                        rows.emplace_back(k ? reinterpret_cast<const char*>(k) : "",
-                                          p ? reinterpret_cast<const char*>(p) : "");
-                    }
-                    if (rows.empty()) break;
-                    if (!traffic.exec("BEGIN IMMEDIATE;", error)) return fail(report, "face image purge", error);
-                    for (const auto& row : rows) {
-                        if (path_inside(paths_.traffic_faces_dir, row.second) &&
-                            ::unlink(row.second.c_str()) == 0) {
-                            ++out.files;
-                        }
-                        Stmt upd;
-                        if (upd.prepare(traffic.get(), "UPDATE passenger_trips SET face_image=NULL WHERE trip_key=?1;")) {
-                            sqlite3_bind_text(upd.get(), 1, row.first.c_str(), -1, SQLITE_TRANSIENT);
-                            sqlite3_step(upd.get());
-                            ++out.nulled;
-                        }
-                    }
-                    if (!traffic.exec("COMMIT;", error)) return fail(report, "face image purge", error);
-                    if (static_cast<int>(rows.size()) < batch) break;
+                std::int64_t unremovable = 0;
+                if (!remove_face_images(traffic, paths_.traffic_faces_dir,
+                                        "SELECT trip_key, face_image FROM passenger_trips WHERE "
+                                        "face_image IS NOT NULL AND COALESCE(entered_at_ms, "
+                                        "exited_at_ms) < ?1 AND trip_key > ?10 ORDER BY trip_key "
+                                        "LIMIT ?11;",
+                                        bind_int64(cut), batch, out, unremovable, error)) {
+                    return fail(report, "face image purge", error);
                 }
-                out.files += purge_old_files(paths_.traffic_faces_dir, {".png", ".jpg"},
-                                             static_cast<std::time_t>(cut / 1000));
+                if (unremovable > 0) {
+                    report.ok    = false;
+                    report.error = std::to_string(unremovable) +
+                                   " overdue face image file(s) could not be removed";
+                    LOG_WARN("privacy", "%s", report.error.c_str());
+                }
+                const FilePurge aged = purge_old_files(paths_.traffic_faces_dir, {".png", ".jpg"},
+                                                       static_cast<std::time_t>(cut / 1000));
+                out.files += aged.removed;
+                if (aged.failed > 0) {
+                    report.ok    = false;
+                    report.error = std::to_string(aged.failed) + " overdue face file(s) could not be removed";
+                    LOG_WARN("privacy", "%s", report.error.c_str());
+                }
             }
             // Existence scan with a cursor: face_image points at a file that is gone.
             if (cfg_.face_scan_rows > 0) {
@@ -1070,18 +1155,28 @@ bool PrivacyPurger::run_retention(std::int64_t now_ms, PurgeReport& report) {
     // S12 / S13 by mtime.
     if (cfg_.record_video_days > 0 && !paths_.record_dir.empty()) {
         Timer timer;
-        report.store("S12.record_video").files +=
-            purge_old_files(paths_.record_dir, {".avi"},
-                            static_cast<std::time_t>(now_ms / 1000) -
-                                static_cast<std::time_t>(cfg_.record_video_days) * 86400);
+        const FilePurge videos = purge_old_files(
+            paths_.record_dir, {".avi"},
+            static_cast<std::time_t>(now_ms / 1000) -
+                static_cast<std::time_t>(cfg_.record_video_days) * 86400);
+        report.store("S12.record_video").files += videos.removed;
+        if (videos.failed > 0) {
+            report.ok    = false;
+            report.error = std::to_string(videos.failed) + " overdue video(s) could not be removed";
+        }
         report.store("S12.record_video").ms += timer.ms();
     }
     if (cfg_.animal_snapshot_days > 0 && !paths_.animal_dir.empty()) {
         Timer timer;
-        report.store("S13.animal_snapshots").files +=
-            purge_old_files(paths_.animal_dir, {".jpg", ".jpeg", ".png"},
-                            static_cast<std::time_t>(now_ms / 1000) -
-                                static_cast<std::time_t>(cfg_.animal_snapshot_days) * 86400);
+        const FilePurge images = purge_old_files(
+            paths_.animal_dir, {".jpg", ".jpeg", ".png"},
+            static_cast<std::time_t>(now_ms / 1000) -
+                static_cast<std::time_t>(cfg_.animal_snapshot_days) * 86400);
+        report.store("S13.animal_snapshots").files += images.removed;
+        if (images.failed > 0) {
+            report.ok    = false;
+            report.error = std::to_string(images.failed) + " overdue image(s) could not be removed";
+        }
         report.store("S13.animal_snapshots").ms += timer.ms();
     }
 
@@ -1222,4 +1317,15 @@ bool PrivacyPurger::audit(std::int64_t resident_id, std::int64_t now_ms, AuditRe
     overdue_files("overdue.S12.record_video", paths_.record_dir, cfg_.record_video_days, {".avi"});
     overdue_files("overdue.S13.animal_snapshots", paths_.animal_dir, cfg_.animal_snapshot_days, {".jpg", ".jpeg", ".png"});
     return true;
+}
+
+bool scrub_resident_in_traffic_db(const std::string& traffic_db, const std::string& traffic_faces_dir,
+                                  std::int64_t resident_id, std::int64_t now_ms, int batch_rows,
+                                  std::string& error) {
+    if (!file_exists(traffic_db)) return true; // nothing was ever written
+    Conn traffic;
+    if (!traffic.open(traffic_db, error)) return false;
+    StoreResult trips, images, visitors, audit;
+    return deidentify_traffic(traffic, traffic_faces_dir, resident_id, now_ms, std::max(1, batch_rows),
+                              trips, images, visitors, audit, error);
 }

@@ -560,45 +560,50 @@ bool TrafficDB::purge_expired(std::int64_t now_ms, int traffic_retention_days,
         return false;
     }
 
-    const std::int64_t day_ms = 86400000LL;
+    // 0 (or less) = the rule is not applied: a retention JSON with 0 must delete nothing.
+    const bool         traffic_rule = traffic_retention_days > 0;
+    const bool         visitor_rule = visitor_retention_days > 0;
+    const std::int64_t day_ms       = 86400000LL;
     const std::int64_t traffic_cutoff =
         now_ms - static_cast<std::int64_t>(std::max(1, traffic_retention_days)) * day_ms;
     const std::int64_t visitor_cutoff =
         now_ms - static_cast<std::int64_t>(std::max(1, visitor_retention_days)) * day_ms;
 
-    if (!delete_chunk_by_key("run_passengers", "run_key",
-                             "run_key IN (SELECT run_key FROM cabin_runs WHERE departed_at_ms < ?)",
-                             traffic_cutoff, result.rows_deleted, error_out)) {
-        return false;
-    }
-    if (!delete_chunk_by_key("cabin_runs", "run_key",
-                             "departed_at_ms IS NOT NULL AND departed_at_ms < ?", traffic_cutoff,
-                             result.rows_deleted, error_out)) {
-        return false;
-    }
-    if (!delete_chunk_by_key("cabin_stops", "stop_key",
-                             "arrived_at_ms IS NOT NULL AND arrived_at_ms < ?", traffic_cutoff,
-                             result.rows_deleted, error_out)) {
-        return false;
-    }
-    if (!delete_chunk_by_key("passenger_trips", "trip_key",
-                             "COALESCE(exited_at_ms, entered_at_ms) < ?", traffic_cutoff,
-                             result.rows_deleted, error_out)) {
-        return false;
-    }
-    if (!delete_chunk_by_key("car_calls", "call_key",
-                             "COALESCE(cleared_at_ms, registered_at_ms) < ?", traffic_cutoff,
-                             result.rows_deleted, error_out)) {
-        return false;
-    }
-    if (!delete_chunk_by_key("hall_calls", "call_key",
-                             "COALESCE(cleared_at_ms, registered_at_ms) < ?", traffic_cutoff,
-                             result.rows_deleted, error_out)) {
-        return false;
+    if (traffic_rule) {
+        if (!delete_chunk_by_key("run_passengers", "run_key",
+                                 "run_key IN (SELECT run_key FROM cabin_runs WHERE departed_at_ms < ?)",
+                                 traffic_cutoff, result.rows_deleted, error_out)) {
+            return false;
+        }
+        if (!delete_chunk_by_key("cabin_runs", "run_key",
+                                 "departed_at_ms IS NOT NULL AND departed_at_ms < ?", traffic_cutoff,
+                                 result.rows_deleted, error_out)) {
+            return false;
+        }
+        if (!delete_chunk_by_key("cabin_stops", "stop_key",
+                                 "arrived_at_ms IS NOT NULL AND arrived_at_ms < ?", traffic_cutoff,
+                                 result.rows_deleted, error_out)) {
+            return false;
+        }
+        if (!delete_chunk_by_key("passenger_trips", "trip_key",
+                                 "COALESCE(exited_at_ms, entered_at_ms) < ?", traffic_cutoff,
+                                 result.rows_deleted, error_out)) {
+            return false;
+        }
+        if (!delete_chunk_by_key("car_calls", "call_key",
+                                 "COALESCE(cleared_at_ms, registered_at_ms) < ?", traffic_cutoff,
+                                 result.rows_deleted, error_out)) {
+            return false;
+        }
+        if (!delete_chunk_by_key("hall_calls", "call_key",
+                                 "COALESCE(cleared_at_ms, registered_at_ms) < ?", traffic_cutoff,
+                                 result.rows_deleted, error_out)) {
+            return false;
+        }
     }
 
     // Expire visitors past visitor_retention_days in batches of 500, deleting their embeddings.
-    while (true) {
+    while (visitor_rule) {
         if (!exec_sql(db_, "BEGIN IMMEDIATE;", error_out)) return false;
         StmtGuard sel;
         if (sqlite3_prepare_v2(

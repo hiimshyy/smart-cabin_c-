@@ -67,6 +67,14 @@ struct AuditReport {
 // "YYYY-MM-DD HH:MM:SS" in UTC, the format SQLite CURRENT_TIMESTAMP writes.
 std::string format_sqlite_utc(std::int64_t epoch_ms);
 
+// RES-R3.2: after a resident was deleted, clear what the running app wrote about them before it
+// noticed (same steps as purge step 3: images removed first, then identity and embedding).
+// Opens its own connection; safe to call from the traffic writer thread. False with `error`
+// when an image could not be removed or SQLite failed.
+bool scrub_resident_in_traffic_db(const std::string& traffic_db, const std::string& traffic_faces_dir,
+                                  std::int64_t resident_id, std::int64_t now_ms, int batch_rows,
+                                  std::string& error);
+
 class PrivacyPurger {
 public:
     PrivacyPurger(PrivacyPaths paths, RetentionConfig cfg);

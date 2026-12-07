@@ -1,5 +1,7 @@
 #include "traffic_log_writer.h"
 
+#include "privacy_purge.h"
+
 #include "log/logger.h"
 
 #include <opencv2/core.hpp>
@@ -399,13 +401,14 @@ void TrafficLogWriter::prune_face_files(std::int64_t wall_now_ms) {
     if (files.empty()) return;
 
     const std::time_t now_secs = static_cast<std::time_t>(wall_now_ms / 1000);
+    const bool        age_rule = config_.face_retention_days > 0; // 0 = age rule not applied
     const std::time_t max_age_sec =
         static_cast<std::time_t>(std::max(1, config_.face_retention_days)) * 86400;
 
     std::vector<FaceFileInfo> kept;
     std::uint64_t             total_bytes = 0;
     for (const auto& f : files) {
-        if (now_secs - f.mtime > max_age_sec) {
+        if (age_rule && now_secs - f.mtime > max_age_sec) {
             ::unlink(f.path.c_str());
         } else {
             total_bytes += f.size;
@@ -426,7 +429,28 @@ void TrafficLogWriter::prune_face_files(std::int64_t wall_now_ms) {
     remove_empty_subdirs(config_.face_dir);
 }
 
+void TrafficLogWriter::scrub_forgotten(PassengerTripRecord& trip) const {
+    std::lock_guard<std::mutex> lock(forgotten_mtx_);
+    for (const std::int64_t id : forgotten_residents_) scrub_resident_from_trip(trip, id);
+}
+
+void TrafficLogWriter::sweep_forgotten_resident(std::int64_t resident_id) {
+    if (config_.db_path.empty()) return;
+    std::string error;
+    if (!scrub_resident_in_traffic_db(config_.db_path, config_.face_dir, resident_id,
+                                      static_cast<std::int64_t>(std::llround(config_.system_clock_fn())),
+                                      500, error)) {
+        write_error_count_.fetch_add(1);
+        LOG_WARN("traffic", "resident sweep failed id=%lld error=%s", (long long)resident_id,
+                 error.c_str());
+    }
+}
+
 std::size_t TrafficLogWriter::forget_resident(std::int64_t resident_id) {
+    {
+        std::lock_guard<std::mutex> lock(forgotten_mtx_);
+        forgotten_residents_.insert(resident_id);
+    }
     std::size_t                 changed = 0;
     std::lock_guard<std::mutex> lock(queue_mtx_);
     for (WorkItem& item : queue_) {
@@ -434,6 +458,11 @@ std::size_t TrafficLogWriter::forget_resident(std::int64_t resident_id) {
             ++changed;
         }
     }
+    // Queued last: trips already queued or in flight are written first, then swept.
+    WorkItem sweep;
+    sweep.kind        = ItemKind::ScrubResident;
+    sweep.resident_id = resident_id;
+    push_item_locked(std::move(sweep));
     return changed;
 }
 
@@ -470,7 +499,8 @@ void TrafficLogWriter::worker_loop() {
     batch.reserve(config_.max_batch);
 
     while (true) {
-        bool purge_requested = false;
+        bool                      purge_requested = false;
+        std::vector<std::int64_t> sweep_ids;
         batch.clear();
         {
             std::unique_lock<std::mutex> lock(queue_mtx_);
@@ -482,6 +512,8 @@ void TrafficLogWriter::worker_loop() {
                 queue_.pop_front();
                 if (front.kind == ItemKind::Purge) {
                     purge_requested = true;
+                } else if (front.kind == ItemKind::ScrubResident) {
+                    sweep_ids.push_back(front.resident_id);
                 } else {
                     batch.push_back(std::move(front));
                 }
@@ -511,6 +543,8 @@ void TrafficLogWriter::worker_loop() {
                     wb.hall_calls.push_back(std::move(item.hall_call));
                     break;
                 case ItemKind::Trip: {
+                    // RES-R3.2: a resident deleted while this trip was in flight.
+                    scrub_forgotten(item.trip);
                     if (config_.visitor_reid && item.trip.identity_kind == "visitor") {
                         const double       ref_ms = item.trip.entered_at_ms >= 0.0
                                                         ? item.trip.entered_at_ms
@@ -545,6 +579,7 @@ void TrafficLogWriter::worker_loop() {
                     break;
                 }
                 case ItemKind::Purge:
+                case ItemKind::ScrubResident:
                     break;
                 }
             }
@@ -558,6 +593,8 @@ void TrafficLogWriter::worker_loop() {
                 }
             }
         }
+
+        for (const std::int64_t id : sweep_ids) sweep_forgotten_resident(id);
 
         if (purge_requested || (steady_now - last_purge_ms_ >= config_.purge_interval_ms)) {
             run_purge(steady_now);

@@ -1,3 +1,4 @@
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -74,6 +75,120 @@ std::string first_face_image(const std::string& db_path) {
     }
     sqlite3_close(db);
     return res;
+}
+
+// QA race: a resident deleted while their trips are queued, in flight, or already written.
+std::string trip_identity(const std::string& db_path, const std::string& key) {
+    sqlite3* db = nullptr;
+    if (sqlite3_open(db_path.c_str(), &db) != SQLITE_OK) return "open-failed";
+    sqlite3_stmt* st = nullptr;
+    std::string   res = "missing";
+    const std::string sql = "SELECT identity_kind || ':' || COALESCE(resident_id, 'null') || ':' || "
+                            "(face_embedding IS NOT NULL) FROM passenger_trips WHERE trip_key=?1;";
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            const unsigned char* s = sqlite3_column_text(st, 0);
+            res                    = s ? reinterpret_cast<const char*>(s) : "null-text";
+        }
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+    return res;
+}
+
+void test_forget_resident_race(const std::string& schema_path, const std::string& base_dir) {
+    const std::string db_path = base_dir + "/forget.db";
+    TrafficLogWriterConfig cfg;
+    cfg.db_path         = db_path;
+    cfg.schema_sql_path = schema_path;
+    cfg.recog_dim       = 4;
+    cfg.steady_clock_fn = []() { return 1000.0; };
+    cfg.system_clock_fn = []() { return 1700000000000.0; };
+    cfg.free_space_fn   = [](const std::string&, std::uint64_t& free_bytes) {
+        free_bytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+        return true;
+    };
+    const auto make_trip = [](const std::string& key, std::int64_t resident) {
+        PassengerTripRecord tr;
+        tr.trip_key       = key;
+        tr.cabin_id       = 2;
+        tr.confidence     = "high";
+        tr.identity_kind  = "resident";
+        tr.resident_id    = resident;
+        tr.identity_sim   = 0.9f;
+        tr.face_embedding = {0.5f, 0.5f, 0.5f, 0.5f};
+        tr.entered_at_ms  = 1700000000000.0;
+        return tr;
+    };
+
+    TrafficLogWriter writer(cfg);
+    CHECK(writer.start(), "writer starts for the forget-resident test");
+
+    // (1) written BEFORE the delete is noticed -> the sweep queued behind it clears the row.
+    {
+        TripAssemblerOutput out;
+        out.completed_trips.push_back(make_trip("before", 7));
+        writer.enqueue_assembler_output(out);
+    }
+    for (int i = 0; i < 200 && trip_identity(db_path, "before") == "missing"; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(trip_identity(db_path, "before") == "resident:7:1", "setup: the trip was written with its identity");
+    writer.forget_resident(7);
+    for (int i = 0; i < 300 && trip_identity(db_path, "before") != "unidentified:null:0"; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(trip_identity(db_path, "before") == "unidentified:null:0",
+          "QA race: a trip written before the delete is swept clean right after");
+
+    // (2) arrives AFTER the delete (possibly already popped from the queue) -> never carries the id.
+    {
+        TripAssemblerOutput out;
+        out.completed_trips.push_back(make_trip("after", 7));
+        out.completed_trips.push_back(make_trip("other", 8));
+        writer.enqueue_assembler_output(out);
+    }
+    for (int i = 0; i < 200 && (trip_identity(db_path, "after") == "missing" ||
+                                trip_identity(db_path, "other") == "missing"); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(trip_identity(db_path, "after") == "unidentified:null:0",
+          "QA race: a trip finished after the delete is written anonymous");
+    CHECK(trip_identity(db_path, "other") == "resident:8:1", "another resident is untouched");
+
+    // (3) hammer: many threads finishing trips of the deleted resident while it is forgotten.
+    std::atomic<bool> go{false};
+    std::vector<std::thread> producers;
+    for (int t = 0; t < 4; ++t) {
+        producers.emplace_back([&, t] {
+            while (!go.load()) std::this_thread::yield();
+            for (int i = 0; i < 50; ++i) {
+                TripAssemblerOutput out;
+                out.completed_trips.push_back(make_trip("h-" + std::to_string(t) + "-" + std::to_string(i), 9));
+                writer.enqueue_assembler_output(out);
+            }
+        });
+    }
+    go.store(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    writer.forget_resident(9);
+    for (auto& th : producers) th.join();
+    writer.close(); // flushes the queue, including the trailing sweep
+    sqlite3* db = nullptr;
+    sqlite3_open(db_path.c_str(), &db);
+    sqlite3_stmt* st = nullptr;
+    int leaked = -1, total = -1;
+    if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM passenger_trips WHERE resident_id=9 OR (trip_key LIKE 'h-%' AND face_embedding IS NOT NULL);", -1, &st, nullptr) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) leaked = sqlite3_column_int(st, 0);
+    if (st) sqlite3_finalize(st);
+    st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM passenger_trips WHERE trip_key LIKE 'h-%';", -1, &st, nullptr) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) total = sqlite3_column_int(st, 0);
+    if (st) sqlite3_finalize(st);
+    sqlite3_close(db);
+    std::printf("  hammer: %d trips written, %d still carrying the deleted resident\n", total, leaked);
+    CHECK(total > 0 && leaked == 0, "QA race: no trip of the deleted resident survives with id or embedding");
 }
 
 void test_queue_overflow_and_flush_on_close(const std::string& schema_path,
@@ -327,6 +442,7 @@ int main(int argc, char** argv) {
         "/tmp/scabin_tests/traffic_writer_test_" + std::to_string(::getpid());
 
     test_queue_overflow_and_flush_on_close(schema_path, base_dir);
+    test_forget_resident_race(schema_path, base_dir);
     test_disk_guard_and_face_jpeg_permissions(schema_path, base_dir);
     test_resident_trip_saves_png_and_embedding_when_save_all(schema_path, base_dir);
 

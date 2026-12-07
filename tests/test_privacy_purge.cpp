@@ -17,6 +17,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <thread>
 #include <unistd.h>
@@ -267,8 +268,10 @@ static void test_face_image_follows_file() {
     PurgeReport   guard_report;
     guard_purger.run_retention(NOW, guard_report);
     CHECK(fs::exists(outside), "a path outside traffic_faces is never unlinked");
-    CHECK(scalar(guard.traf, "SELECT face_image IS NULL FROM passenger_trips WHERE trip_key='evil'") == 1,
-          "but the column is still cleared");
+    CHECK(!guard_report.ok && !guard_report.error.empty(),
+          "QA: the refusal is reported, not swallowed");
+    CHECK(scalar(guard.traf, "SELECT face_image IS NOT NULL FROM passenger_trips WHERE trip_key='evil'") == 1,
+          "QA: the reference is kept so the file can still be found and audited");
 }
 
 // UT-RET-4: 2000 overdue rows, <= 500 per transaction, a second writer keeps working.
@@ -678,6 +681,270 @@ static void test_optional_stores_and_errors() {
           "image directories default next to their databases");
 }
 
+// ---- QA regression tests (07/12) ------------------------------------------------------------
+
+static bool running_as_root() {
+    return geteuid() == 0; // permission-based failures cannot be provoked as root
+}
+
+// QA P0: path containment must survive symlinks.
+static void test_symlink_containment() {
+    std::printf("test_symlink_containment\n");
+    Env env("symlink");
+    const std::int64_t rid = env.add_resident("S1", "TEST_NAME_S1");
+    const fs::path     outside_dir = env.root / "outside";
+    fs::create_directories(outside_dir);
+    touch_old(outside_dir / "victim_dir.png", 1);
+    touch_old(outside_dir / "victim_file.png", 1);
+    // (a) a symlinked DIRECTORY under traffic_faces pointing out of it
+    fs::create_directory_symlink(outside_dir, env.root / "traffic_faces" / "linkdir");
+    const std::string via_dir = (env.root / "traffic_faces" / "linkdir" / "victim_dir.png").string();
+    // (b) a symlinked FILE under traffic_faces pointing out of it
+    fs::create_symlink(outside_dir / "victim_file.png", env.root / "traffic_faces" / "linkfile.png");
+    const std::string via_file = (env.root / "traffic_faces" / "linkfile.png").string();
+    // (c) a dot-dot escape
+    touch_old(env.root / "dotdot_victim.png", 1);
+    const std::string via_dotdot = (env.root / "traffic_faces" / ".." / "dotdot_victim.png").string();
+    const std::string r          = std::to_string(rid);
+    const char*       keys[]     = {"sym_dir", "sym_file", "sym_dotdot"};
+    const std::string paths[]    = {via_dir, via_file, via_dotdot};
+    for (int i = 0; i < 3; ++i) {
+        exec(env.traf, std::string("INSERT INTO passenger_trips (trip_key, cabin_id, entered_at_ms, "
+                                   "identity_kind, resident_id, confidence, face_image) VALUES ('") +
+                           keys[i] + "', 2, " + std::to_string(NOW) + ", 'resident', " + r +
+                           ", 'high', '" + paths[i] + "');");
+    }
+    PrivacyPurger purger(env.paths, RetentionConfig{});
+    PurgeReport   report;
+    ResidentRef   ref;
+    ref.id = rid;
+    CHECK(!purger.purge_resident(ref, NOW, report) && !report.ok,
+          "QA: the purge reports that it refused to follow the symlinks");
+    CHECK(fs::exists(outside_dir / "victim_dir.png") && fs::exists(outside_dir / "victim_file.png") &&
+              fs::exists(env.root / "dotdot_victim.png"),
+          "QA: nothing outside traffic_faces was deleted through a symlink or ..");
+    CHECK(scalar(env.traf, "SELECT COUNT(*) FROM passenger_trips WHERE resident_id=" + r + " AND face_image IS NOT NULL") == 3,
+          "QA: the three references and identities are kept for a retry");
+    CHECK(scalar(env.res, "SELECT COUNT(*) FROM pending_purges") == 1, "the journal stays so the purge can resume");
+
+    // Retention aging goes through the same check.
+    Env aging("symlink_aging");
+    const fs::path out2 = aging.root / "outside";
+    fs::create_directories(out2);
+    touch_old(out2 / "old.png", 100);
+    fs::create_directory_symlink(out2, aging.root / "traffic_faces" / "lnk");
+    exec(aging.traf, "INSERT INTO passenger_trips (trip_key, cabin_id, entered_at_ms, identity_kind, confidence, "
+                     "face_image) VALUES ('old', 2, " + std::to_string(NOW - 100 * DAY_MS) + ", 'visitor', 'high', '" +
+                         (aging.root / "traffic_faces" / "lnk" / "old.png").string() + "');");
+    PrivacyPurger aging_purger(aging.paths, RetentionConfig{});
+    PurgeReport   aging_report;
+    aging_purger.run_retention(NOW, aging_report);
+    CHECK(fs::exists(out2 / "old.png") && !aging_report.ok,
+          "QA: retention aging also refuses the symlinked directory and says so");
+}
+
+// QA P0: journal failures must stop the purge before data is lost, or be reported.
+static void test_journal_errors_are_not_ignored() {
+    std::printf("test_journal_errors_are_not_ignored\n");
+    const char* make_journal =
+        "CREATE TABLE IF NOT EXISTS pending_purges (resident_id INTEGER PRIMARY KEY, ext_id TEXT, "
+        "step INTEGER NOT NULL DEFAULT 0, requested_at_ms INTEGER NOT NULL);";
+    // (a) the journal cannot be written: nothing may be deleted.
+    {
+        Env env("journal_insert");
+        const std::int64_t rid = env.add_resident("J1", "TEST_NAME_J1");
+        env.add_embedding(rid);
+        exec(env.res, make_journal);
+        exec(env.res, "CREATE TRIGGER no_journal BEFORE INSERT ON pending_purges BEGIN SELECT RAISE(ABORT, 'disk full'); END;");
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        PurgeReport   report;
+        ResidentRef   ref;
+        ref.id = rid;
+        CHECK(!purger.purge_resident(ref, NOW, report) && !report.ok,
+              "QA: a journal insert failure aborts the purge");
+        CHECK(scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(rid)) == 1 &&
+                  scalar(env.res, "SELECT COUNT(*) FROM embeddings WHERE resident_id=" + std::to_string(rid)) == 1,
+              "QA: no resident data was deleted without a journal");
+    }
+    // (b) the step update fails after the resident is gone: reported, journal row still resumes it.
+    {
+        Env env("journal_update");
+        std::int64_t rid = 0;
+        seed_full_resident(env, "J2", "TEST_NAME_J2", rid);
+        exec(env.res, make_journal);
+        exec(env.res, "CREATE TRIGGER no_update BEFORE UPDATE ON pending_purges BEGIN SELECT RAISE(ABORT, 'io error'); END;");
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        PurgeReport   report;
+        ResidentRef   ref;
+        ref.id = rid;
+        CHECK(!purger.purge_resident(ref, NOW, report) && !report.ok && !report.error.empty(),
+              "QA: a journal update failure is reported");
+        CHECK(scalar(env.res, "SELECT step FROM pending_purges WHERE resident_id=" + std::to_string(rid)) == 0,
+              "QA: the journal still says step 0, so a resume repeats the idempotent steps");
+        exec(env.res, "DROP TRIGGER no_update;");
+        PurgeReport again;
+        CHECK(purger.purge_resident(ref, NOW, again) && again.ok &&
+                  scalar(env.res, "SELECT COUNT(*) FROM pending_purges") == 0 && audit_all_zero(purger, rid),
+              "QA: after the fault is gone the purge completes and audits clean");
+    }
+    // (c) the journal row cannot be removed at the end.
+    {
+        Env env("journal_delete");
+        std::int64_t rid = 0;
+        seed_full_resident(env, "J3", "TEST_NAME_J3", rid);
+        exec(env.res, make_journal);
+        exec(env.res, "CREATE TRIGGER no_delete BEFORE DELETE ON pending_purges BEGIN SELECT RAISE(ABORT, 'io error'); END;");
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        PurgeReport   report;
+        ResidentRef   ref;
+        ref.id = rid;
+        CHECK(!purger.purge_resident(ref, NOW, report) && !report.ok,
+              "QA: a journal cleanup failure is reported, not swallowed");
+        exec(env.res, "DROP TRIGGER no_delete;");
+        PurgeReport again;
+        CHECK(purger.resume_pending(NOW, again) && scalar(env.res, "SELECT COUNT(*) FROM pending_purges") == 0,
+              "QA: the next run clears the leftover journal row");
+    }
+}
+
+// QA P0: a file that cannot be removed keeps its reference and fails the step.
+static void test_unremovable_files_are_reported() {
+    std::printf("test_unremovable_files_are_reported\n");
+    if (running_as_root()) {
+        std::printf("  (skipped: running as root, permissions cannot be used to force a failure)\n");
+        return;
+    }
+    Env env("unremovable");
+    std::int64_t rid = 0;
+    seed_full_resident(env, "U1", "TEST_NAME_U1", rid);
+    const fs::path locked_dir = env.root / "traffic_faces";
+    ::chmod(locked_dir.c_str(), 0555); // the files inside cannot be unlinked
+    PrivacyPurger purger(env.paths, RetentionConfig{});
+    PurgeReport   report;
+    ResidentRef   ref;
+    ref.id = rid;
+    const bool ok = purger.purge_resident(ref, NOW, report);
+    CHECK(!ok && !report.ok, "QA: an unlink failure fails the purge instead of passing silently");
+    CHECK(scalar(env.traf, "SELECT COUNT(*) FROM passenger_trips WHERE trip_key LIKE 'res_U1_a' AND face_image IS NOT NULL AND resident_id IS NOT NULL") == 1,
+          "QA: the row keeps its face_image and identity, so the file is still findable");
+    AuditReport audit;
+    std::string error;
+    purger.audit(rid, NOW, audit, error);
+    CHECK(audit.counts["S7.face_images"] >= 1, "QA: the audit does not report clean while a file is left");
+    ::chmod(locked_dir.c_str(), 0755);
+    PurgeReport again;
+    CHECK(purger.purge_resident(ref, NOW, again) && again.ok && audit_all_zero(purger, rid),
+          "QA: once the file can be removed the retry finishes and the audit is clean");
+
+    // Aging: an overdue image that cannot be removed keeps its reference too.
+    Env aging("unremovable_aging");
+    const std::string path = aging.add_trip("overdue", 60, "NULL", "NULL", false, true, "visitor");
+    ::chmod((aging.root / "traffic_faces").c_str(), 0555);
+    PrivacyPurger aging_purger(aging.paths, RetentionConfig{});
+    PurgeReport   aging_report;
+    aging_purger.run_retention(NOW, aging_report);
+    CHECK(!aging_report.ok && fs::exists(path) &&
+              scalar(aging.traf, "SELECT face_image IS NOT NULL FROM passenger_trips WHERE trip_key='overdue'") == 1,
+          "QA: aging keeps the reference and reports when the file cannot be deleted");
+    ::chmod((aging.root / "traffic_faces").c_str(), 0755);
+
+    // Cabin portraits (S4): a directory that cannot be emptied fails the step.
+    Env faces("unremovable_cabin");
+    std::int64_t frid = 0;
+    seed_full_resident(faces, "U2", "TEST_NAME_U2", frid);
+    const fs::path sub = fs::path(faces.paths.cabin_faces_dir) / std::to_string(frid) / "sub";
+    fs::create_directories(sub);
+    touch_old(sub / "emb_9.png", 1);
+    ::chmod(sub.c_str(), 0555);
+    PrivacyPurger faces_purger(faces.paths, RetentionConfig{});
+    PurgeReport   faces_report;
+    ResidentRef   faces_ref;
+    faces_ref.id = frid;
+    CHECK(!faces_purger.purge_resident(faces_ref, NOW, faces_report) && !faces_report.ok,
+          "QA: a portrait directory that cannot be removed fails the purge");
+    ::chmod(sub.c_str(), 0755);
+    PurgeReport faces_again;
+    CHECK(faces_purger.purge_resident(faces_ref, NOW, faces_again) && faces_again.ok,
+          "QA: and the retry succeeds once it can");
+}
+
+// QA P1: the cascade respects batch_rows.
+static void test_cascade_respects_batch_rows() {
+    std::printf("test_cascade_respects_batch_rows\n");
+    Env env("cascade_batch");
+    const std::int64_t rid = env.add_resident("C1", "TEST_NAME_C1");
+    exec(env.res, "BEGIN;");
+    for (int i = 0; i < 1300; ++i) env.add_event(std::to_string(rid), "matched", 1, false);
+    exec(env.res, "COMMIT;");
+    PrivacyPurger purger(env.paths, RetentionConfig{});
+    PurgeReport   report;
+    ResidentRef   ref;
+    ref.id = rid;
+    CHECK(purger.purge_resident(ref, NOW, report) && report.ok, "a resident with 1300 events is purged");
+    CHECK(report.max_rows_per_tx > 0 && report.max_rows_per_tx <= 500,
+          "QA: no cascade transaction touched more than 500 rows");
+    CHECK(report.transactions >= 3, "QA: the 1300 events took at least three transactions");
+    CHECK(scalar(env.res, "SELECT COUNT(*) FROM match_events") == 0 &&
+              scalar(env.res, "SELECT COUNT(*) FROM residents") == 0,
+          "events and resident are gone");
+
+    // Events logged while the purge is running must not be orphaned by ON DELETE SET NULL.
+    Env live("cascade_live");
+    const std::int64_t rid2 = live.add_resident("C2", "TEST_NAME_C2");
+    exec(live.res, "BEGIN;");
+    for (int i = 0; i < 2000; ++i) live.add_event(std::to_string(rid2), "matched", 1, false);
+    exec(live.res, "COMMIT;");
+    std::atomic<bool> stop{false};
+    std::thread       app([&] {
+        sqlite3* db = nullptr;
+        sqlite3_open(live.paths.resident_db.c_str(), &db);
+        sqlite3_busy_timeout(db, 5000);
+        sqlite3_exec(db, "PRAGMA foreign_keys=ON;", nullptr, nullptr, nullptr);
+        while (!stop.load()) {
+            const std::string sql = "INSERT INTO match_events (ts, cabin_id, resident_id, action) VALUES ('" +
+                                    format_sqlite_utc(NOW) + "', 1, " + std::to_string(rid2) + ", 'matched');";
+            sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr); // fails with an FK error once the resident is gone
+            std::this_thread::sleep_for(std::chrono::microseconds(300));
+        }
+        sqlite3_close(db);
+    });
+    PrivacyPurger live_purger(live.paths, RetentionConfig{});
+    PurgeReport   live_report;
+    ResidentRef   live_ref;
+    live_ref.id = rid2;
+    const bool live_ok = live_purger.purge_resident(live_ref, NOW, live_report);
+    stop.store(true);
+    app.join();
+    CHECK(live_ok && live_report.ok, "the purge completes while the app keeps logging events");
+    CHECK(scalar(live.res, "SELECT COUNT(*) FROM match_events WHERE resident_id IS NULL") == 0 &&
+              scalar(live.res, "SELECT COUNT(*) FROM match_events") == 0,
+          "QA: no event survived as an orphan row of the deleted resident");
+}
+
+// QA P0 (race): trips the running app wrote before it noticed the delete are swept afterwards.
+static void test_sweep_after_delete() {
+    std::printf("test_sweep_after_delete\n");
+    Env env("sweep");
+    std::int64_t rid = 0;
+    seed_full_resident(env, "W1", "TEST_NAME_W1", rid);
+    // The resident row is already gone (hot reload not yet seen by the app) ...
+    exec(env.res, "DELETE FROM residents WHERE id=" + std::to_string(rid) + ";");
+    // ... and the app still writes a trip with the old identity and a face image.
+    const std::string late = env.add_trip("late_write", 0, std::to_string(rid), "NULL", true, true);
+    std::string       error;
+    CHECK(scrub_resident_in_traffic_db(env.paths.traffic_db, env.paths.traffic_faces_dir, rid, NOW, 500, error),
+          "the sweep succeeds");
+    CHECK(scalar(env.traf, "SELECT COUNT(*) FROM passenger_trips WHERE resident_id=" + std::to_string(rid)) == 0 &&
+              scalar(env.traf, "SELECT COUNT(*) FROM passenger_trips WHERE trip_key='late_write' AND face_embedding IS NULL AND face_image IS NULL") == 1 &&
+              !fs::exists(late),
+          "QA: a late-written trip loses identity, embedding and image file");
+    CHECK(scrub_resident_in_traffic_db(env.paths.traffic_db, env.paths.traffic_faces_dir, rid, NOW, 500, error),
+          "the sweep is idempotent");
+    CHECK(scrub_resident_in_traffic_db((env.root / "absent.db").string(), "", rid, NOW, 500, error) &&
+              !fs::exists(env.root / "absent.db"),
+          "a missing traffic.db is skipped, never created");
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: %s <traffic_schema.sql> <residents_schema.sql>\n", argv[0]);
@@ -702,6 +969,11 @@ int main(int argc, char** argv) {
     test_orphan_cleanup();
     test_visitors_audit_and_people_orphans();
     test_optional_stores_and_errors();
+    test_symlink_containment();
+    test_journal_errors_are_not_ignored();
+    test_unremovable_files_are_reported();
+    test_cascade_respects_batch_rows();
+    test_sweep_after_delete();
     std::printf("\n[test_privacy_purge] %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

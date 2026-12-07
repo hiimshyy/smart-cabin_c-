@@ -46,6 +46,13 @@ Hot reload mỗi 1000 ms đã có sẵn (xoá danh tính track). Thêm: khi cata
 ## RES-R5: Kiểm tra sót dữ liệu
 `traffic_admin privacy audit [--resident-id N] [--strict] [--json]`. Chỉ đọc, chỉ số. `--strict` trả exit 3 nếu còn tham chiếu. Chế độ toàn cục đếm quá hạn và mồ côi.
 
+## Sửa theo review QA 07/12 (commit sửa lỗi)
+- **Symlink:** `safe_unlink()` chỉ xoá tệp thường (không phải symlink) có thư mục cha *thật* (đã resolve symlink) nằm trong `traffic_faces/` thật; ngoài ra từ chối. Áp dụng cho xoá cư dân, aging S7 và quét sau xoá.
+- **Lỗi bị nuốt:** unlink hỏng hoặc bị từ chối thì **giữ nguyên `face_image` và danh tính chuyến**, báo `report.ok=false`, bước chưa đánh dấu xong (journal còn) để thử lại; audit vẫn thấy tham chiếu. `remove_all` thư mục chân dung, tệp video/ảnh quá hạn, tệp chân dung mồ côi cũng báo lỗi. Lỗi ghi/cập nhật/xoá `pending_purges` được kiểm tra: lỗi ghi journal huỷ cả lệnh **trước khi** xoá gì.
+- **Giao dịch cascade:** `match_events` của cư dân xoá theo lô ≤ `batch_rows`, dòng `residents` xoá sau cùng trong giao dịch chỉ chạy khi không còn event nào (event mới ghi trong lúc xoá không bị mồ côi).
+- **Race ghi lại dữ liệu:** `TrafficLogWriter::forget_resident()` nhớ id đã xoá; mọi chuyến của tiến trình này, kể cả chuyến worker đã lấy khỏi hàng đợi, bị gỡ danh tính/embedding/ảnh ngay trước khi ghi; một mục `ScrubResident` xếp ngay sau đó quét `traffic.db` (`scrub_resident_in_traffic_db`) cho các chuyến đã ghi trước khi app nhận ra. Không phụ thuộc worker retention.
+- **"Mặc định tắt":** chỉ **worker mới** (`PrivacyPurgeWorker`) là opt-in. Purge cũ trong `TrafficLogWriter` (730/90/30 ngày) có từ trước và **vẫn chạy như cũ** khi không có `--retention-config`; khi có JSON, ba kỳ hạn đó theo JSON và **0 nghĩa là không áp dụng** (`purge_expired(…, 0, …)` và `prune_face_files` không xoá theo tuổi). Chờ anh Sỹ quyết có tắt hẳn purge cũ hay không.
+
 ## Chưa làm / chưa có bằng chứng
 - S5 Mongo và thư mục ảnh đăng ký: thuộc `face_core.js` (đã giữ thứ tự), chưa chạy với Mongo thật.
 - S6 thư mục `faces/` trong repo, S14 log (đã có 14 ngày), S16 log PM2: ngoài code C++; chưa kiểm tra PM2 trên board.

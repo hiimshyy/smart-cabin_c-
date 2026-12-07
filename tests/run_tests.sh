@@ -315,7 +315,7 @@ if [ "$SQLITE_INC" != "MISSING" ]; then
     echo ""
     echo "== TrafficLogWriter =="
     g++ -std=c++17 -Isrc $SQLITE_INC $(pkg-config --cflags opencv4) \
-        tests/test_traffic_log_writer.cpp src/traffic_log_writer.cpp src/visitor_gallery.cpp \
+        tests/test_traffic_log_writer.cpp src/traffic_log_writer.cpp src/privacy_purge.cpp src/visitor_gallery.cpp \
         src/traffic_db.cpp src/resident_db.cpp src/match_engine.cpp src/trip_assembler.cpp \
         src/elevator_state.cpp src/elevator_registers.cpp src/edge_json.cpp \
         src/call_tracker.cpp src/floor_call_coordinator.cpp src/log/logger.cpp \
