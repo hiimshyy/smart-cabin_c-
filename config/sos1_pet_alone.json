@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "occupancy": {
+    "max_count": 0,
+    "empty_reconcile_s": 20,
+    "empty_max_gap_ms": 1500,
+    "idle_person_interval_ms": 1000
+  },
+  "pet_alone": {
+    "enable": 1,
+    "alone_hold_s": 10,
+    "end_clear_s": 5,
+    "cooldown_s": 30,
+    "animal_window_runs": 5,
+    "animal_window_min_hits": 3,
+    "animal_clear_s": 5,
+    "require_certain_count": 1,
+    "event_queue_capacity": 32
+  }
+}

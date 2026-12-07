@@ -361,3 +361,13 @@ Chưa có test tự động cho phần "log không PII" của Property 12; phầ
 ### Replay và live tests
 
 Đã replay qua NPU bằng hai recording camera thật. Video một chu kỳ đạt `0 → 1 → 0`; video fast-entry/lưỡng lự từng tái hiện lỗi và sau sửa sticky-band đạt `0 → 1 → 0 → 1 → 0` trên đủ 1.347 frame. Live camera trước bản sửa cuối đã giúp tái hiện lỗi, nhưng chưa live-retest sau bản sửa sticky-band cuối; stress test nhiều người và soak test service vẫn hoãn. Xem trạng thái bàn giao chi tiết tại `handoff.md`.
+
+## Bổ sung W6 (07/12/2026): thiết kế OCC-R7 → R11
+
+- `OccupancyCounter` nhận thêm `OccupancyLimits{max_count}` (tham số cuối của constructor, mặc định 0 = không trần). `admit_entry()` chặn ENTRY vượt trần. `set_uncertain(reason)` đếm lý do vào `uncertain_reason_counts()` và log khi `Certain → Uncertain`. `diagnostics()` trả bộ đếm OCC-R10. `reconcile_visual_empty()` = log + `reconcile_empty()`; `reconcile()` xoá `drift_suspect`.
+- `OccupancyStateHolder::set_max_count()` + `load()`: áp OCC-R7.3/R7.4 ngay khi nạp file. `OccupancyState::drift_suspect` là gợi ý runtime, không ghi xuống file (schema state v1 giữ nguyên).
+- `OccupancyGuard` (`src/occupancy_guard.*`) là máy trạng thái thuần: `on_yolo_run(counter, PersonObservation)` gọi sau mỗi lần YOLO, `on_no_frame()` khi RTSP outage. Không I/O, không khoá. `main.cpp` tính `PersonObservation` từ `track_views` (Tracked|Lost) và `persons` (score ≥ `--person-thr`).
+- `DoorInferenceScheduler::set_idle_person_interval_ms()`: `Idle` chạy YOLO theo chu kỳ này. `main.cpp` chỉ đặt khi có occupancy counter.
+- Ngưỡng: `src/sos1_config.*` + `config/sos1_pet_alone.json`. Thứ tự ưu tiên: mặc định trong struct < JSON (`--sos1-config`) < CLI (`--pet-alone-hold-s`, `--pet-alone-enable`). Test `test_sos1_config` giữ JSON và mặc định không lệch nhau.
+- Luồng frame: `counter.update()` → `guard.on_yolo_run()` (có thể reconcile) → `PetAloneRule.update()` → `set_occupancy`/`trip_assembler->on_occupancy()` dùng count sau reconcile.
+- Giới hạn đã biết: người đứng ở góc chết camera bị coi là "cabin trống" sau `empty_reconcile_s`. AC-OCC-3 chỉ ghi nhận, không chấm.

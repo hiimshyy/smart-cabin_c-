@@ -103,8 +103,11 @@ static void test_round_trip_and_atomic_preservation() {
     OccupancyStateHolder loaded(path.string());
     CHECK(loaded.load(error), "saved state loads");
     const OccupancyState state = loaded.get();
-    CHECK(state.count == 3 && state.confidence == OccupancyConfidence::Certain,
-          "count and confidence round trip");
+    // OCC-R7.4 (spec change): a restored count > 0 always comes back Uncertain
+    // because track lineage is lost across a restart. This replaced the old
+    // "count and confidence round trip" expectation (Certain).
+    CHECK(state.count == 3 && state.confidence == OccupancyConfidence::Uncertain,
+          "restored count > 0 comes back uncertain (OCC-R7.4)");
     CHECK(state.generation == 1 && state.saved_at_ms > 1000000000000.0,
           "generation and wall-clock timestamp round trip");
 
@@ -172,14 +175,65 @@ static void test_bounded_throttled_worker_and_close_flush() {
     OccupancyStateHolder final_state(path.string());
     CHECK(final_state.load(error), "flushed state loads");
     CHECK(final_state.get().count == 7 &&
-              final_state.get().confidence == OccupancyConfidence::Certain,
-          "bounded pending slot keeps and flushes newest snapshot");
+              final_state.get().confidence == OccupancyConfidence::Uncertain,
+          "bounded pending slot keeps and flushes newest snapshot (restored uncertain)");
     CHECK(final_state.get().generation == 3, "coalesced changes retain generation");
+}
+
+static OccupancyState save_and_reload(const char* file, int count, OccupancyConfidence confidence,
+                                      int max_count, std::string& captured_error) {
+    const fs::path path = temp_dir() / file;
+    {
+        OccupancyStateHolder writer(path.string());
+        writer.set(count, confidence);
+        std::string error;
+        writer.save(error);
+    }
+    OccupancyStateHolder reader(path.string());
+    reader.set_max_count(max_count);
+    reader.load(captured_error);
+    return reader.get();
+}
+
+// UT-OCC-2 / UT-OCC-3 (OCC-R7.3, R7.4).
+static void test_restore_policy() {
+    std::printf("test_restore_policy\n");
+    std::string error;
+
+    OccupancyState state = save_and_reload("restore-1492.json", 1492, OccupancyConfidence::Certain,
+                                           15, error);
+    CHECK(state.count == 0 && state.confidence == OccupancyConfidence::Uncertain &&
+              state.drift_suspect,
+          "UT-OCC-2: count=1492 loads as 0, Uncertain, drift_suspect");
+
+    state = save_and_reload("restore-3.json", 3, OccupancyConfidence::Certain, 15, error);
+    CHECK(state.count == 3 && state.confidence == OccupancyConfidence::Uncertain &&
+              !state.drift_suspect,
+          "UT-OCC-3: count=3 certain loads as 3, Uncertain");
+
+    state = save_and_reload("restore-15.json", 15, OccupancyConfidence::Certain, 15, error);
+    CHECK(state.count == 15 && state.confidence == OccupancyConfidence::Uncertain &&
+              !state.drift_suspect,
+          "count == max_count is plausible");
+
+    state = save_and_reload("restore-16.json", 16, OccupancyConfidence::Certain, 15, error);
+    CHECK(state.count == 0 && state.drift_suspect, "count == max_count + 1 is implausible");
+
+    state = save_and_reload("restore-0.json", 0, OccupancyConfidence::Certain, 15, error);
+    CHECK(state.count == 0 && state.confidence == OccupancyConfidence::Certain &&
+              !state.drift_suspect,
+          "an empty certain cabin stays certain");
+
+    state = save_and_reload("restore-nocap.json", 1492, OccupancyConfidence::Certain, 0, error);
+    CHECK(state.count == 1492 && state.confidence == OccupancyConfidence::Uncertain &&
+              !state.drift_suspect,
+          "max_count=0 disables the cap but the restore is still uncertain");
 }
 
 int main() {
     test_missing_corrupt_and_warning();
     test_round_trip_and_atomic_preservation();
+    test_restore_policy();
     test_bounded_throttled_worker_and_close_flush();
     fs::remove_all(temp_dir());
     std::printf("\n[test_occupancy_state] %d checks, %d failed\n", checks, failed);

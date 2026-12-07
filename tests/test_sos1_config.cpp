@@ -1,0 +1,115 @@
+// Occupancy-guard + pet-alone thresholds come from a JSON file, not from code.
+// Run from the repo root:  test_sos1_config [config/sos1_pet_alone.json]
+
+#include "sos1_config.h"
+
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+
+static int checks = 0;
+static int failed = 0;
+
+#define CHECK(condition, message)                                                                  \
+    do {                                                                                           \
+        ++checks;                                                                                  \
+        if (!(condition)) {                                                                        \
+            ++failed;                                                                              \
+            std::printf("  FAIL: %s (line %d)\n", message, __LINE__);                              \
+        }                                                                                          \
+    } while (0)
+
+static std::string write_temp(const char* name, const std::string& body) {
+    static const fs::path dir = fs::temp_directory_path() / ("sos1-config-" + std::to_string(getpid()));
+    fs::create_directories(dir);
+    const fs::path path = dir / name;
+    std::ofstream(path) << body;
+    return path.string();
+}
+
+static bool same(const Sos1Config& a, const Sos1Config& b) {
+    return a.occupancy.max_count == b.occupancy.max_count &&
+           a.occupancy.empty_reconcile_s == b.occupancy.empty_reconcile_s &&
+           a.occupancy.empty_max_gap_ms == b.occupancy.empty_max_gap_ms &&
+           a.occupancy.idle_person_interval_ms == b.occupancy.idle_person_interval_ms &&
+           a.pet.enable == b.pet.enable && a.pet.alone_hold_s == b.pet.alone_hold_s &&
+           a.pet.end_clear_s == b.pet.end_clear_s && a.pet.cooldown_s == b.pet.cooldown_s &&
+           a.pet.animal_window_runs == b.pet.animal_window_runs &&
+           a.pet.animal_window_min_hits == b.pet.animal_window_min_hits &&
+           a.pet.animal_clear_s == b.pet.animal_clear_s &&
+           a.pet.require_certain_count == b.pet.require_certain_count &&
+           a.pet.event_queue_capacity == b.pet.event_queue_capacity;
+}
+
+int main(int argc, char** argv) {
+    const std::string shipped = argc > 1 ? argv[1] : "config/sos1_pet_alone.json";
+    std::string       error;
+
+    // The proposed (not yet frozen) defaults from the Analyst/Research specs.
+    const Sos1Config defaults;
+    CHECK(defaults.occupancy.empty_reconcile_s == 20.0 &&
+              defaults.occupancy.empty_max_gap_ms == 1500.0 &&
+              defaults.occupancy.idle_person_interval_ms == 1000.0 &&
+              defaults.occupancy.max_count == 0,
+          "occupancy defaults follow the spec proposal");
+    CHECK(defaults.pet.alone_hold_s == 10.0 && defaults.pet.end_clear_s == 5.0 &&
+              defaults.pet.cooldown_s == 30.0 && defaults.pet.animal_window_runs == 5 &&
+              defaults.pet.animal_window_min_hits == 3 && defaults.pet.animal_clear_s == 5.0 &&
+              defaults.pet.event_queue_capacity == 32 && defaults.pet.enable,
+          "pet-alone defaults follow the spec proposal");
+    CHECK(validate_sos1_config(defaults, error), "defaults validate");
+
+    // The shipped file must not drift from the compiled defaults.
+    Sos1Config loaded;
+    CHECK(load_sos1_config(shipped, loaded, error), "shipped config/sos1_pet_alone.json loads");
+    CHECK(same(loaded, defaults), "shipped JSON equals the compiled defaults");
+
+    // Overrides come from the file.
+    const std::string custom = write_temp(
+        "custom.json",
+        R"({"version":1,"occupancy":{"max_count":12,"empty_reconcile_s":30,"idle_person_interval_ms":500},
+            "pet_alone":{"enable":false,"alone_hold_s":8.5,"require_certain_count":0}})");
+    Sos1Config overridden;
+    CHECK(load_sos1_config(custom, overridden, error), "custom config loads");
+    CHECK(overridden.occupancy.max_count == 12 && overridden.occupancy.empty_reconcile_s == 30.0 &&
+              overridden.occupancy.idle_person_interval_ms == 500.0 &&
+              overridden.occupancy.empty_max_gap_ms == 1500.0,
+          "occupancy values override, missing keys keep the default");
+    CHECK(!overridden.pet.enable && overridden.pet.alone_hold_s == 8.5 &&
+              !overridden.pet.require_certain_count && overridden.pet.cooldown_s == 30.0,
+          "pet values override, bool accepts false and 0");
+    CHECK(resolve_max_count(overridden.occupancy, 15) == 12 &&
+              resolve_max_count(defaults.occupancy, 15) == 15,
+          "max_count 0 falls back to --traffic-cabin-capacity");
+
+    // Rejections leave the output untouched and say why.
+    Sos1Config untouched = defaults;
+    CHECK(!load_sos1_config(write_temp("bad1.json", R"({"pet_alone":{"alone_hold_s":-1}})"),
+                            untouched, error) && !error.empty() && same(untouched, defaults),
+          "negative alone_hold_s rejected");
+    CHECK(!load_sos1_config(write_temp("bad2.json", R"({"pet_alone":{"animal_window_runs":3,
+                                       "animal_window_min_hits":4}})"),
+                            untouched, error),
+          "min_hits above window rejected");
+    CHECK(!load_sos1_config(write_temp("bad3.json", R"({"occupancy":{"empty_reconcile_s":"20"}})"),
+                            untouched, error),
+          "string where a number is required rejected");
+    CHECK(!load_sos1_config(write_temp("bad4.json", R"({"occupancy":{"idle_person_interval_ms":2000}})"),
+                            untouched, error),
+          "idle interval above empty_max_gap_ms rejected (window could never fill)");
+    CHECK(!load_sos1_config(write_temp("bad5.json", "{not json"), untouched, error),
+          "malformed JSON rejected");
+    CHECK(!load_sos1_config(write_temp("bad6.json", R"({"version":2})"), untouched, error),
+          "unknown version rejected");
+    CHECK(!load_sos1_config("/nonexistent/sos1.json", untouched, error), "missing file rejected");
+    CHECK(same(untouched, defaults), "failed loads never modify the output");
+
+    fs::remove_all(fs::temp_directory_path() / ("sos1-config-" + std::to_string(getpid())));
+    std::printf("\n[test_sos1_config] %d checks, %d failed\n", checks, failed);
+    return failed ? 1 : 0;
+}

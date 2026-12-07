@@ -54,6 +54,9 @@ APP_ONLY_SRCS := $(SRC_DIR)/app_config.cpp \
                  $(SRC_DIR)/occupancy_config.cpp \
                  $(SRC_DIR)/occupancy_state.cpp \
                  $(SRC_DIR)/occupancy_counter.cpp \
+                 $(SRC_DIR)/occupancy_guard.cpp \
+                 $(SRC_DIR)/pet_alone_rule.cpp \
+                 $(SRC_DIR)/sos1_config.cpp \
                  $(SRC_DIR)/trip_assembler.cpp \
                  $(SRC_DIR)/traffic_db.cpp \
                  $(SRC_DIR)/visitor_gallery.cpp \

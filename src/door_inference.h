@@ -28,6 +28,12 @@ const char* door_inference_state_name(DoorInferenceState state);
 
 class DoorInferenceScheduler {
 public:
+    // OCC-R9: YOLO cadence while Idle (cabin empty, door closed, grace over).
+    // 0 keeps the legacy behaviour (no YOLO in Idle). SCRFD and recog never run
+    // in Idle regardless.
+    void set_idle_person_interval_ms(double interval_ms) {
+        idle_person_interval_ms_ = interval_ms > 0.0 ? interval_ms : 0.0;
+    }
     DoorRunPlan plan(double now_ms, DoorSignal door, DoorTrackSummary tracks);
     // Re-evaluate the face gate after YOLO creates/confirms a track this frame.
     bool face_after_person(double now_ms, DoorTrackSummary tracks);
@@ -40,4 +46,5 @@ private:
     double next_face_ms_ = 0.0;
     double last_presence_ms_ = -1.0;
     double last_close_ms_ = -1.0;
+    double idle_person_interval_ms_ = 0.0;
 };

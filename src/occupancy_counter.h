@@ -6,6 +6,8 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -27,6 +29,20 @@ struct OccupancySnapshot {
     bool                                       pipeline_unreliable = false;
 };
 
+// Cumulative counters since app start (OCC-R10). Numbers only, no PII.
+struct OccupancyDiagnostics {
+    std::uint64_t entries                = 0; // occ_in
+    std::uint64_t exits                  = 0; // occ_out
+    std::uint64_t unassigned_exits       = 0; // occ_unassigned_exit
+    std::uint64_t over_capacity_entries  = 0; // occ_over_cap
+    std::uint64_t reconcile_visual_empty = 0; // occ_reconcile
+};
+
+// OCC-R7. max_count == 0 disables the cap (legacy behaviour).
+struct OccupancyLimits {
+    int max_count = 0;
+};
+
 using OccupancyStateChangeCallback = std::function<void(int, OccupancyConfidence)>;
 using OccupancyTrackTraceCallback  = std::function<void(int, int, int, bool, bool)>;
 
@@ -34,13 +50,46 @@ class OccupancyCounter {
 public:
     OccupancyCounter(OccupancyConfig cfg, OccupancyState initial_state,
                      OccupancyStateChangeCallback state_change = {},
-                     OccupancyTrackTraceCallback  track_trace  = {});
+                     OccupancyTrackTraceCallback  track_trace  = {},
+                     OccupancyLimits              limits       = {});
 
     OccupancySnapshot update(const std::vector<TrackView>& tracks, int frame_w, int frame_h,
                              double timestamp_ms, bool frame_valid, bool tracking_unreliable);
 
     void reconcile(int count);
     void reconcile_empty();
+
+    // OCC-R8: reset to 0/Certain because the cabin was visually empty long
+    // enough. Logs the reason and the count before the reset, clears
+    // drift_suspect.
+    void reconcile_visual_empty(double timestamp_ms);
+
+    // True when the published count is not a trustworthy "0": count > 0,
+    // Uncertain, or drift_suspect. The visual-empty monitor only reconciles then.
+    bool needs_reconcile() const {
+        return count_ > 0 || confidence_ == OccupancyConfidence::Uncertain || drift_suspect_;
+    }
+
+    // Set when the count hit max_count or the restored state was implausible.
+    // Only reconcile clears it; ENTRY/EXIT never do.
+    bool drift_suspect() const {
+        return drift_suspect_;
+    }
+    int max_count() const {
+        return limits_.max_count;
+    }
+    const OccupancyDiagnostics& diagnostics() const {
+        return diagnostics_;
+    }
+    // How often each set_uncertain() reason fired (calls, not episodes).
+    const std::map<std::string, std::uint64_t>& uncertain_reason_counts() const {
+        return uncertain_reasons_;
+    }
+
+    // PET-R1: is a normalized-foot point on the inside of the counting zone
+    // (in the zone polygon or on the +1 side)? False if the geometry is invalid.
+    bool point_in_cabin(float nx, float ny) const;
+    bool box_foot_in_cabin(const BoxF& box, int frame_w, int frame_h) const;
 
     int count() const {
         return count_;
@@ -103,10 +152,16 @@ private:
     std::vector<ZoneGeometry>           zone_geom_;
     std::unordered_map<int, TrackState> tracks_;
     std::vector<Ghost>                  ghosts_;
+    OccupancyLimits                     limits_;
+    OccupancyDiagnostics                diagnostics_;
+    bool                                drift_suspect_ = false;
+    std::map<std::string, std::uint64_t> uncertain_reasons_;
 
     std::vector<std::pair<int, std::uint64_t>> collect_track_occupants() const;
 
     void set_uncertain(const char* reason);
+    // OCC-R7.2: false (and counted, Uncertain, drift_suspect) when count is at max_count.
+    bool admit_entry();
     void notify_if_changed(int previous_count, OccupancyConfidence previous_confidence);
     void remove_expired_ghosts(double now_ms);
     bool try_transfer_ghost(int track_id, float nx, float ny, double now_ms);

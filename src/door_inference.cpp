@@ -52,7 +52,7 @@ DoorRunPlan DoorInferenceScheduler::plan(double now_ms, DoorSignal door,
     result.state = next;
     double person_interval = 0.0;
     switch (next) {
-        case DoorInferenceState::Idle: break;
+        case DoorInferenceState::Idle: person_interval = idle_person_interval_ms_; break;
         case DoorInferenceState::DoorOpen: person_interval = 1000.0 / 15.0; break;
         case DoorInferenceState::Occupied: person_interval = tracks.unresolved > 0 ? 100.0 : 200.0; break;
         case DoorInferenceState::EmptyGrace: person_interval = 200.0; break;

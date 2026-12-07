@@ -230,6 +230,16 @@ SystemOccupancySnapshot SystemMetrics::occupancy_snapshot() const {
             (packed & UNCERTAIN_BIT) != 0};
 }
 
+void SystemMetrics::set_occupancy_diag(const SystemOccupancyDiag& diag) {
+    std::lock_guard<std::mutex> lock(occ_diag_mtx_);
+    occ_diag_ = diag;
+}
+
+SystemOccupancyDiag SystemMetrics::occupancy_diag() const {
+    std::lock_guard<std::mutex> lock(occ_diag_mtx_);
+    return occ_diag_;
+}
+
 void SystemMetrics::set_traffic(const SystemTrafficSnapshot& snapshot) {
     std::lock_guard<std::mutex> lock(traffic_mtx_);
     traffic_snapshot_ = snapshot;
@@ -315,18 +325,25 @@ void SystemMetrics::worker_loop() {
 
         const SystemOccupancySnapshot occupancy = occupancy_snapshot();
         const SystemTrafficSnapshot   traffic   = traffic_snapshot();
+        const SystemOccupancyDiag     occ_diag  = occupancy_diag();
         if (traffic.enabled) {
             if (occupancy.enabled) {
                 LOG_INFO("traffic",
                          "health occupancy=%d%s open_trips=%zu open_calls=%zu visitors=%llu "
-                         "reg_age_ms=%lld reg_inv=%llu run_mismatch=%llu q=%zu drop=%llu err=%llu",
+                         "reg_age_ms=%lld reg_inv=%llu run_mismatch=%llu q=%zu drop=%llu err=%llu "
+                         "occ_in=%llu occ_out=%llu occ_unassigned_exit=%llu occ_over_cap=%llu "
+                         "occ_reconcile=%llu",
                          occupancy.count, occupancy.uncertain ? "?" : "", traffic.open_trips,
                          traffic.open_calls, (unsigned long long)traffic.visitors_active,
                          (long long)traffic.register_age_ms,
                          (unsigned long long)traffic.register_invalid,
                          (unsigned long long)traffic.run_counter_mismatch, traffic.queue_size,
                          (unsigned long long)traffic.dropped,
-                         (unsigned long long)traffic.write_errors);
+                         (unsigned long long)traffic.write_errors, (unsigned long long)occ_diag.in,
+                         (unsigned long long)occ_diag.out,
+                         (unsigned long long)occ_diag.unassigned_exit,
+                         (unsigned long long)occ_diag.over_cap,
+                         (unsigned long long)occ_diag.reconcile);
             } else {
                 LOG_INFO(
                     "traffic",
@@ -339,8 +356,14 @@ void SystemMetrics::worker_loop() {
                     (unsigned long long)traffic.dropped, (unsigned long long)traffic.write_errors);
             }
         } else if (occupancy.enabled) {
-            LOG_INFO("occupancy", "health count=%d%s", occupancy.count,
-                     occupancy.uncertain ? "?" : "");
+            LOG_INFO("occupancy",
+                     "health count=%d%s occ_in=%llu occ_out=%llu occ_unassigned_exit=%llu "
+                     "occ_over_cap=%llu occ_reconcile=%llu",
+                     occupancy.count, occupancy.uncertain ? "?" : "",
+                     (unsigned long long)occ_diag.in, (unsigned long long)occ_diag.out,
+                     (unsigned long long)occ_diag.unassigned_exit,
+                     (unsigned long long)occ_diag.over_cap,
+                     (unsigned long long)occ_diag.reconcile);
         }
 
         const auto now = std::chrono::steady_clock::now();

@@ -1,5 +1,6 @@
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 #include "app_config.h"
@@ -250,6 +251,24 @@ int main() {
           "non-positive traffic-call-confirm-ms rejected");
     CHECK(parse({"app", "--traffic-cabin-capacity", "0"}).result.invalid_args,
           "non-positive traffic-cabin-capacity rejected");
+
+    // SOS-1 (PET-R4).
+    CHECK(d.cfg.sos1_config_path == nullptr && d.cfg.pet_alone_hold_s < 0.0 &&
+              d.cfg.pet_alone_enable == -1,
+          "SOS-1 CLI values default to 'not passed'");
+    auto sos1 = parse({"app", "--sos1-config", "config/sos1_pet_alone.json", "--pet-alone-hold-s",
+                       "12.5", "--pet-alone-enable", "0"});
+    CHECK(!sos1.result.invalid_args && std::string(sos1.cfg.sos1_config_path) ==
+                                           "config/sos1_pet_alone.json" &&
+              std::fabs(sos1.cfg.pet_alone_hold_s - 12.5) < 1e-9 && sos1.cfg.pet_alone_enable == 0,
+          "SOS-1 flags parsed");
+    CHECK(parse({"app", "--pet-alone-enable", "2"}).result.invalid_args,
+          "pet-alone-enable outside 0|1 rejected");
+    CHECK(parse({"app", "--pet-alone-hold-s", "0"}).result.invalid_args,
+          "non-positive pet-alone-hold-s rejected");
+    CHECK(parse({"app", "--pet-alone-hold-s", "abc"}).result.invalid_args,
+          "non-numeric pet-alone-hold-s rejected");
+    CHECK(parse({"app", "--sos1-config"}).result.invalid_args, "sos1-config needs a path");
 
     std::printf("\n[test_app_config] %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;

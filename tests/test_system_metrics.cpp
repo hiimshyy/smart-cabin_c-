@@ -67,6 +67,13 @@ int main() {
     metrics.start();
     std::this_thread::sleep_for(std::chrono::milliseconds(1150));
     metrics.set_occupancy(4, true);
+    SystemOccupancyDiag diag;
+    diag.in              = 11;
+    diag.out             = 9;
+    diag.unassigned_exit = 2;
+    diag.over_cap        = 1;
+    diag.reconcile       = 3;
+    metrics.set_occupancy_diag(diag);
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     SystemTrafficSnapshot traffic;
     traffic.enabled              = true;
@@ -99,6 +106,7 @@ int main() {
     bool               sys_remained_clean        = true;
     bool               saw_occupancy_only_sample = false;
     bool               saw_traffic_sample        = false;
+    bool               saw_occ_diag_fields       = false;
     std::istringstream lines(log);
     std::string        line;
     while (std::getline(lines, line)) {
@@ -112,6 +120,11 @@ int main() {
         if (line.find("[occupancy]") != std::string::npos &&
             line.find("health count=4?") != std::string::npos) {
             saw_occupancy_only_sample = true;
+        }
+        if (line.find("occ_in=11 occ_out=9 occ_unassigned_exit=2 occ_over_cap=1 "
+                      "occ_reconcile=3") != std::string::npos &&
+            line.find("[sys]") == std::string::npos) {
+            saw_occ_diag_fields = true;
         }
         if (line.find("[traffic]") != std::string::npos &&
             line.find("health occupancy=4?") != std::string::npos &&
@@ -127,6 +140,7 @@ int main() {
           "[occupancy] logs standalone health line when traffic is disabled");
     CHECK(saw_traffic_sample,
           "[traffic] logs dedicated health line with occupancy and short queue/error keys");
+    CHECK(saw_occ_diag_fields, "OCC-R10: health lines carry the numeric occ_* diagnostics");
     std::printf("\n[test_system_metrics] %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

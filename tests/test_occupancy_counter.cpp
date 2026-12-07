@@ -433,7 +433,97 @@ static void test_occupant_lineage_and_same_id_ghost_recovery() {
           "restored slot without observed entry emits occupant_id=0");
 }
 
+// UT-OCC-4 (OCC-R7.1/R7.2): 16 consecutive ENTRY stop at 15.
+static void test_capacity_cap_and_drift_suspect() {
+    std::printf("test_capacity_cap_and_drift_suspect\n");
+    OccupancyCounter counter(make_config(), OccupancyState{}, {}, {}, OccupancyLimits{15});
+    double           timestamp = 0.0;
+    for (int id = 1; id <= 15; ++id) enter(counter, id, timestamp);
+    CHECK(counter.count() == 15 && counter.diagnostics().entries == 15 &&
+              counter.diagnostics().over_capacity_entries == 0 && !counter.drift_suspect(),
+          "15 entries fill the cabin without tripping the cap");
+
+    OccupancySnapshot snap;
+    update(counter, {track(16, 0.5f, 0.35f)}, timestamp);
+    update(counter, {track(16, 0.5f, 0.50f)}, timestamp);
+    snap = update(counter, {track(16, 0.5f, 0.70f)}, timestamp);
+    CHECK(counter.count() == 15 && snap.events.empty(), "16th ENTRY does not raise the count");
+    CHECK(counter.diagnostics().over_capacity_entries == 1 && counter.drift_suspect() &&
+              counter.confidence() == OccupancyConfidence::Uncertain,
+          "UT-OCC-4: occ_over_cap=1, Uncertain, drift_suspect");
+    CHECK(counter.uncertain_reason_counts().count("entry over capacity") == 1,
+          "over-capacity is recorded as an Uncertain reason");
+
+    // A clean ENTRY/EXIT does not clear drift_suspect; only a reconcile does.
+    exit_track(counter, 1, timestamp);
+    CHECK(counter.drift_suspect(), "EXIT does not clear drift_suspect");
+    counter.reconcile_visual_empty(timestamp);
+    CHECK(counter.count() == 0 && counter.confidence() == OccupancyConfidence::Certain &&
+              !counter.drift_suspect() && counter.diagnostics().reconcile_visual_empty == 1,
+          "visual-empty reconcile resets to 0/Certain and clears drift_suspect");
+
+    OccupancyState restored;
+    restored.count      = 1492;
+    restored.confidence = OccupancyConfidence::Certain;
+    OccupancyCounter implausible(make_config(), restored, {}, {}, OccupancyLimits{15});
+    CHECK(implausible.count() == 0 && implausible.confidence() == OccupancyConfidence::Uncertain &&
+              implausible.drift_suspect(),
+          "an implausible initial count is reset defensively");
+    OccupancyCounter legacy(make_config(), restored);
+    CHECK(legacy.count() == 1492, "max_count 0 keeps the legacy uncapped behaviour");
+}
+
+// OCC-R10 diagnostics and the Uncertain-reason log.
+static void test_diagnostics_and_uncertain_reasons() {
+    std::printf("test_diagnostics_and_uncertain_reasons\n");
+    OccupancyCounter counter(make_config(), OccupancyState{});
+    double           timestamp = 0.0;
+    enter(counter, 1, timestamp);
+    enter(counter, 2, timestamp);
+    exit_track(counter, 1, timestamp);
+    CHECK(counter.diagnostics().entries == 2 && counter.diagnostics().exits == 1 &&
+              counter.diagnostics().unassigned_exits == 0,
+          "entries/exits are counted");
+
+    // A track born inside an empty (count 0) cabin owns no slot, so its exit
+    // cannot decrement anything: that is occ_unassigned_exit.
+    OccupancyState empty;
+    empty.confidence = OccupancyConfidence::Certain;
+    OccupancyCounter unassigned(make_config(), empty);
+    timestamp = 0.0;
+    update(unassigned, {track(11, 0.5f, 0.70f)}, timestamp);
+    const auto exit_snap = exit_track(unassigned, 11, timestamp);
+    CHECK(unassigned.diagnostics().unassigned_exits == 1 && unassigned.diagnostics().exits == 0 &&
+              unassigned.count() == 0 && exit_snap.events.empty(),
+          "exit of a slot-less track counts as unassigned and never goes below zero");
+
+    OccupancyCounter reasons(make_config(), OccupancyState{});
+    reasons.update({}, 0, 0, 100.0, false, false);
+    reasons.update({}, 0, 0, 200.0, false, false);
+    const auto found = reasons.uncertain_reason_counts().find("frame invalid / RTSP outage");
+    CHECK(found != reasons.uncertain_reason_counts().end() && found->second == 2,
+          "set_uncertain() reasons are counted instead of discarded");
+}
+
+// PET-R1: animal in cabin = foot point in the zone or on the inside (+1) side.
+static void test_point_in_cabin() {
+    std::printf("test_point_in_cabin\n");
+    OccupancyCounter counter(make_config(), OccupancyState{});
+    CHECK(counter.point_in_cabin(0.5f, 0.5f), "zone interior counts as in cabin");
+    CHECK(counter.point_in_cabin(0.5f, 0.85f), "inside side counts as in cabin");
+    CHECK(!counter.point_in_cabin(0.5f, 0.20f), "corridor side is not in cabin");
+    BoxF corridor{0.45f * 640, 0.05f * 480, 0.55f * 640, 0.25f * 480};
+    BoxF inside{0.45f * 640, 0.70f * 480, 0.55f * 640, 0.90f * 480};
+    CHECK(!counter.box_foot_in_cabin(corridor, 640, 480) &&
+              counter.box_foot_in_cabin(inside, 640, 480),
+          "box foot point decides");
+    CHECK(!counter.box_foot_in_cabin(inside, 0, 0), "invalid frame size is never in cabin");
+}
+
 int main() {
+    test_capacity_cap_and_drift_suspect();
+    test_diagnostics_and_uncertain_reasons();
+    test_point_in_cabin();
     test_entry_exit_duplicate_and_abort();
     test_loss_prediction_outage_and_degraded();
     test_id_churn();
