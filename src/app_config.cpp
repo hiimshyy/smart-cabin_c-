@@ -93,6 +93,9 @@ void print_usage(const char* prog) {
         "    --iot-request-id ID   Client/command requestId (default ai-core)\n"
         "    --occupancy-config PATH  Counting-zone JSON config (disabled if not set)\n"
         "    --occupancy-state PATH   Persistent occupancy state JSON (default: <config>.state)\n"
+        "    --fall-enable 0|1        SOS-2 fall detection (default per config JSON, on)\n"
+        "    --fall-config PATH       Fall thresholds JSON (see config/fall_detection.json)\n"
+        "    --fall-still-s F         Immobility seconds before a fall is confirmed (default 10)\n"
         "    --floor-session-empty-ms N  End cabin visit after N ms empty (default 5000)\n"
         "    --floor-command-ttl-ms N    Drop unsent floor call after N ms (default 5000)\n"
         "    --floor-ack-timeout-ms N    Wait N ms for IoT command ACK (default 3000)\n"
@@ -303,6 +306,32 @@ ParseResult parse_args(int argc, char** argv, AppConfig& cfg) {
                 return res;
             }
             cfg.occupancy_state_path = argv[++i];
+        } else if (std::strcmp(a, "--fall-config") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+                std::fprintf(stderr, "--fall-config requires a non-empty path\n");
+                res.invalid_args = true;
+                return res;
+            }
+            cfg.fall_config_path = argv[++i];
+        } else if (std::strcmp(a, "--fall-enable") == 0) {
+            int parsed = 0;
+            if (i + 1 >= argc || !parse_int_in_range(argv[i + 1], 0, 1, parsed)) {
+                std::fprintf(stderr, "--fall-enable requires 0 or 1\n");
+                res.invalid_args = true;
+                return res;
+            }
+            cfg.fall_enable = parsed;
+            ++i;
+        } else if (std::strcmp(a, "--fall-still-s") == 0) {
+            double parsed = 0.0;
+            if (i + 1 >= argc || !parse_double_in_range(argv[i + 1], 0.0, 120.0, parsed) ||
+                parsed < 1.0) {
+                std::fprintf(stderr, "invalid --fall-still-s: require 1 <= value <= 120\n");
+                res.invalid_args = true;
+                return res;
+            }
+            cfg.fall_still_s = parsed;
+            ++i;
         } else if (std::strcmp(a, "--floor-session-empty-ms") == 0) {
             if (i + 1 >= argc ||
                 !parse_int_in_range(argv[i + 1], 1, INT_MAX, cfg.floor_session_empty_ms)) {

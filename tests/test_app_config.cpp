@@ -1,5 +1,6 @@
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 #include "app_config.h"
@@ -250,6 +251,20 @@ int main() {
           "non-positive traffic-call-confirm-ms rejected");
     CHECK(parse({"app", "--traffic-cabin-capacity", "0"}).result.invalid_args,
           "non-positive traffic-cabin-capacity rejected");
+
+    // SOS-2 (FALL-R6.1).
+    CHECK(d.cfg.fall_config_path == nullptr && d.cfg.fall_enable == -1 && d.cfg.fall_still_s < 0.0,
+          "SOS-2 CLI values default to not passed");
+    auto fall = parse({"app", "--fall-config", "config/fall_detection.json", "--fall-enable", "0",
+                       "--fall-still-s", "8"});
+    CHECK(!fall.result.invalid_args &&
+              std::string(fall.cfg.fall_config_path) == "config/fall_detection.json" &&
+              fall.cfg.fall_enable == 0 && std::fabs(fall.cfg.fall_still_s - 8.0) < 1e-9,
+          "SOS-2 flags parsed");
+    CHECK(parse({"app", "--fall-enable", "3"}).result.invalid_args, "fall-enable outside 0|1 rejected");
+    CHECK(parse({"app", "--fall-still-s", "0"}).result.invalid_args, "non-positive fall-still-s rejected");
+    CHECK(parse({"app", "--fall-still-s", "500"}).result.invalid_args, "fall-still-s above 120 rejected");
+    CHECK(parse({"app", "--fall-config"}).result.invalid_args, "fall-config needs a path");
 
     std::printf("\n[test_app_config] %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;

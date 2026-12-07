@@ -68,6 +68,12 @@ struct AppConfig {
     const char* occupancy_config_path = nullptr; // counting-zone JSON config (disabled if null)
     const char* occupancy_state_path  = nullptr; // persistent occupancy state JSON
 
+    // SOS-2 fall detection (sos2-fall-detection FALL-R6.1). Thresholds live in the
+    // JSON; the CLI values below override it when passed.
+    const char* fall_config_path = nullptr; // config/fall_detection.json (defaults if null)
+    int         fall_enable      = -1;      // -1 = not passed, 0 = off, 1 = on
+    double      fall_still_s     = -1.0;    // <0 = not passed; immobility seconds
+
     const char*      traffic_db_path            = nullptr; // traffic SQLite DB (disabled if null)
     int              elevator_slave             = 2;
     bool             traffic_visitor_reid       = false;

@@ -72,6 +72,9 @@
 #include "elevator_state.h"
 #include "event_video_recorder.h"
 #include "face_label.h"
+#include "fall_config.h"
+#include "fall_detector.h"
+#include "sos_event.h"
 #include "floor_call_coordinator.h"
 #include "occupancy_config.h"
 #include "occupancy_counter.h"
@@ -694,6 +697,40 @@ int main(int argc, char** argv) {
         }
     }
 
+    // SOS-2 fall detection (person boxes + ByteTrack, no extra model). Thresholds:
+    // struct defaults < --fall-config JSON < CLI. Needs the person tracker.
+    FallConfig fall_cfg;
+    if (cfg.fall_config_path && cfg.fall_config_path[0]) {
+        std::string fall_error;
+        if (!load_fall_config(cfg.fall_config_path, fall_cfg, fall_error)) {
+            LOG_ERROR("fall", "config load failed: %s; using built-in defaults",
+                      fall_error.c_str());
+            fall_cfg = FallConfig{};
+        }
+    }
+    if (cfg.fall_enable >= 0) fall_cfg.enable = cfg.fall_enable == 1;
+    if (cfg.fall_still_s > 0.0) fall_cfg.still_s = cfg.fall_still_s;
+    {
+        std::string fall_error;
+        if (!validate_fall_config(fall_cfg, fall_error)) {
+            LOG_ERROR("fall", "invalid config after CLI overrides: %s; using built-in defaults",
+                      fall_error.c_str());
+            fall_cfg = FallConfig{};
+        }
+    }
+    std::unique_ptr<FallDetector> fall_detector;
+    SosEventQueue                 fall_events(32);
+    if (tracker && fall_cfg.enable) {
+        fall_detector = std::make_unique<FallDetector>(fall_cfg, cfg.cabin_id);
+        LOG_INFO("fall",
+                 "enabled still_s=%.1f h_drop=%.2f ar_min=%.2f top_speed=%.2f window_ms=%.0f "
+                 "sample_interval_ms=%.0f burst_hold_ms=%.0f",
+                 fall_cfg.still_s, fall_cfg.h_drop_ratio, fall_cfg.ar_min, fall_cfg.top_speed,
+                 fall_cfg.fall_window_ms, fall_cfg.min_sample_interval_ms, fall_cfg.burst_hold_ms);
+    } else if (fall_cfg.enable && cfg.fall_config_path) {
+        LOG_WARN("fall", "disabled: needs --person-model for person tracking");
+    }
+
     bool                                  traffic_enabled     = false;
     const std::string                     traffic_session_hex = make_session_hex();
     std::unique_ptr<ElevatorStateTracker> elevator_state;
@@ -1141,6 +1178,11 @@ int main(int argc, char** argv) {
             const DoorSignal signal = decode_door_register(door_register.load(), fresh);
             const auto before = summarize_door_tracks(tracker->active_tracks(), confirmed_track_ids,
                                                       use_resident_db);
+            // SOS-2: a suspected fall raises the YOLO rate for a short burst.
+            door_scheduler.set_detect_boost_interval_ms(
+                fall_detector && fall_detector->wants_fast_detect(tracker_frame.timestamp_ms)
+                    ? fall_detector->fast_interval_ms()
+                    : 0.0);
             const DoorRunPlan plan =
                 door_scheduler.plan(tracker_frame.timestamp_ms, signal, before);
             run_person = plan.run_person;
@@ -1254,6 +1296,20 @@ int main(int argc, char** argv) {
             face_track_ids = associate_faces_to_tracks(faces, track_views);
         }
 
+        // ---- SOS-2 fall detection (pure, synchronous, only on frames with a YOLO run) ----
+        if (fall_detector && run_person) {
+            const bool door_open = adaptive && previous_door_state == DoorInferenceState::DoorOpen;
+            for (SosEvent& event : fall_detector->update(track_views, frame.cols, frame.rows,
+                                                         tracker_frame.timestamp_ms, door_open)) {
+                if (event.phase == SosEventPhase::Start) {
+                    // FALL-R4.4: no image is saved; point QA at the raw recording instead.
+                    LOG_INFO("fall", "start track=%d recording=%d", event.track_id,
+                             event_recorder.recording() ? 1 : 0);
+                }
+                fall_events.push(std::move(event));
+            }
+        }
+
         // ---- Occupancy counting ----
         occ_update.events.clear();
         if (occupancy_counter && tracker) {
@@ -1266,6 +1322,13 @@ int main(int argc, char** argv) {
                 system_metrics.set_occupancy(occ_update.count, occ_update.confidence ==
                                                                    OccupancyConfidence::Uncertain);
                 for (const auto& ev : occ_update.events) {
+                    // SOS-2: a person who leaves through the door is not lying in the cabin.
+                    if (fall_detector && ev.direction == OccupancyEventDirection::Exit) {
+                        for (SosEvent& event :
+                             fall_detector->on_track_exit(ev.track_id, tracker_frame.timestamp_ms)) {
+                            fall_events.push(std::move(event));
+                        }
+                    }
                     LOG_INFO("occupancy", "%s track=%d count=%d confidence=%s",
                              ev.direction == OccupancyEventDirection::Entry ? "ENTRY" : "EXIT",
                              ev.track_id, occ_update.count,
