@@ -72,7 +72,7 @@ struct AppConfig {
     // JSON; the CLI values below override it when passed.
     const char* fall_config_path = nullptr; // config/fall_detection.json (defaults if null)
     int         fall_enable      = -1;      // -1 = not passed, 0 = off, 1 = on
-    double      fall_still_s     = -1.0;    // <0 = not passed; immobility seconds
+    double      fall_stop_hold_s = -1.0;    // <0 = not passed; stopped-cabin seconds before a report
 
     const char*      traffic_db_path            = nullptr; // traffic SQLite DB (disabled if null)
     int              elevator_slave             = 2;

@@ -1,15 +1,18 @@
-# Implementation Plan: SOS-2 phát hiện té ngã (sos2-fall-detection)
+# Implementation Plan: SOS-2 phát hiện té ngã theo chuyến đi (sos2-fall-detection)
 
 Yêu cầu: [requirements.md](requirements.md) · Thiết kế: [design.md](design.md)
 
+> Đã đổi theo quyết định anh Sỹ 07/12/2026 10:32 (định nghĩa theo chuyến đi). Các task của luật cũ (rơi nhanh/bất động/cooldown/burst) đã bị thay.
+
 ## Tasks
 
-- [x] 1. `src/fall_config.*` + `config/fall_detection*.json` + `tests/test_fall_config.cpp`.
-- [x] 2. `src/fall_detector.*` + `tests/test_fall_detector.cpp` (UT-F1..F8 và các ca: still_s 8/10/12, cửa mở, End, exit, cooldown, not_visible, burst, replay sampling, bộ nhớ, hiệu năng).
-- [x] 3. `src/sos_event.h` (hàng đợi dùng chung với SOS-1).
-- [x] 4. Scheduler: `set_detect_boost_interval_ms()` + test.
-- [x] 5. CLI `--fall-enable/--fall-config/--fall-still-s`, `env.sh`, `Makefile`, `tests/run_tests.sh`.
-- [x] 6. Tích hợp `main.cpp` (kiểm tra bằng `g++ -fsyntax-only` với stub SDK; chưa build/chạy trên board).
+- [x] 1. `src/fall_config.*` + `config/fall_detection*.json` (version 2) + `tests/test_fall_config.cpp` (quét `stop_hold_s` 20/30/45/60, từ chối version 1).
+- [x] 2. `src/fall_detector.*` + `tests/test_fall_detector.cpp`: chỉ báo sau chuyến + dừng ≥ `stop_hold_s`, không báo giữa chuyến, đứng thì chỉ log, ngồi cần baseline, không tín hiệu thì không báo, đồng hồ chạy khi `tracks = nullptr`, handoff cùng khung, chồng box, bằng chứng mới, 4 lý do End, một cảnh báo mỗi lần dừng, bộ nhớ có giới hạn, replay, hiệu năng, hàng đợi có `drain()`/`stats()`.
+- [x] 3. `src/sos_event.h` giống từng byte bản SOS-1 (có `drain()`, `stats()`).
+- [x] 4. Bỏ `set_detect_boost_interval_ms` khỏi `door_inference.*` (bằng `origin/main`).
+- [x] 5. CLI `--fall-enable/--fall-config/--fall-stop-hold-s`, `env.sh` (`FACE_FALL_STOP_HOLD_S`), `Makefile`, `tests/run_tests.sh`.
+- [x] 6. Tích hợp `main.cpp`: tín hiệu 8480, `run_fall_tick()` mỗi vòng, drain + log hàng đợi (kiểm tra bằng `g++ -fsyntax-only` với stub SDK; chưa build/chạy trên board).
 - [ ] 7. Ghi tên segment `.avi` vào log khi Start (FALL-R4.4): cần accessor trong `EventVideoRecorder`.
-- [ ] 8. Dàn dựng + replay 5 Hz (AC-F1..F5), đo fps/nhiệt khi burst (AC-F6), tinh chỉnh ngưỡng. **Chưa có bằng chứng trên board/clip.**
-- [ ] 9. Sau khi gộp nhánh SOS-1: dùng chung một `SosEventQueue` (hiện mỗi nhánh có một biến riêng: `fall_events` ở nhánh này, `sos_events` ở nhánh SOS-1).
+- [ ] 8. Kiểm chứng 8480 `running/up/down` và thời điểm dừng trên board thật; dàn dựng + replay (AC-F1..F5); đo fps/nhiệt (AC-F6); chỉnh `stop_hold_s` 20–60 s và ngưỡng tư thế. **Chưa có bằng chứng trên board/clip.**
+- [ ] 9. Sau khi gộp nhánh SOS-1: dùng chung một `SosEventQueue` (hiện `fall_events` ở nhánh này, `sos_events` ở nhánh SOS-1) và một consumer thật gửi IoT Core.
+- [ ] 10. Chờ anh Sỹ: người ngồi xuống sau khi thang đã dừng quá `stop_hold_s` có bị báo không (hiện: có, nếu đã ở trong chuyến).

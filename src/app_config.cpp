@@ -95,7 +95,8 @@ void print_usage(const char* prog) {
         "    --occupancy-state PATH   Persistent occupancy state JSON (default: <config>.state)\n"
         "    --fall-enable 0|1        SOS-2 fall detection (default per config JSON, on)\n"
         "    --fall-config PATH       Fall thresholds JSON (see config/fall_detection.json)\n"
-        "    --fall-still-s F         Immobility seconds before a fall is confirmed (default 10)\n"
+        "    --fall-stop-hold-s F     Seconds the cabin must stay stopped after a trip before a fall is\n"
+        "                             reported (default 30, sweep 20..60; range 1..600)\n"
         "    --floor-session-empty-ms N  End cabin visit after N ms empty (default 5000)\n"
         "    --floor-command-ttl-ms N    Drop unsent floor call after N ms (default 5000)\n"
         "    --floor-ack-timeout-ms N    Wait N ms for IoT command ACK (default 3000)\n"
@@ -322,15 +323,15 @@ ParseResult parse_args(int argc, char** argv, AppConfig& cfg) {
             }
             cfg.fall_enable = parsed;
             ++i;
-        } else if (std::strcmp(a, "--fall-still-s") == 0) {
+        } else if (std::strcmp(a, "--fall-stop-hold-s") == 0) {
             double parsed = 0.0;
-            if (i + 1 >= argc || !parse_double_in_range(argv[i + 1], 0.0, 120.0, parsed) ||
+            if (i + 1 >= argc || !parse_double_in_range(argv[i + 1], 0.0, 600.0, parsed) ||
                 parsed < 1.0) {
-                std::fprintf(stderr, "invalid --fall-still-s: require 1 <= value <= 120\n");
+                std::fprintf(stderr, "invalid --fall-stop-hold-s: require 1 <= value <= 600\n");
                 res.invalid_args = true;
                 return res;
             }
-            cfg.fall_still_s = parsed;
+            cfg.fall_stop_hold_s = parsed;
             ++i;
         } else if (std::strcmp(a, "--floor-session-empty-ms") == 0) {
             if (i + 1 >= argc ||

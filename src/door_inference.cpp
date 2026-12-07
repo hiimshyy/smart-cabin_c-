@@ -58,12 +58,6 @@ DoorRunPlan DoorInferenceScheduler::plan(double now_ms, DoorSignal door,
         case DoorInferenceState::EmptyGrace: person_interval = 200.0; break;
         case DoorInferenceState::Degraded: person_interval = tracks.unresolved > 0 ? 100.0 : 500.0; break;
     }
-    if (detect_boost_interval_ms_ > 0.0 && person_interval > detect_boost_interval_ms_ &&
-        (next == DoorInferenceState::Occupied || next == DoorInferenceState::EmptyGrace ||
-         next == DoorInferenceState::Degraded)) {
-        person_interval = detect_boost_interval_ms_;
-        if (next_person_ms_ > now_ms + person_interval) next_person_ms_ = now_ms + person_interval;
-    }
     if (person_interval > 0.0 && now_ms >= next_person_ms_) {
         result.run_person = true;
         next_person_ms_ = now_ms + person_interval;

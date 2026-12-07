@@ -1,4 +1,4 @@
-// Fall thresholds come from JSON, not from code.
+// Fall thresholds come from JSON, not from code (trip-based SOS-2, config version 2).
 // Run from the repo root:
 //   test_fall_config config/fall_detection.json config/fall_detection_replay.json
 
@@ -40,26 +40,20 @@ static bool near(double a, double b) {
 
 // Field by field, so a drift between the struct defaults and the shipped JSON is named.
 static bool same(const FallConfig& a, const FallConfig& b) {
-    return a.enable == b.enable && near(a.fall_window_ms, b.fall_window_ms) &&
-           near(a.h_drop_ratio, b.h_drop_ratio) && near(a.ar_min, b.ar_min) &&
-           near(a.ar_gain, b.ar_gain) && near(a.ar_stand_max, b.ar_stand_max) &&
-           near(a.top_speed, b.top_speed) && a.fast_pairs_min == b.fast_pairs_min &&
-           near(a.foot_rise_max, b.foot_rise_max) && near(a.ref_start_s, b.ref_start_s) &&
-           near(a.ref_end_s, b.ref_end_s) && a.min_ref_samples == b.min_ref_samples &&
-           near(a.history_s, b.history_s) && a.max_tracks == b.max_tracks &&
-           a.max_samples == b.max_samples && near(a.handoff_ms, b.handoff_ms) &&
-           near(a.handoff_radius, b.handoff_radius) && near(a.still_s, b.still_s) &&
-           near(a.door_open_extra_s, b.door_open_extra_s) &&
-           near(a.still_move_max, b.still_move_max) && near(a.still_h_max, b.still_h_max) &&
-           near(a.recover_h_min, b.recover_h_min) && near(a.recover_hold_s, b.recover_hold_s) &&
-           near(a.min_real_ratio, b.min_real_ratio) &&
-           near(a.lost_hold_extra_s, b.lost_hold_extra_s) &&
-           near(a.end_missing_s, b.end_missing_s) && near(a.candidate_max_s, b.candidate_max_s) &&
+    return a.enable == b.enable && near(a.stop_hold_s, b.stop_hold_s) &&
+           near(a.min_run_s, b.min_run_s) && near(a.min_onboard_run_s, b.min_onboard_run_s) &&
+           near(a.signal_max_age_s, b.signal_max_age_s) && near(a.lie_ar_min, b.lie_ar_min) &&
+           near(a.sit_h_ratio, b.sit_h_ratio) && near(a.ar_stand_max, b.ar_stand_max) &&
+           a.min_ref_samples == b.min_ref_samples && near(a.recover_h_min, b.recover_h_min) &&
            near(a.edge_margin, b.edge_margin) && near(a.overlap_iou, b.overlap_iou) &&
-           near(a.cooldown_s, b.cooldown_s) && near(a.cooldown_radius, b.cooldown_radius) &&
-           near(a.min_sample_interval_ms, b.min_sample_interval_ms) &&
-           near(a.burst_hr_drop, b.burst_hr_drop) && near(a.burst_top_speed, b.burst_top_speed) &&
-           near(a.burst_hold_ms, b.burst_hold_ms) && near(a.burst_interval_ms, b.burst_interval_ms);
+           near(a.low_hold_s, b.low_hold_s) && near(a.low_gap_s, b.low_gap_s) &&
+           near(a.evidence_max_age_ms, b.evidence_max_age_ms) &&
+           near(a.min_real_ratio, b.min_real_ratio) &&
+           a.log_post_trip_standing == b.log_post_trip_standing &&
+           near(a.recover_hold_s, b.recover_hold_s) && near(a.end_missing_s, b.end_missing_s) &&
+           near(a.lost_hold_s, b.lost_hold_s) && near(a.handoff_ms, b.handoff_ms) &&
+           near(a.handoff_radius, b.handoff_radius) && a.max_tracks == b.max_tracks &&
+           a.max_samples == b.max_samples && near(a.min_sample_interval_ms, b.min_sample_interval_ms);
 }
 
 int main(int argc, char** argv) {
@@ -68,12 +62,11 @@ int main(int argc, char** argv) {
     std::string       error;
 
     const FallConfig defaults;
-    // The proposed (not yet frozen) values of spec 03 / the Research brief.
-    CHECK(defaults.still_s == 10.0 && defaults.h_drop_ratio == 0.60 && defaults.ar_min == 0.9 &&
-              defaults.ar_gain == 1.6 && defaults.top_speed == 0.8 &&
-              defaults.fall_window_ms == 1500.0 && defaults.handoff_ms == 2000.0 &&
-              defaults.min_sample_interval_ms == 0.0 && defaults.door_open_extra_s == 5.0 &&
-              defaults.cooldown_s == 30.0 && defaults.recover_hold_s == 2.0,
+    // The proposed (not yet frozen) values: anh Sy's rule with stop_hold_s default 30 (20..60).
+    CHECK(defaults.stop_hold_s == 30.0 && defaults.min_run_s == 3.0 &&
+              defaults.min_onboard_run_s == 3.0 && defaults.low_hold_s == 5.0 &&
+              defaults.min_sample_interval_ms == 0.0 && defaults.recover_hold_s == 2.0 &&
+              defaults.log_post_trip_standing,
           "defaults follow the spec proposal");
     CHECK(validate_fall_config(defaults, error), "defaults validate");
 
@@ -87,20 +80,28 @@ int main(int argc, char** argv) {
     expected_replay.min_sample_interval_ms = 200.0;
     CHECK(same(replay_cfg, expected_replay), "replay config only changes min_sample_interval_ms=200");
 
-    // still_s is sweepable 8..12 s from the file.
-    for (const char* text : {"8", "10", "12"}) {
-        FallConfig sweep;
+    // stop_hold_s is sweepable 20..60 s from the file.
+    for (const char* text : {"20", "30", "45", "60"}) {
+        FallConfig        sweep;
         const std::string path =
-            write_temp((std::string("still") + text + ".json").c_str(),
-                       std::string("{\"version\":1,\"still_s\":") + text + "}");
-        CHECK(load_fall_config(path, sweep, error) && near(sweep.still_s, std::stod(text)) &&
-                  sweep.top_speed == defaults.top_speed,
-              "still_s override loads, other keys keep defaults");
+            write_temp((std::string("hold") + text + ".json").c_str(),
+                       std::string("{\"version\":2,\"stop_hold_s\":") + text + "}");
+        CHECK(load_fall_config(path, sweep, error) && near(sweep.stop_hold_s, std::stod(text)) &&
+                  sweep.low_hold_s == defaults.low_hold_s,
+              "stop_hold_s override loads, other keys keep defaults");
     }
     FallConfig off;
-    CHECK(load_fall_config(write_temp("off.json", R"({"enable":false,"burst_hold_ms":0})"), off, error) &&
-              !off.enable && off.burst_hold_ms == 0.0,
-          "enable=false and burst_hold_ms=0 are accepted");
+    CHECK(load_fall_config(write_temp("off.json", R"({"enable":false,"log_post_trip_standing":0})"),
+                           off, error) &&
+              !off.enable && !off.log_post_trip_standing,
+          "enable=false and log_post_trip_standing=0 are accepted");
+
+    // The old rule's keys are gone: they are ignored, never an error, and change nothing.
+    FallConfig legacy;
+    CHECK(load_fall_config(write_temp("legacy.json", R"({"version":2,"still_s":99,"cooldown_s":5})"),
+                           legacy, error) &&
+              same(legacy, defaults),
+          "keys of the removed rapid-drop rule are ignored");
 
     // Rejections leave the output untouched and say why.
     FallConfig untouched = defaults;
@@ -109,18 +110,21 @@ int main(int argc, char** argv) {
         const char* body;
         const char* why;
     } const bad[] = {
-        {"b1.json", R"({"still_s":0.5})", "still_s below 1 s"},
-        {"b2.json", R"({"still_s":"10"})", "string instead of number"},
-        {"b3.json", R"({"h_drop_ratio":0.9})", "h_drop_ratio above still_h_max"},
-        {"b4.json", R"({"recover_h_min":0.7})", "recover_h_min below still_h_max"},
-        {"b5.json", R"({"ar_min":0.5})", "ar_min not above ar_stand_max"},
-        {"b6.json", R"({"ref_start_s":0.5})", "ref window inverted"},
+        {"b1.json", R"({"stop_hold_s":0.5})", "stop_hold_s below 1 s"},
+        {"b2.json", R"({"stop_hold_s":"30"})", "string instead of number"},
+        {"b3.json", R"({"stop_hold_s":601})", "stop_hold_s above 600 s"},
+        {"b4.json", R"({"sit_h_ratio":0.9})", "sit_h_ratio not below recover_h_min"},
+        {"b5.json", R"({"lie_ar_min":0.5})", "lie_ar_min not above ar_stand_max"},
+        {"b6.json", R"({"min_ref_samples":1})", "min_ref_samples < 2"},
         {"b7.json", R"({"max_tracks":0})", "max_tracks < 1"},
-        {"b8.json", R"({"fast_pairs_min":1.5})", "fast_pairs_min not an integer"},
-        {"b9.json", R"({"candidate_max_s":10})", "candidate_max_s not above still_s"},
-        {"b10.json", R"({"version":2})", "unknown version"},
-        {"b11.json", "{not json", "malformed JSON"},
-        {"b12.json", R"({"burst_interval_ms":0})", "burst_interval_ms <= 0"},
+        {"b8.json", R"({"min_ref_samples":2.5})", "min_ref_samples not an integer"},
+        {"b9.json", R"({"version":1})", "version 1 (the removed rule) is refused"},
+        {"b10.json", "{not json", "malformed JSON"},
+        {"b11.json", R"({"evidence_max_age_ms":1000,"low_gap_s":2})", "evidence age shorter than the gap"},
+        {"b12.json", R"({"min_real_ratio":0})", "min_real_ratio 0"},
+        {"b13.json", R"({"signal_max_age_s":0})", "signal_max_age_s below 1 s"},
+        {"b14.json", R"({"recover_hold_s":0})", "recover_hold_s 0"},
+        {"b15.json", R"({"min_sample_interval_ms":-1})", "negative sample interval"},
     };
     for (const Bad& item : bad) {
         error.clear();

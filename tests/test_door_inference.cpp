@@ -38,31 +38,6 @@ int main() {
     CHECK(plan.state == DoorInferenceState::Idle && !plan.run_person,
           "idle after grace skips YOLO");
 
-    // SOS-2 burst: a suspected fall raises the YOLO rate while someone is in the cabin.
-    {
-        const auto count_runs = [&](double boost_ms) {
-            DoorInferenceScheduler s;
-            s.plan(0, decode_door_register(1u << 6, true), {});
-            int runs = 0;
-            for (double t = 1.0; t < 3000.0; t += 10.0) {
-                s.set_detect_boost_interval_ms(boost_ms);
-                if (s.plan(t, closed, {1, 1, 0}).run_person) ++runs; // Occupied, all identified
-            }
-            return runs;
-        };
-        const int normal  = count_runs(0.0);
-        const int boosted = count_runs(1000.0 / 15.0);
-        CHECK(normal >= 13 && normal <= 16, "Occupied with identified tracks runs YOLO at ~5 Hz");
-        CHECK(boosted >= 40 && boosted <= 46, "boost raises Occupied YOLO to ~15 Hz");
-
-        DoorInferenceScheduler idle;
-        idle.set_detect_boost_interval_ms(1000.0 / 15.0);
-        bool idle_ran = false;
-        idle.plan(0, decode_door_register(1u << 6, true), {});
-        for (double t = 10.0; t < 3000.0; t += 10.0) idle_ran = idle_ran || idle.plan(t, closed, {}).run_person;
-        CHECK(!idle_ran, "the boost never wakes YOLO in Idle");
-    }
-
     plan = scheduler.plan(3500, decode_door_register(0, false), {});
     CHECK(plan.state == DoorInferenceState::Degraded && plan.run_person,
           "lost door data starts sparse fallback scan");

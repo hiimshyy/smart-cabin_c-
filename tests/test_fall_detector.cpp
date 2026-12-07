@@ -1,6 +1,9 @@
-// SOS-2 fall detector (FALL-R1..R6). Synthetic TrackView sequences, no NPU.
-// Units: the standing person is 200 px tall (h_ref = 200), ar = w/h = 0.4,
-// frame 960x540, steady-clock timestamps in ms.
+// SOS-2 fall detector, trip-based definition (anh Sy, 07/12/2026 10:32). Synthetic TrackView
+// sequences and cabin signals, no NPU, no board.
+//
+// Units: the standing person is 200 px tall (ar = w/h = 0.4), lying is 90 px tall (ar 1.4),
+// sitting is 140 px tall (ar 0.6, ratio 0.7 of the standing height). Frame 960x540, timestamps
+// in ms on a steady clock. The default config applies unless a test changes it.
 
 #include "fall_detector.h"
 
@@ -22,525 +25,599 @@ static int failed = 0;
         }                                                                                          \
     } while (0)
 
-static constexpr int    FW        = 960;
-static constexpr int    FH        = 540;
-static constexpr double STAND_H   = 200.0;
-static constexpr double STAND_AR  = 0.4;
-static constexpr double LYING_H   = 90.0;  // 0.45 h_ref
-static constexpr double LYING_AR  = 1.4;
-static constexpr double FOOT_Y    = 400.0; // far from the top/bottom frame edge
+static constexpr int FW = 960;
+static constexpr int FH = 540;
 
 struct Pose {
-    double h  = STAND_H;
-    double ar = STAND_AR;
+    double h;
+    double ar;
 };
+static constexpr Pose STAND{200.0, 0.4};
+static constexpr Pose LIE{90.0, 1.4};
+static constexpr Pose SIT{140.0, 0.6};
 
-static TrackView make_view(int id, double cx, double foot_y, Pose pose, bool predicted = false,
-                           ByteTrackState state = ByteTrackState::Tracked) {
-    TrackView view;
-    view.id             = id;
-    view.state          = state;
-    view.predicted_only = predicted;
-    const double w      = pose.ar * pose.h;
-    view.box            = {static_cast<float>(cx - w / 2), static_cast<float>(foot_y - pose.h),
-                           static_cast<float>(cx + w / 2), static_cast<float>(foot_y)};
-    return view;
+static TrackView view_of(int id, double cx, double foot_y, Pose pose, bool predicted = false,
+                         ByteTrackState state = ByteTrackState::Tracked) {
+    TrackView v;
+    v.id             = id;
+    v.state          = state;
+    v.predicted_only = predicted;
+    const double w   = pose.ar * pose.h;
+    v.box            = {static_cast<float>(cx - w / 2), static_cast<float>(foot_y - pose.h),
+                        static_cast<float>(cx + w / 2), static_cast<float>(foot_y)};
+    return v;
+}
+using Views = std::vector<TrackView>;
+static Views one(int id, Pose pose, double cx = 300.0, double foot_y = 400.0) {
+    return {view_of(id, cx, foot_y, pose)};
 }
 
-// Stand until t_fall, fall (ease-in, so the top edge accelerates) over fall_s, then lie still.
-static Pose fall_pose(double t_ms, double t_fall_ms, double fall_s = 0.8) {
-    const double tau = (t_ms - t_fall_ms) / (fall_s * 1000.0);
-    if (tau <= 0.0) return {STAND_H, STAND_AR};
-    const double p = tau >= 1.0 ? 1.0 : tau * tau;
-    return {STAND_H * (1.0 - (1.0 - LYING_H / STAND_H) * p), STAND_AR + (LYING_AR - STAND_AR) * p};
-}
+using ViewsFn = std::function<Views(int t)>;
 
-struct Harness {
+struct Sim {
     FallDetector          det;
     std::vector<SosEvent> events;
-    explicit Harness(FallConfig cfg = {}) : det(cfg, 2) {}
+    explicit Sim(FallConfig cfg = {}) : det(cfg, 2) {}
 
-    void step(double t_ms, const std::vector<TrackView>& views, bool door_open = false) {
-        for (SosEvent& event : det.update(views, FW, FH, t_ms, door_open)) {
-            events.push_back(std::move(event));
+    void tick(int t, bool running, const Views* views, bool valid = true) {
+        const CabinSignals signals{valid, running};
+        for (SosEvent& e : det.update(views, FW, FH, static_cast<double>(t), signals)) {
+            events.push_back(std::move(e));
         }
+    }
+    // YOLO cadence: one update with the views of fn(t) every `step` ms in [t0, t1).
+    void drive(int t0, int t1, bool running, const ViewsFn& fn, int step = 200, bool valid = true) {
+        for (int t = t0; t < t1; t += step) {
+            const Views v = fn(t);
+            tick(t, running, &v, valid);
+        }
+    }
+    // Loop iterations without a YOLO run (Idle scheduler / no frame): tracks == nullptr.
+    void idle(int t0, int t1, bool running, int step = 100, bool valid = true) {
+        for (int t = t0; t < t1; t += step) tick(t, running, nullptr, valid);
+    }
+
+    int count(SosEventPhase phase) const {
+        int n = 0;
+        for (const SosEvent& e : events) n += e.phase == phase ? 1 : 0;
+        return n;
     }
     int starts() const {
-        int n = 0;
-        for (const SosEvent& e : events) n += e.phase == SosEventPhase::Start ? 1 : 0;
-        return n;
+        return count(SosEventPhase::Start);
     }
     int ends() const {
-        int n = 0;
-        for (const SosEvent& e : events) n += e.phase == SosEventPhase::End ? 1 : 0;
-        return n;
+        return count(SosEventPhase::End);
     }
-    double start_ts(int n = 0) const {
+    double ts_of(SosEventPhase phase, int n = 0) const {
         int seen = 0;
         for (const SosEvent& e : events) {
-            if (e.phase == SosEventPhase::Start && seen++ == n) return e.ts_ms;
+            if (e.phase == phase && seen++ == n) return e.ts_ms;
         }
         return -1.0;
     }
-    double end_ts(int n = 0) const {
+    int track_of_start(int n = 0) const {
         int seen = 0;
         for (const SosEvent& e : events) {
-            if (e.phase == SosEventPhase::End && seen++ == n) return e.ts_ms;
+            if (e.phase == SosEventPhase::Start && seen++ == n) return e.track_id;
         }
-        return -1.0;
+        return -1;
     }
 };
 
-// Run one person from t0 to t1 at `dt` using pose_of(t); optional hooks.
-static void run(Harness& h, double t0, double t1, double dt, int id,
-                const std::function<Pose(double)>& pose_of, double cx = 480.0,
-                double foot_y = FOOT_Y, bool door_open = false) {
-    for (double t = t0; t <= t1 + 1e-6; t += dt) h.step(t, {make_view(id, cx, foot_y, pose_of(t))}, door_open);
+static bool within(double value, double lo, double hi) {
+    return value >= lo && value <= hi;
 }
 
-static constexpr double T_FALL   = 4000.0; // stands 4 s, then falls
-static constexpr double T_SETTLE = 4800.0; // fall (0.8 s) is over, the person lies still
-
-// UT-F1
-static void test_staged_fall_confirmed_once() {
-    std::printf("test_staged_fall_confirmed_once\n");
-    Harness h;
-    run(h, 0, 17000, 200, 1, [](double t) { return fall_pose(t, T_FALL); });
-    CHECK(h.starts() == 1, "UT-F1: exactly one Start");
-    const double after = h.start_ts() - T_SETTLE;
-    CHECK(after >= 9700.0 && after <= 10300.0, "UT-F1: Start 10 s +-0.3 s after the person is still");
-    CHECK(h.events.front().type == SosEventType::Fall && h.events.front().cabin_id == 2 &&
-              h.events.front().track_id == 1,
-          "event carries type, cabin and numeric track id");
-    CHECK(h.det.stats().candidates == 1 && h.det.stats().confirmed == 1, "one candidate, one confirmation");
-    CHECK(h.ends() == 0 && h.det.open_events() == 1, "the event stays open while the person lies");
+// Standing until t_low, then `low` (lying or sitting). A trip of 12 s, stopped from 12000.
+static Sim scenario(FallConfig cfg, int t_low, Pose low, int end_ms) {
+    Sim s(cfg);
+    const ViewsFn person = [=](int t) { return one(1, t < t_low ? STAND : low); };
+    s.drive(0, 12000, true, person);
+    s.drive(12000, end_ms, false, person);
+    return s;
 }
 
-// UT-F2
-static void test_stand_up_cancels() {
-    std::printf("test_stand_up_cancels\n");
-    Harness h;
-    const double t_up = T_SETTLE + 6000.0;
-    run(h, 0, 20000, 200, 1, [&](double t) {
-        Pose p = fall_pose(t, T_FALL);
-        if (t >= t_up) {
-            const double k = std::min(1.0, (t - t_up) / 800.0); // 0.8 s to stand
-            p.h            = LYING_H + (STAND_H - LYING_H) * k;
-            p.ar           = LYING_AR + (STAND_AR - LYING_AR) * k;
-        }
-        return p;
-    });
-    CHECK(h.starts() == 0, "UT-F2: standing up at 6 s means no Start");
-    CHECK(h.det.stats().cancelled_recovered == 1 && h.det.pending_candidates() == 0,
-          "UT-F2: candidate cancelled with reason=recovered");
+// ------------------------------------------------------------------------------------------
+
+// Anh Sy's rule: report only after the trip, once the cabin has been stopped for stop_hold_s.
+static void test_alert_only_after_trip_and_stop() {
+    std::printf("test_alert_only_after_trip_and_stop\n");
+    Sim s = scenario({}, 6000, LIE, 80000);
+    CHECK(s.starts() == 1, "one Start");
+    CHECK(s.track_of_start() == 1, "Start names the track");
+    CHECK(within(s.ts_of(SosEventPhase::Start), 42000.0, 42000.0),
+          "Start exactly stop_hold_s (30 s) after the cabin stopped");
+    CHECK(s.det.stats().trips == 1 && s.det.stats().alerts == 1, "stats: one trip, one alert");
 }
 
-// UT-F3
-static void test_bending_is_not_a_fall() {
-    std::printf("test_bending_is_not_a_fall\n");
-    Harness h;
-    run(h, 0, 20000, 200, 1, [](double t) {
-        Pose p;
-        if (t >= 4000 && t < 5200) {
-            p.h  = STAND_H - 70.0 * (t - 4000) / 1200.0; // 1.0 -> 0.65 in 1.2 s
-            p.ar = 0.8;
-        } else if (t >= 5200 && t < 8200) {
-            p.h  = 130.0;
-            p.ar = 0.8;
-        } else if (t >= 8200 && t < 9000) {
-            p.h  = 130.0 + 70.0 * (t - 8200) / 800.0;
-            p.ar = 0.8;
-        }
-        return p;
-    });
-    CHECK(h.det.stats().candidates == 0 && h.starts() == 0, "UT-F3: picking something up is no candidate");
+// The person is lying during the whole run: nothing is reported while the cabin moves.
+static void test_never_mid_trip() {
+    std::printf("test_never_mid_trip\n");
+    Sim s(FallConfig{});
+    s.drive(0, 120000, true, [](int) { return one(1, LIE); });
+    CHECK(s.starts() == 0 && s.det.stats().alerts == 0, "no report during a long run");
+    CHECK(s.det.phase() == CabinPhase::Running && !s.det.post_stop(), "still in the trip");
+    // The cabin stops at 120000: the stop clock starts then, not before.
+    s.drive(120000, 149800, false, [](int) { return one(1, LIE); });
+    CHECK(s.starts() == 0, "29.8 s after the stop: not yet");
+    s.drive(149800, 150400, false, [](int) { return one(1, LIE); });
+    CHECK(s.starts() == 1 && within(s.ts_of(SosEventPhase::Start), 150000.0, 150000.0),
+          "reported 30 s after the stop");
 }
 
-// UT-F4
-static void test_squat_is_not_a_fall() {
-    std::printf("test_squat_is_not_a_fall\n");
-    Harness h;
-    run(h, 0, 45000, 200, 1, [](double t) {
-        Pose p;
-        if (t >= 4000) {
-            const double k = std::min(1.0, (t - 4000) / 2000.0); // slow, 2 s
-            p.h            = STAND_H - 80.0 * k;                 // 0.6 h_ref
-            p.ar           = STAND_AR + 0.4 * k;                 // 0.8
-        }
-        return p;
-    });
-    CHECK(h.det.stats().candidates == 0 && h.starts() == 0, "UT-F4: squatting 30 s never fires");
-
-    // Even a lying-shaped (ar 1.0) but slow descent fails the speed condition.
-    Harness slow;
-    run(slow, 0, 45000, 200, 1, [](double t) {
-        Pose p;
-        if (t >= 4000) {
-            const double k = std::min(1.0, (t - 4000) / 2000.0);
-            p.h            = STAND_H - 100.0 * k;
-            p.ar           = STAND_AR + 0.6 * k;
-        }
-        return p;
-    });
-    CHECK(slow.det.stats().candidates == 0, "UT-F4: a slow descent fails the speed condition");
-}
-
-// UT-F5: the track dies after the fall and a new id appears at the same place.
-static void test_track_lost_then_new_id_inherits() {
-    std::printf("test_track_lost_then_new_id_inherits\n");
-    Harness h;
-    for (double t = 0; t <= 20000; t += 200) {
-        const Pose pose = fall_pose(t, T_FALL);
-        if (t >= 5800 && t < 7300) continue;                        // 1.5 s without any track
-        const int id = t < 5800 ? 1 : 7;                            // new id after the gap
-        h.step(t, {make_view(id, 480.0, FOOT_Y, pose)});
-    }
-    CHECK(h.starts() == 1, "UT-F5: still exactly one Start");
-    CHECK(h.det.stats().handoffs >= 1, "UT-F5: the new id inherited the history");
-    CHECK(h.events.front().track_id == 7, "event reports the current track id");
-    const double after = h.start_ts() - T_SETTLE;
-    CHECK(after >= 9700.0 && after <= 10300.0, "UT-F5: the immobility clock was not restarted");
-
-    // Brief W6: Lost (predicted_only) views keep the candidate too.
-    Harness lost;
-    for (double t = 0; t <= 20000; t += 200) {
-        const Pose pose = fall_pose(t, T_FALL);
-        const bool is_lost = t >= 5800 && t < 8800;
-        lost.step(t, {make_view(1, 480.0, FOOT_Y, is_lost ? Pose{STAND_H, STAND_AR} : pose,
-                                /*predicted=*/is_lost,
-                                is_lost ? ByteTrackState::Lost : ByteTrackState::Tracked)});
-    }
-    CHECK(lost.starts() == 1, "a Lost track (predicted boxes) does not lose the candidate");
-}
-
-// UT-F6: predicted_only samples are ignored, the outcome equals UT-F1.
-static void test_predicted_samples_ignored() {
-    std::printf("test_predicted_samples_ignored\n");
-    Harness h;
-    for (double t = 0; t <= 17000; t += 200) {
-        const int  index     = static_cast<int>(t / 200.0);
-        const bool predicted = index % 4 == 1;
-        // A predicted box is a Kalman guess: here it is the stale standing box.
-        const Pose pose = predicted ? Pose{STAND_H, STAND_AR} : fall_pose(t, T_FALL);
-        h.step(t, {make_view(1, 480.0, FOOT_Y, pose, predicted)});
-    }
-    CHECK(h.starts() == 1, "UT-F6: one Start despite interleaved predicted samples");
-    const double after = h.start_ts() - T_SETTLE;
-    CHECK(after >= 9700.0 && after <= 10300.0, "UT-F6: same timing as UT-F1");
-}
-
-// UT-F7: a person walking out of the frame bottom is not a fall.
-static void test_leaving_frame_edge() {
-    std::printf("test_leaving_frame_edge\n");
-    const auto leaving = [](Harness& h) {
-        for (double t = 0; t <= 8000; t += 200) {
-            Pose   pose;
-            double foot_y = FOOT_Y;
-            if (t >= 4000) {
-                // Walks toward the camera and out through the bottom edge: the
-                // box is clipped at y = 540, so its height collapses while the
-                // width stays.
-                const double k  = std::min(1.0, (t - 4000) / 800.0);
-                const double y1 = (FOOT_Y - STAND_H) + (540.0 - 60.0 - (FOOT_Y - STAND_H)) * k * k;
-                foot_y          = 540.0;
-                pose.h          = 540.0 - y1;
-                pose.ar         = 0.4 * STAND_H / pose.h;
-            }
-            h.step(t, {make_view(1, 480.0, foot_y, pose)});
-        }
-    };
-    Harness guarded;
-    leaving(guarded);
-    CHECK(guarded.det.stats().candidates == 0, "UT-F7: no candidate when the box is clipped at the edge");
-
-    FallConfig unguarded_cfg;
-    unguarded_cfg.edge_margin = 0.0; // would be rejected by validation only if negative
-    Harness unguarded(unguarded_cfg);
-    // With the guard off the same sequence is shaped like a fall: proves the guard did the work.
-    for (double t = 0; t <= 8000; t += 200) {
-        Pose   pose;
-        double foot_y = FOOT_Y;
-        if (t >= 4000) {
-            const double k  = std::min(1.0, (t - 4000) / 800.0);
-            const double y1 = (FOOT_Y - STAND_H) + (540.0 - 60.0 - (FOOT_Y - STAND_H)) * k * k;
-            foot_y          = 539.0;
-            pose.h          = 539.0 - y1;
-            pose.ar         = 0.4 * STAND_H / pose.h;
-        }
-        unguarded.step(t, {make_view(1, 480.0, foot_y, pose)});
-    }
-    CHECK(unguarded.det.stats().candidates == 1, "sanity: without the edge guard the sequence is a candidate");
-}
-
-// UT-F8: two boxes overlap while one person lies; Start only after they separate.
-static void test_overlap_is_ambiguous_until_separated() {
-    std::printf("test_overlap_is_ambiguous_until_separated\n");
-    Harness h;
-    const double t_separate = 16000.0;
-    for (double t = 0; t <= 24000; t += 200) {
-        std::vector<TrackView> views{make_view(1, 480.0, FOOT_Y, fall_pose(t, T_FALL))};
-        // Person 2 stands far away first, then bends over the fallen person, then leaves.
-        Pose   other;
-        double other_x = 760.0;
-        if (t >= T_SETTLE && t < t_separate) {
-            const double k = std::min(1.0, (t - T_SETTLE) / 2000.0);
-            other_x        = 760.0 + (490.0 - 760.0) * k;
-            other.h        = STAND_H - 90.0 * k; // bends to 110 px
-            other.ar       = 1.1;
-            if (k < 1.0) other.ar = STAND_AR + (1.1 - STAND_AR) * k;
-        } else if (t >= t_separate) {
-            other_x = 760.0;
-        }
-        views.push_back(make_view(2, other_x, FOOT_Y, other));
-        h.step(t, views);
-    }
-    CHECK(h.det.stats().ambiguous >= 1, "UT-F8: the overlap is recorded as ambiguous");
-    CHECK(h.starts() == 1, "UT-F8: exactly one Start");
-    CHECK(h.start_ts() >= t_separate && h.start_ts() <= t_separate + 400.0,
-          "UT-F8: Start right after the boxes separate, not while they overlap");
-    CHECK(h.events.front().track_id == 1, "the fallen person (track 1) is the one reported");
-}
-
-// FALL-R2: no baseline, no candidate (person enters and falls immediately).
-static void test_no_baseline_no_candidate() {
-    std::printf("test_no_baseline_no_candidate\n");
-    Harness h;
-    // The track is born while the person is already falling: only 3 samples look
-    // like standing (ar <= ar_stand_max) < min_ref_samples. Note the baseline
-    // window [t-4 s, t-1 s] overlaps the 1.5 s fall window, so a track that
-    // stood for about 1.5 s or more before the fall already has a baseline.
-    run(h, 0, 20000, 200, 1, [](double t) { return fall_pose(t, 0.0); });
-    CHECK(h.det.stats().candidates == 0 && h.starts() == 0,
-          "known limitation: no standing baseline => no candidate");
-
-    // With ~2 s of standing first, the same fall is detected.
-    Harness with_baseline;
-    run(with_baseline, 0, 20000, 200, 1, [](double t) { return fall_pose(t, 2000.0); });
-    CHECK(with_baseline.starts() == 1, "a track standing for ~2 s before the fall has a baseline");
-}
-
-// FALL-R3.1 + brief W6: still_s is configuration, sweepable over 8..12 s.
-static void test_still_s_is_configuration() {
-    std::printf("test_still_s_is_configuration\n");
-    for (const double still_s : {8.0, 10.0, 12.0}) {
+static void test_stop_hold_is_configuration() {
+    std::printf("test_stop_hold_is_configuration\n");
+    for (const double hold : {20.0, 30.0, 45.0, 60.0}) {
         FallConfig cfg;
-        cfg.still_s = still_s;
-        Harness h(cfg);
-        run(h, 0, 22000, 200, 1, [](double t) { return fall_pose(t, T_FALL); });
-        const double after = h.start_ts() - T_SETTLE;
-        CHECK(h.starts() == 1 && std::fabs(after - still_s * 1000.0) <= 300.0,
-              "Start follows still_s from config");
+        cfg.stop_hold_s = hold;
+        Sim s           = scenario(cfg, 6000, LIE, 12000 + static_cast<int>(hold * 1000) + 3000);
+        CHECK(s.starts() == 1 &&
+                  within(s.ts_of(SosEventPhase::Start), 12000 + hold * 1000, 12000 + hold * 1000),
+              "Start follows stop_hold_s from config");
     }
 }
 
-// FALL-R5.1: an open door adds door_open_extra_s.
-static void test_door_open_extends_immobility() {
-    std::printf("test_door_open_extends_immobility\n");
-    Harness h;
-    run(h, 0, 25000, 200, 1, [](double t) { return fall_pose(t, T_FALL); }, 480.0, FOOT_Y,
-        /*door_open=*/true);
-    const double after = h.start_ts() - T_SETTLE;
-    CHECK(h.starts() == 1 && after >= 14700.0 && after <= 15300.0, "door open: 10 s + 5 s");
+// A person who merely stands after the trip is logged once and never reported.
+static void test_standing_is_log_only() {
+    std::printf("test_standing_is_log_only\n");
+    Sim s = scenario({}, 1 << 30, STAND, 90000);
+    CHECK(s.starts() == 0 && s.det.stats().alerts == 0, "standing person: no alert");
+    CHECK(s.det.stats().post_trip_standing == 1, "standing person after the stop is logged once");
+    CHECK(s.det.stats().trips == 1, "the stop was recognised as the end of a trip");
 
-    // The door closing mid-wait drops the extra time.
-    Harness closing;
-    for (double t = 0; t <= 25000; t += 200) {
-        closing.step(t, {make_view(1, 480.0, FOOT_Y, fall_pose(t, T_FALL))}, /*door_open=*/t < 9000);
-    }
-    CHECK(closing.starts() == 1 && closing.start_ts() - T_SETTLE <= 10300.0,
-          "door closing before the wait ends uses the plain still_s");
+    FallConfig quiet;
+    quiet.log_post_trip_standing = false;
+    Sim q                        = scenario(quiet, 1 << 30, STAND, 90000);
+    CHECK(q.det.stats().post_trip_standing == 0, "log_post_trip_standing=false stays silent");
 }
 
-// FALL-R4.2: stand up => End after recover_hold_s; exit => End; one event per track.
-static void test_end_and_exit_and_cooldown() {
-    std::printf("test_end_and_exit_and_cooldown\n");
-    Harness h;
-    const double t_up = 20000.0;
-    run(h, 0, 30000, 200, 1, [&](double t) {
-        Pose p = fall_pose(t, T_FALL);
-        if (t >= t_up) {
-            p.h  = STAND_H;
-            p.ar = STAND_AR;
-        }
-        return p;
-    });
-    CHECK(h.starts() == 1 && h.ends() == 1, "one Start then one End");
-    CHECK(h.end_ts() - t_up >= 1900.0 && h.end_ts() - t_up <= 2300.0,
-          "End after the person stood for recover_hold_s (2 s)");
-    CHECK(h.events.back().duration_ms > 4000, "End carries the event duration");
-    CHECK(h.det.open_events() == 0, "no open event after End");
+static void test_sitting_needs_a_standing_baseline() {
+    std::printf("test_sitting_needs_a_standing_baseline\n");
+    Sim with = scenario({}, 6000, SIT, 60000);
+    CHECK(with.starts() == 1, "sitting after standing (baseline) is reported");
 
-    // Cooldown: the same spot cannot fire again within 30 s of End.
-    Harness again;
-    run(again, 0, 60000, 200, 1, [&](double t) {
-        if (t >= 20000 && t < 21500) return Pose{STAND_H, STAND_AR};     // stands up -> End
-        if (t >= 21500 && t < 22000) return Pose{STAND_H, STAND_AR};
-        if (t >= 22000) return fall_pose(t, 26000.0);                    // falls again 4 s later
-        return fall_pose(t, T_FALL);
-    });
-    CHECK(again.starts() == 1 && again.ends() == 1,
-          "second fall at the same place inside the 30 s cooldown is not a new event");
+    // Seated from the first frame (wheelchair, child): no standing height to compare with.
+    Sim without = scenario({}, 0, SIT, 90000);
+    CHECK(without.starts() == 0, "no standing baseline: sitting is not reported");
 
-    // Door exit ends an open event and cancels a pending candidate.
-    Harness exit_open;
-    run(exit_open, 0, 17000, 200, 1, [](double t) { return fall_pose(t, T_FALL); });
-    CHECK(exit_open.starts() == 1, "setup: event open");
-    for (SosEvent& e : exit_open.det.on_track_exit(1, 17200.0)) exit_open.events.push_back(e);
-    CHECK(exit_open.ends() == 1 && exit_open.det.open_events() == 0, "track leaving through the door ends the event");
+    // Lying needs no baseline.
+    Sim lying = scenario({}, 0, LIE, 60000);
+    CHECK(lying.starts() == 1, "lying is reported without a baseline");
 
-    Harness exit_pending;
-    run(exit_pending, 0, 8000, 200, 1, [](double t) { return fall_pose(t, T_FALL); });
-    CHECK(exit_pending.det.pending_candidates() == 1, "setup: candidate pending");
-    exit_pending.det.on_track_exit(1, 8100.0);
-    CHECK(exit_pending.det.pending_candidates() == 0 && exit_pending.det.stats().cancelled_exit == 1,
-          "track leaving through the door cancels the candidate");
+    // A crouching/low-but-not-sitting posture (ratio 0.8) is neither low nor standing.
+    Sim mid = scenario({}, 6000, Pose{160.0, 0.5}, 90000);
+    CHECK(mid.starts() == 0, "a slight stoop is not reported");
 }
 
-// FALL-R3.2: a fall nobody can see is logged, never raised.
-static void test_not_visible_is_not_alerted() {
-    std::printf("test_not_visible_is_not_alerted\n");
-    Harness h;
-    for (double t = 0; t <= 30000; t += 200) {
-        if (t >= 5000) {
-            h.step(t, {}); // the track vanished right after the fall
+// Missing, stale or lost register signal: no trip can be witnessed, so never an alert.
+static void test_no_signal_no_alert() {
+    std::printf("test_no_signal_no_alert\n");
+    Sim a(FallConfig{});
+    a.drive(0, 12000, true, [](int) { return one(1, LIE); }, 200, /*valid=*/false);
+    a.drive(12000, 80000, false, [](int) { return one(1, LIE); }, 200, /*valid=*/false);
+    CHECK(a.starts() == 0 && a.det.stats().trips == 0, "no register signal: no trip, no alert");
+
+    // The app starts while the cabin is already stopped: the trip was not witnessed.
+    Sim b(FallConfig{});
+    b.drive(0, 80000, false, [](int) { return one(1, LIE); });
+    CHECK(b.starts() == 0 && b.det.stats().trips == 0, "unwitnessed trip: no alert");
+
+    // The signal drops mid-trip: the trip is cleared and a later stop alone does not alert.
+    Sim c(FallConfig{});
+    c.drive(0, 8000, true, [](int) { return one(1, LIE); });
+    c.drive(8000, 9000, true, [](int) { return one(1, LIE); }, 200, /*valid=*/false);
+    c.drive(9000, 80000, false, [](int) { return one(1, LIE); });
+    CHECK(c.starts() == 0 && c.det.stats().signal_lost == 1, "signal lost mid-trip: no alert");
+}
+
+// A run shorter than min_run_s is not a trip.
+static void test_short_run_is_not_a_trip() {
+    std::printf("test_short_run_is_not_a_trip\n");
+    Sim s(FallConfig{});
+    s.drive(0, 2000, true, [](int) { return one(1, LIE); });
+    s.drive(2000, 80000, false, [](int) { return one(1, LIE); });
+    CHECK(s.starts() == 0 && s.det.stats().trips_discarded == 1 && s.det.stats().trips == 0,
+          "a 2 s run is discarded");
+}
+
+// Someone who got in after the run (never aboard while the cabin moved) is not part of the trip.
+static void test_boarding_after_the_run_does_not_count() {
+    std::printf("test_boarding_after_the_run_does_not_count\n");
+    Sim s(FallConfig{});
+    s.drive(0, 12000, true, [](int) { return Views{}; });
+    s.drive(12000, 20000, false, [](int) { return Views{}; });
+    s.drive(20000, 80000, false, [](int) { return one(1, LIE); });
+    CHECK(s.starts() == 0, "person not aboard during the run is not reported");
+}
+
+// Intermediate stop shorter than stop_hold_s: only the final stop decides.
+static void test_intermediate_stop() {
+    std::printf("test_intermediate_stop\n");
+    Sim s(FallConfig{});
+    const ViewsFn lie = [](int) { return one(1, LIE); };
+    s.drive(0, 6000, true, lie);
+    s.drive(6000, 16000, false, lie); // 10 s at an intermediate floor
+    s.drive(16000, 22000, true, lie);
+    s.drive(22000, 80000, false, lie);
+    CHECK(s.starts() == 1 && within(s.ts_of(SosEventPhase::Start), 52000.0, 52000.0),
+          "decided 30 s after the FINAL stop, not at the intermediate one");
+    CHECK(s.det.stats().trips == 1, "both run segments are one trip");
+}
+
+// Timers advance when YOLO did not run: the loop calls update() with tracks == nullptr.
+static void test_timers_advance_without_frames() {
+    std::printf("test_timers_advance_without_frames\n");
+    // Idle cadence: a YOLO run once a second, loop iterations every 100 ms in between.
+    Sim s(FallConfig{});
+    for (int t = 0; t < 80000; t += 100) {
+        const bool running = t < 12000;
+        if (t % 1000 == 0) {
+            const Views v = one(1, LIE);
+            s.tick(t, running, &v);
         } else {
-            h.step(t, {make_view(1, 480.0, FOOT_Y, fall_pose(t, T_FALL))});
+            s.tick(t, running, nullptr);
         }
     }
-    CHECK(h.starts() == 0, "no alert for a fall seen only through missing samples");
-    CHECK(h.det.stats().suspected_not_visible == 1, "fall_suspected_not_visible is recorded once");
-    CHECK(h.det.stats().cancelled_lost == 1 && h.det.pending_candidates() == 0,
-          "the candidate is dropped after still_s + lost_hold_extra_s");
+    CHECK(s.starts() == 1 && within(s.ts_of(SosEventPhase::Start), 42000.0, 42000.0),
+          "stop clock runs on the loop, not on YOLO frames");
+
+    // The alert ends by time while only no-frame iterations arrive.
+    s.idle(80000, 150000, false);
+    CHECK(s.ends() == 1, "track missing: the open event ends");
+    CHECK(within(s.ts_of(SosEventPhase::End), 139000.0, 139200.0),
+          "ends end_missing_s after the last real sighting (79 s), driven by no-frame iterations");
+
+    // The cabin starts running again: the end is reported on a no-frame iteration.
+    Sim r(FallConfig{});
+    const ViewsFn lie = [](int) { return one(1, LIE); };
+    r.drive(0, 12000, true, lie);
+    r.drive(12000, 43000, false, lie);
+    CHECK(r.starts() == 1, "precondition: alert open");
+    r.tick(50000, true, nullptr);
+    CHECK(r.ends() == 1 && within(r.ts_of(SosEventPhase::End), 50000.0, 50000.0),
+          "running again ends the event (no frame needed)");
 }
 
-// Brief W6: raise the detect rate when a fall is suspected, not for a steady posture.
-static void test_fast_detect_burst() {
-    std::printf("test_fast_detect_burst\n");
-    Harness h;
-    bool before_fall = false;
-    bool during_fall = false;
-    for (double t = 0; t <= 20000; t += 200) {
-        h.step(t, {make_view(1, 480.0, FOOT_Y, fall_pose(t, T_FALL))});
-        if (t < T_FALL) before_fall = before_fall || h.det.wants_fast_detect(t);
-        if (t >= 4400 && t <= 4800) during_fall = during_fall || h.det.wants_fast_detect(t);
-    }
-    CHECK(!before_fall, "no burst while someone just stands");
-    CHECK(during_fall, "burst requested while the drop happens");
-    CHECK(!h.det.wants_fast_detect(20000.0), "burst expires (burst_hold_ms) once nothing changes");
-    CHECK(std::fabs(h.det.fast_interval_ms() - 1000.0 / 15.0) < 0.01, "burst interval is the configured 15 Hz");
+// QA: a Lost id and a new id in the same frame must hand the memory over.
+static void test_handoff_same_frame() {
+    std::printf("test_handoff_same_frame\n");
+    Sim s(FallConfig{});
+    s.drive(0, 12000, true, [](int) { return one(1, LIE); });
+    s.drive(12000, 30000, false, [](int) { return one(1, LIE); });
+    // Same frame: id 1 is Lost (predicted), id 7 appears at the same place.
+    Views both;
+    both.push_back(view_of(1, 300.0, 400.0, LIE, /*predicted=*/true, ByteTrackState::Lost));
+    both.push_back(view_of(7, 304.0, 400.0, LIE));
+    s.tick(30000, false, &both);
+    s.drive(30200, 80000, false, [](int) { return one(7, LIE); });
+    CHECK(s.det.stats().handoffs == 1, "new id inherited the memory in the same frame");
+    CHECK(s.starts() == 1 && s.track_of_start() == 7, "alert follows the new id");
+    CHECK(within(s.ts_of(SosEventPhase::Start), 42000.0, 42000.0),
+          "the low period and the onboard time survived the handoff");
 
-    // Sitting on the floor for a long time must not keep the NPU in burst mode.
-    Harness squat;
-    bool late_burst = false;
-    for (double t = 0; t <= 60000; t += 200) {
-        Pose p;
-        if (t >= 4000) {
-            const double k = std::min(1.0, (t - 4000) / 1000.0);
-            p.h            = STAND_H - 100.0 * k;
-            p.ar           = STAND_AR + 0.2 * k;
+    // Lost/predicted views of ids that have no memory are ignored.
+    Sim g(FallConfig{});
+    Views ghost;
+    ghost.push_back(view_of(99, 500.0, 400.0, LIE, true, ByteTrackState::Lost));
+    ghost.push_back(view_of(98, 600.0, 400.0, LIE, true, ByteTrackState::Tracked));
+    g.tick(0, true, &ghost);
+    CHECK(g.det.memory_count() == 0, "Lost/predicted views of unknown ids create no memory");
+}
+
+// A far-away new id must not inherit.
+static void test_no_handoff_when_far() {
+    std::printf("test_no_handoff_when_far\n");
+    Sim s(FallConfig{});
+    s.drive(0, 12000, true, [](int) { return one(1, LIE); });
+    s.drive(12000, 30000, false, [](int) { return one(1, LIE); });
+    Views both;
+    both.push_back(view_of(1, 300.0, 400.0, LIE, true, ByteTrackState::Lost));
+    both.push_back(view_of(7, 800.0, 400.0, STAND)); // another person at the other side
+    s.tick(30000, false, &both);
+    CHECK(s.det.stats().handoffs == 0, "no handoff to a distant box");
+}
+
+// QA: overlapping boxes were counted as stillness. Now the low period restarts.
+static void test_overlap_restarts_the_low_period() {
+    std::printf("test_overlap_restarts_the_low_period\n");
+    Sim s(FallConfig{});
+    const auto two = [](int t) {
+        Views v = one(1, LIE, 300.0);
+        if (t < 45000) {
+            v.push_back(view_of(2, 310.0, 400.0, LIE)); // IoU ~0.85 with track 1
+        } else {
+            v.push_back(view_of(2, 700.0, 400.0, LIE));
         }
-        squat.step(t, {make_view(1, 480.0, FOOT_Y, p)});
-        if (t > 15000) late_burst = late_burst || squat.det.wants_fast_detect(t);
-    }
-    CHECK(!late_burst, "a steady low posture does not hold the burst");
+        return v;
+    };
+    s.drive(0, 12000, true, two);
+    s.drive(12000, 80000, false, two);
+    CHECK(s.det.stats().ambiguous > 0, "overlap was recognised");
+    CHECK(s.starts() == 1, "one alert once the boxes separated");
+    CHECK(within(s.ts_of(SosEventPhase::Start), 50000.0, 50000.0),
+          "low period restarted at the separation (45 s) and needed low_hold_s (5 s)");
 
-    FallConfig off;
-    off.burst_hold_ms = 0.0;
-    Harness disabled(off);
-    bool any = false;
-    for (double t = 0; t <= 8000; t += 200) {
-        disabled.step(t, {make_view(1, 480.0, FOOT_Y, fall_pose(t, T_FALL))});
-        any = any || disabled.det.wants_fast_detect(t);
-    }
-    CHECK(!any, "burst_hold_ms = 0 disables the burst");
+    Sim w(FallConfig{});
+    const auto always = [](int) {
+        Views v = one(1, LIE, 300.0);
+        v.push_back(view_of(2, 310.0, 400.0, LIE));
+        return v;
+    };
+    w.drive(0, 12000, true, always);
+    w.drive(12000, 120000, false, always);
+    CHECK(w.starts() == 0, "boxes that overlap all the time are never reported");
 }
 
-// FALL-R6.3: min_sample_interval_ms lets a 15 fps replay behave like 5 Hz.
+// QA: no Start when the track vanishes at the confirm point; the decision needs fresh evidence.
+static void test_decision_needs_fresh_evidence() {
+    std::printf("test_decision_needs_fresh_evidence\n");
+    // Last seen 25 s after the stop; the decision point is at 30 s. The memory is still alive
+    // (lost_hold_s 10 s) but its last low sample is 5 s old: stale, not enough.
+    Sim s(FallConfig{});
+    s.drive(0, 12000, true, [](int) { return one(1, LIE); });
+    s.drive(12000, 37000, false, [](int) { return one(1, LIE); });
+    s.drive(37000, 80000, false, [](int) { return Views{}; });
+    CHECK(s.starts() == 0, "evidence older than evidence_max_age_ms is not enough");
+
+    // The track vanishes 1.2 s before the decision point (the QA case): the last real low
+    // sample is still fresh, so the decision still reports it.
+    Sim v(FallConfig{});
+    v.drive(0, 12000, true, [](int) { return one(1, LIE); });
+    v.drive(12000, 41000, false, [](int) { return one(1, LIE); });
+    v.drive(41000, 80000, false, [](int) { return Views{}; });
+    CHECK(v.starts() == 1 && within(v.ts_of(SosEventPhase::Start), 42000.0, 42000.0),
+          "track vanishing just before the decision point is still reported from fresh evidence");
+
+    // Only predicted boxes after the stop.
+    Sim p(FallConfig{});
+    p.drive(0, 12000, true, [](int) { return one(1, LIE); });
+    p.drive(12000, 80000, false, [](int) {
+        return Views{view_of(1, 300.0, 400.0, LIE, true, ByteTrackState::Lost)};
+    });
+    CHECK(p.starts() == 0, "predicted/Lost boxes are not evidence");
+
+    // One real sample in three: real ratio 0.33 < 0.5.
+    Sim q(FallConfig{});
+    const ViewsFn sparse = [](int t) {
+        if ((t / 200) % 3 == 0) return one(1, LIE);
+        return Views{view_of(1, 300.0, 400.0, LIE, true, ByteTrackState::Lost)};
+    };
+    q.drive(0, 12000, true, sparse);
+    q.drive(12000, 80000, false, sparse);
+    CHECK(q.starts() == 0, "a low period that is mostly predicted is not reported");
+    CHECK(q.det.stats().not_visible == 1, "and it is logged once as not visible");
+
+    // The same person seen again right at the decision point is reported.
+    Sim ok(FallConfig{});
+    ok.drive(0, 12000, true, [](int) { return one(1, LIE); });
+    ok.drive(12000, 60000, false, [](int) { return one(1, LIE); });
+    CHECK(ok.starts() == 1, "fresh evidence at the decision point is reported");
+}
+
+static void test_low_period_rules() {
+    std::printf("test_low_period_rules\n");
+    // Only 3 s of low posture (< low_hold_s 5 s) before standing up again.
+    Sim s(FallConfig{});
+    const ViewsFn brief = [](int t) { return one(1, (t >= 40000 && t < 43000) ? LIE : STAND); };
+    s.drive(0, 12000, true, brief);
+    s.drive(12000, 80000, false, brief);
+    CHECK(s.starts() == 0, "a 3 s low posture is not reported");
+
+    // A 1 s break (< low_gap_s) does not restart a long low period.
+    Sim g(FallConfig{});
+    const ViewsFn gap = [](int t) {
+        return one(1, (t >= 20000 && t < 20800) ? Pose{160.0, 0.5} : LIE);
+    };
+    g.drive(0, 12000, true, [](int) { return one(1, STAND); });
+    g.drive(12000, 80000, false, gap);
+    CHECK(g.starts() == 1 && within(g.ts_of(SosEventPhase::Start), 42000.0, 42000.0),
+          "a short break keeps the low period");
+
+    // A box clipped by the bottom edge is not a posture: never counted.
+    Sim e(FallConfig{});
+    const ViewsFn edge = [](int) { return one(1, LIE, 300.0, 539.0); };
+    e.drive(0, 12000, true, edge);
+    e.drive(12000, 80000, false, edge);
+    CHECK(e.starts() == 0, "a box on the frame edge is not evidence");
+}
+
+static void test_event_end_reasons() {
+    std::printf("test_event_end_reasons\n");
+    const ViewsFn lie = [](int) { return one(1, LIE); };
+
+    // Elevator running again.
+    {
+        Sim s(FallConfig{});
+        s.drive(0, 12000, true, lie);
+        s.drive(12000, 50000, false, lie);
+        s.drive(50000, 52000, true, lie);
+        CHECK(s.starts() == 1 && s.ends() == 1 &&
+                  within(s.ts_of(SosEventPhase::End), 50000.0, 50000.0),
+              "End when the cabin runs again");
+        CHECK(s.events.back().duration_ms == 8000, "End carries the duration");
+    }
+    // Recovered: standing for recover_hold_s.
+    {
+        Sim s(FallConfig{});
+        s.drive(0, 12000, true, lie);
+        s.drive(12000, 50000, false, lie);
+        s.drive(50000, 60000, false, [](int) { return one(1, STAND); });
+        CHECK(s.ends() == 1 && within(s.ts_of(SosEventPhase::End), 52000.0, 52000.0),
+              "End after recover_hold_s on its feet");
+        // Lying down again in the same stop: no second alert.
+        s.drive(60000, 100000, false, lie);
+        CHECK(s.starts() == 1, "one alert per stop episode");
+    }
+    // Counter EXIT.
+    {
+        Sim s(FallConfig{});
+        s.drive(0, 12000, true, lie);
+        s.drive(12000, 45000, false, lie);
+        for (SosEvent& e : s.det.on_track_exit(1, 45000.0)) s.events.push_back(std::move(e));
+        CHECK(s.starts() == 1 && s.ends() == 1 && s.det.memory_count() == 0 &&
+                  !s.det.alert_open(),
+              "End on EXIT and the track is forgotten");
+        CHECK(s.det.on_track_exit(5, 45100.0).empty(), "EXIT of an unknown track is ignored");
+    }
+    // Track missing.
+    {
+        Sim s(FallConfig{});
+        s.drive(0, 12000, true, lie);
+        s.drive(12000, 43000, false, lie);
+        s.drive(43000, 120000, false, [](int) { return Views{}; });
+        CHECK(s.ends() == 1 && within(s.ts_of(SosEventPhase::End), 100000.0, 103500.0),
+              "End when the track is gone for end_missing_s");
+    }
+    // A person who exits before the decision is never reported.
+    {
+        Sim s(FallConfig{});
+        s.drive(0, 12000, true, lie);
+        s.drive(12000, 20000, false, lie);
+        s.det.on_track_exit(1, 20000.0);
+        s.drive(20200, 80000, false, [](int) { return Views{}; });
+        CHECK(s.starts() == 0, "left through the door: no alert");
+    }
+}
+
+// The next trip can alert again, the previous one does not carry over.
+static void test_next_trip_alerts_again() {
+    std::printf("test_next_trip_alerts_again\n");
+    Sim s(FallConfig{});
+    const ViewsFn lie = [](int) { return one(1, LIE); };
+    s.drive(0, 12000, true, lie);
+    s.drive(12000, 50000, false, lie);
+    s.drive(50000, 62000, true, lie);
+    s.drive(62000, 100000, false, lie);
+    CHECK(s.starts() == 2, "second trip, second alert");
+    CHECK(within(s.ts_of(SosEventPhase::Start, 1), 92000.0, 92000.0), "30 s after the second stop");
+    CHECK(s.det.stats().trips == 2, "two trips");
+}
+
+// The alert follows the id when the tracker renumbers the person.
+static void test_alert_survives_id_change() {
+    std::printf("test_alert_survives_id_change\n");
+    Sim s(FallConfig{});
+    s.drive(0, 12000, true, [](int) { return one(1, LIE); });
+    s.drive(12000, 50000, false, [](int) { return one(1, LIE); });
+    s.drive(50000, 55000, false, [](int) { return one(9, LIE); });
+    s.drive(55000, 60000, false, [](int) { return one(9, STAND); });
+    CHECK(s.starts() == 1 && s.ends() == 1 && s.events.back().track_id == 9,
+          "End is reported for the new id");
+}
+
+static void test_disabled() {
+    std::printf("test_disabled\n");
+    FallConfig cfg;
+    cfg.enable = false;
+    Sim s      = scenario(cfg, 0, LIE, 80000);
+    CHECK(s.events.empty() && s.det.memory_count() == 0, "enable=false: nothing happens");
+}
+
+// Replay of a 15 fps file with min_sample_interval_ms = 200 behaves like 5 Hz.
 static void test_replay_sampling() {
     std::printf("test_replay_sampling\n");
     FallConfig cfg;
     cfg.min_sample_interval_ms = 200.0;
-    Harness h(cfg);
-    int fed = 0;
-    for (int i = 0; i * 1000.0 / 15.0 <= 17000.0; ++i) {
-        const double t = i * 1000.0 / 15.0; // 15 fps replay
-        h.step(t, {make_view(1, 480.0, FOOT_Y, fall_pose(t, T_FALL))});
-        ++fed;
-    }
-    CHECK(h.starts() == 1, "15 fps replay at 200 ms sampling still confirms the fall");
-    const double after = h.start_ts() - T_SETTLE;
-    CHECK(after >= 9600.0 && after <= 10500.0, "timing follows the sampled cadence");
-    // Samples held: far fewer than frames fed.
-    CHECK(h.det.sample_count() < static_cast<std::size_t>(fed) / 2, "frames inside the interval are skipped");
+    Sim s(cfg);
+    const ViewsFn lie = [](int) { return one(1, LIE); };
+    s.drive(0, 12000, true, lie, 67);
+    s.drive(12000, 80000, false, lie, 67);
+    CHECK(s.starts() == 1 && within(s.ts_of(SosEventPhase::Start), 42000.0, 42100.0),
+          "15 fps replay: alert at stop + 30 s");
 }
 
-// FALL-R1.2: bounded memory.
 static void test_bounded_memory() {
     std::printf("test_bounded_memory\n");
-    Harness h;
-    for (int step = 0; step < 2000; ++step) {
-        std::vector<TrackView> views;
-        for (int id = 1; id <= 40; ++id) {
-            views.push_back(make_view(id + (step / 500) * 100, 40.0 + id * 20.0 + (step / 500) * 5000.0,
-                                      FOOT_Y, Pose{}));
-        }
-        h.step(step * 66.0, views);
+    FallConfig cfg;
+    cfg.max_tracks  = 8;
+    cfg.max_samples = 16;
+    Sim s(cfg);
+    for (int i = 0; i < 400; ++i) {
+        // A new id every 450 ms on one of 5 spots 200 px apart: a spot is revisited after 2.25 s,
+        // later than handoff_ms, so no id inherits and the memories pile up to the bound.
+        const Views v = one(1000 + i, STAND, 80.0 + (i % 5) * 200.0);
+        s.tick(i * 450, true, &v);
     }
-    CHECK(h.det.history_count() <= 16, "at most max_tracks histories");
-    CHECK(h.det.sample_count() <= 16u * 128u, "at most max_tracks x max_samples samples");
-    CHECK(h.det.stats().evicted_tracks > 0, "overflow evicts the least recently seen history");
+    CHECK(s.det.memory_count() <= 8, "memory is bounded by max_tracks");
+    CHECK(s.det.stats().evicted_tracks > 0, "the eviction path ran");
+    CHECK(s.det.sample_count() <= 8u * 16u, "samples are bounded by max_tracks x max_samples");
+
+    // One long-lived track: its standing-height reservoir stays at max_samples.
+    Sim l(cfg);
+    for (int t = 0; t < 120000; t += 200) {
+        const Views v = one(1, STAND);
+        l.tick(t, true, &v);
+    }
+    CHECK(l.det.sample_count() <= 16u, "a long-lived track keeps at most max_samples");
+
+    // Everyone visible: a 9th person cannot evict a visible one and is ignored.
+    Sim f(cfg);
+    Views crowd;
+    for (int i = 0; i < 12; ++i) crowd.push_back(view_of(i + 1, 60.0 + i * 70.0, 400.0, STAND));
+    f.tick(0, true, &crowd);
+    CHECK(f.det.memory_count() == 8, "slots held by visible tracks are not evicted");
 }
 
-// FALL-R6.2: <= 0.5 ms per frame with 6 tracks (x86 here, A55 not measured).
-static void test_performance_budget() {
-    std::printf("test_performance_budget\n");
-    Harness h;
-    constexpr int FRAMES = 20000;
-    const auto    begin  = std::chrono::steady_clock::now();
-    for (int i = 0; i < FRAMES; ++i) {
-        std::vector<TrackView> views;
-        for (int id = 1; id <= 6; ++id) {
-            const double wobble = std::sin(i * 0.05 + id) * 3.0;
-            views.push_back(make_view(id, 100.0 + id * 120.0, FOOT_Y + wobble, Pose{}));
-        }
-        h.step(i * 66.0, views);
-    }
-    const double us_per_frame =
-        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count() / FRAMES;
-    std::printf("  6 tracks, %d frames: %.1f us/frame on this machine (x86, not the A55)\n", FRAMES, us_per_frame);
-    CHECK(us_per_frame < 500.0, "FALL-R6.2: under 0.5 ms per frame with 6 tracks (x86 only)");
+// The brief asks for a cheap per-iteration cost: 16 people, 100k iterations.
+static void test_performance() {
+    std::printf("test_performance\n");
+    Sim s(FallConfig{});
+    Views crowd;
+    for (int i = 0; i < 14; ++i) crowd.push_back(view_of(i + 1, 40.0 + i * 65.0, 400.0, STAND));
+    const auto t0 = std::chrono::steady_clock::now();
+    const int  n  = 100000;
+    for (int i = 0; i < n; ++i) s.tick(i * 200, i < n / 2, (i % 4 == 0) ? nullptr : &crowd);
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0)
+                          .count() /
+                      n;
+    std::printf("  update(): %.1f us per iteration with 14 people\n", us);
+    CHECK(us < 200.0, "update() stays far below one loop iteration");
 }
 
-// Disabled detector is inert.
-static void test_disabled() {
-    std::printf("test_disabled\n");
-    FallConfig off;
-    off.enable = false;
-    Harness h(off);
-    run(h, 0, 20000, 200, 1, [](double t) { return fall_pose(t, T_FALL); });
-    CHECK(h.starts() == 0 && h.det.history_count() == 0 && !h.det.wants_fast_detect(5000.0),
-          "enable=false: no state, no events");
+// The SOS queue has a consumer contract (drain) and a drop counter.
+static void test_event_queue_accounting() {
+    std::printf("test_event_queue_accounting\n");
+    SosEventQueue queue(32);
+    for (int i = 0; i < 40; ++i) {
+        SosEvent e;
+        e.type     = SosEventType::Fall;
+        e.track_id = i;
+        queue.push(std::move(e));
+    }
+    SosEventQueueStats st = queue.stats();
+    CHECK(st.pushed == 40 && st.dropped == 8 && st.size == 32, "overflow drops the oldest and counts");
+    std::vector<SosEvent> out;
+    CHECK(queue.drain(out) == 32 && out.size() == 32 && out.front().track_id == 8,
+          "drain hands over everything, oldest first");
+    st = queue.stats();
+    CHECK(st.popped == 32 && st.size == 0 && st.pushed == st.popped + st.dropped + st.size,
+          "pushed == delivered + dropped + pending");
 }
 
 int main() {
-    test_staged_fall_confirmed_once();
-    test_stand_up_cancels();
-    test_bending_is_not_a_fall();
-    test_squat_is_not_a_fall();
-    test_track_lost_then_new_id_inherits();
-    test_predicted_samples_ignored();
-    test_leaving_frame_edge();
-    test_overlap_is_ambiguous_until_separated();
-    test_no_baseline_no_candidate();
-    test_still_s_is_configuration();
-    test_door_open_extends_immobility();
-    test_end_and_exit_and_cooldown();
-    test_not_visible_is_not_alerted();
-    test_fast_detect_burst();
+    test_alert_only_after_trip_and_stop();
+    test_never_mid_trip();
+    test_stop_hold_is_configuration();
+    test_standing_is_log_only();
+    test_sitting_needs_a_standing_baseline();
+    test_no_signal_no_alert();
+    test_short_run_is_not_a_trip();
+    test_boarding_after_the_run_does_not_count();
+    test_intermediate_stop();
+    test_timers_advance_without_frames();
+    test_handoff_same_frame();
+    test_no_handoff_when_far();
+    test_overlap_restarts_the_low_period();
+    test_decision_needs_fresh_evidence();
+    test_low_period_rules();
+    test_event_end_reasons();
+    test_next_trip_alerts_again();
+    test_alert_survives_id_change();
+    test_disabled();
     test_replay_sampling();
     test_bounded_memory();
-    test_performance_budget();
-    test_disabled();
+    test_performance();
+    test_event_queue_accounting();
     std::printf("\n[test_fall_detector] %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

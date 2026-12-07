@@ -709,7 +709,7 @@ int main(int argc, char** argv) {
         }
     }
     if (cfg.fall_enable >= 0) fall_cfg.enable = cfg.fall_enable == 1;
-    if (cfg.fall_still_s > 0.0) fall_cfg.still_s = cfg.fall_still_s;
+    if (cfg.fall_stop_hold_s > 0.0) fall_cfg.stop_hold_s = cfg.fall_stop_hold_s;
     {
         std::string fall_error;
         if (!validate_fall_config(fall_cfg, fall_error)) {
@@ -723,10 +723,15 @@ int main(int argc, char** argv) {
     if (tracker && fall_cfg.enable) {
         fall_detector = std::make_unique<FallDetector>(fall_cfg, cfg.cabin_id);
         LOG_INFO("fall",
-                 "enabled still_s=%.1f h_drop=%.2f ar_min=%.2f top_speed=%.2f window_ms=%.0f "
-                 "sample_interval_ms=%.0f burst_hold_ms=%.0f",
-                 fall_cfg.still_s, fall_cfg.h_drop_ratio, fall_cfg.ar_min, fall_cfg.top_speed,
-                 fall_cfg.fall_window_ms, fall_cfg.min_sample_interval_ms, fall_cfg.burst_hold_ms);
+                 "enabled (trip-based: report only after a trip, once the cabin has stopped) "
+                 "stop_hold_s=%.0f min_run_s=%.1f low_hold_s=%.1f signal_max_age_s=%.0f "
+                 "sample_interval_ms=%.0f",
+                 fall_cfg.stop_hold_s, fall_cfg.min_run_s, fall_cfg.low_hold_s,
+                 fall_cfg.signal_max_age_s, fall_cfg.min_sample_interval_ms);
+        if (!cfg.iot_ws || !cfg.iot_ws[0]) {
+            LOG_WARN("fall", "no elevator register source (--iot-ws): no trip can be witnessed, "
+                             "so no fall will be reported");
+        }
     } else if (fall_cfg.enable && cfg.fall_config_path) {
         LOG_WARN("fall", "disabled: needs --person-model for person tracking");
     }
@@ -917,6 +922,38 @@ int main(int argc, char** argv) {
             step_res.primary_events, occ_update.count, occ_update.confidence, step_ts);
         traffic_writer->enqueue_assembler_output(tout);
     };
+
+    // SOS-2: the cabin signal comes from elevator register 8480 (running | up | down). It is
+    // valid only while the Socket.IO link is up and the last register message is fresh.
+    auto fall_cabin_signals = [&](double ts) {
+        CabinSignals signals;
+        if (iot_socket && iot_socket->connected() && floor_call_reg_state.valid &&
+            floor_call_reg_state.has(ElevatorReg::STATUS) &&
+            ts - floor_call_reg_state.last_message_ms <= fall_cfg.signal_max_age_s * 1000.0) {
+            const StatusRegister8480 st =
+                decode_status_8480(floor_call_reg_state.get(ElevatorReg::STATUS));
+            signals.valid   = true;
+            signals.running = st.running || st.up || st.down;
+        }
+        return signals;
+    };
+    // One call per main-loop iteration, with or without a frame, so the trip clock, the stop
+    // clock and the event-end timers advance in Idle and no-frame iterations too.
+    auto run_fall_tick = [&](const std::vector<TrackView>* tracks, int frame_w, int frame_h,
+                             double ts) {
+        if (!fall_detector) return;
+        for (SosEvent& event :
+             fall_detector->update(tracks, frame_w, frame_h, ts, fall_cabin_signals(ts))) {
+            if (event.phase == SosEventPhase::Start) {
+                // FALL-R4.4: no image is saved; point QA at the raw recording instead.
+                LOG_INFO("fall", "start track=%d recording=%d", event.track_id,
+                         event_recorder.recording() ? 1 : 0);
+            }
+            fall_events.push(std::move(event));
+        }
+    };
+    double next_fall_stats_log_ms = now_ms() + 60000.0;
+    std::uint64_t last_fall_pushed = 0;
 
     auto drain_traffic_inputs = [&](double step_ts) {
         if (!traffic_enabled && !iot_socket) return;
@@ -1124,8 +1161,45 @@ int main(int argc, char** argv) {
 
         drain_traffic_inputs(now_ms());
 
+        // SOS events: the delivery side (IoT Core) is out of scope for W6. Drain the bounded queue
+        // once per loop so nothing sits in it unseen, and log the counters once a minute when
+        // they changed (a slow consumer shows up as `dropped`).
+        {
+            std::vector<SosEvent> handed_over;
+            if (fall_events.drain(handed_over) > 0) {
+                for (const SosEvent& event : handed_over) {
+                    LOG_DEBUG("fall", "event type=%d phase=%d cabin=%d ts_ms=%.0f",
+                              static_cast<int>(event.type), static_cast<int>(event.phase),
+                              event.cabin_id, event.ts_ms);
+                }
+            }
+            if (fall_detector && now_ms() >= next_fall_stats_log_ms) {
+                next_fall_stats_log_ms = now_ms() + 60000.0;
+                const SosEventQueueStats queue_stats = fall_events.stats();
+                if (queue_stats.pushed != last_fall_pushed) {
+                    last_fall_pushed = queue_stats.pushed;
+                    LOG_INFO("fall",
+                             "event queue pushed=%llu delivered=%llu dropped=%llu pending=%zu",
+                             (unsigned long long)queue_stats.pushed,
+                             (unsigned long long)queue_stats.popped,
+                             (unsigned long long)queue_stats.dropped, queue_stats.size);
+                }
+                const FallStats& fs = fall_detector->stats();
+                LOG_INFO("fall",
+                         "stats trips=%llu discarded=%llu alerts=%llu ends=%llu "
+                         "post_trip_standing=%llu not_visible=%llu ambiguous=%llu handoffs=%llu "
+                         "signal_lost=%llu",
+                         (unsigned long long)fs.trips, (unsigned long long)fs.trips_discarded,
+                         (unsigned long long)fs.alerts, (unsigned long long)fs.ends,
+                         (unsigned long long)fs.post_trip_standing,
+                         (unsigned long long)fs.not_visible, (unsigned long long)fs.ambiguous,
+                         (unsigned long long)fs.handoffs, (unsigned long long)fs.signal_lost);
+            }
+        }
+
         if (!have_frame || frame.empty()) {
             const double no_frame_now = now_ms();
+            run_fall_tick(nullptr, 0, 0, no_frame_now);
             if (occupancy_counter) {
                 occ_update = occupancy_counter->update({}, 0, 0, no_frame_now, false, false);
                 system_metrics.set_occupancy(occ_update.count, occ_update.confidence ==
@@ -1178,11 +1252,6 @@ int main(int argc, char** argv) {
             const DoorSignal signal = decode_door_register(door_register.load(), fresh);
             const auto before = summarize_door_tracks(tracker->active_tracks(), confirmed_track_ids,
                                                       use_resident_db);
-            // SOS-2: a suspected fall raises the YOLO rate for a short burst.
-            door_scheduler.set_detect_boost_interval_ms(
-                fall_detector && fall_detector->wants_fast_detect(tracker_frame.timestamp_ms)
-                    ? fall_detector->fast_interval_ms()
-                    : 0.0);
             const DoorRunPlan plan =
                 door_scheduler.plan(tracker_frame.timestamp_ms, signal, before);
             run_person = plan.run_person;
@@ -1296,19 +1365,10 @@ int main(int argc, char** argv) {
             face_track_ids = associate_faces_to_tracks(faces, track_views);
         }
 
-        // ---- SOS-2 fall detection (pure, synchronous, only on frames with a YOLO run) ----
-        if (fall_detector && run_person) {
-            const bool door_open = adaptive && previous_door_state == DoorInferenceState::DoorOpen;
-            for (SosEvent& event : fall_detector->update(track_views, frame.cols, frame.rows,
-                                                         tracker_frame.timestamp_ms, door_open)) {
-                if (event.phase == SosEventPhase::Start) {
-                    // FALL-R4.4: no image is saved; point QA at the raw recording instead.
-                    LOG_INFO("fall", "start track=%d recording=%d", event.track_id,
-                             event_recorder.recording() ? 1 : 0);
-                }
-                fall_events.push(std::move(event));
-            }
-        }
+        // ---- SOS-2 fall detection (pure, synchronous). Every iteration, so the trip and
+        // stop clocks keep running; track boxes only when YOLO ran. ----
+        run_fall_tick(run_person ? &track_views : nullptr, frame.cols, frame.rows,
+                      tracker_frame.timestamp_ms);
 
         // ---- Occupancy counting ----
         occ_update.events.clear();

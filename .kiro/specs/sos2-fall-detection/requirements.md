@@ -1,42 +1,54 @@
-# Requirements: SOS-2 phát hiện té ngã từ box người (sos2-fall-detection)
+# Requirements: SOS-2 phát hiện té ngã theo chuyến đi (sos2-fall-detection)
 
-Nguồn: spec SC Analyst `03_spec_SOS2_phat_hien_te_nga.md` (07/12/2026), brief SC Research (A.2–A.7), test plan SC QA (mục 8). Phạm vi W6: phát hiện té ngã → sự kiện nội bộ. **Không** gồm định dạng và gửi IoT Core. Hướng Q1 (ngoài phạm vi): pose model trên NPU A733.
+> **ĐÃ ĐỔI theo quyết định anh Sỹ 07/12/2026 10:32.** Định nghĩa cũ ("rơi nhanh → tư thế thấp → bất động N s", spec SC Analyst `03_spec_SOS2_phat_hien_te_nga.md` và brief SC Research A.2–A.7) **không còn hiệu lực**. Quyết định của anh Sỹ: "Phát hiện té ngã đảm bảo rằng người ở trong cabin > 1 chuyến. Nghĩa là từ lúc Cabin nhận người và di chuyển đến tầng đích và thang dừng lại lâu mà vẫn còn người đang nằm, ngồi thì sẽ báo té ngã". Các phần mã của luật cũ không còn dùng đã được xoá (ứng viên rơi nhanh, đồng hồ bất động, cooldown, tăng tần suất YOLO khi nghi rơi `set_detect_boost_interval_ms`).
 
-Mọi ngưỡng là **đề xuất chưa được anh Sỹ chốt và chưa hiệu chỉnh trên camera cabin**. Chúng nằm trong `config/fall_detection.json` (`--fall-config`), không hard-code. `still_s` mặc định 10 s, quét 8–12 s bằng `--fall-still-s` / `FACE_FALL_STILL_S`.
+Nguồn khác: test plan SC QA (mục 8), báo cáo review nhánh của SC QA 07/12. Phạm vi W6: phát hiện → sự kiện nội bộ. **Không** gồm định dạng và gọi IoT Core. Hướng Q1 (ngoài phạm vi): pose model trên NPU A733.
 
-## FALL-R1: Lịch sử theo track
-Ring buffer `(ts, box, real)` cho mỗi track Tracked/Lost, ≤ `history_s` (8 s), ≤ `max_samples` (128) × `max_tracks` (16). Chỉ mẫu `Tracked && !predicted_only` là "thật". Track biến mất: giữ lịch sử `handoff_ms` (2000 ms); id mới trong bán kính `handoff_radius × h_ref` (0,5) kế thừa lịch sử.
+Mọi ngưỡng là **đề xuất chưa được anh Sỹ chốt và chưa hiệu chỉnh trên camera cabin**. Chúng nằm trong `config/fall_detection.json` (`--fall-config`, `version: 2`), không hard-code. `stop_hold_s` mặc định 30 s, quét 20–60 s bằng `--fall-stop-hold-s` / `FACE_FALL_STOP_HOLD_S`.
 
-## FALL-R2: Ứng viên ngã
-Trong cửa sổ `fall_window_ms` (1500 ms), cả ba điều kiện, tính theo `h_ref`/`ar_ref` của chính track (trung vị mẫu "đứng", ar ≤ `ar_stand_max`, trong `[t − 4 s, t − 1 s]`, ≥ 5 mẫu):
-1. `h / h_ref ≤ h_drop_ratio` (0,60).
-2. `w/h ≥ max(ar_min, ar_ref × ar_gain)` (0,9; 1,6).
-3. Mép trên đi xuống ≥ `top_speed` (0,8 h_ref/s) trên ≥ `fast_pairs_min` (2) cặp mẫu thật liên tiếp.
-Mép dưới không đi lên quá `foot_rise_max` (0,2 h_ref). Chưa đủ baseline thì không tạo ứng viên (giới hạn đã biết: track mới chỉ có baseline sau khoảng 1,5 s đứng).
+## FALL-R1: Chuyến đi (tín hiệu thang)
+1. Tín hiệu: thanh ghi trạng thái thang 8480 (`ElevatorReg::STATUS`), `running = running || up || down`, nhận qua Socket.IO (`--iot-ws`). Tín hiệu chỉ hợp lệ khi socket đang kết nối, đã nhận 8480 và tin nhắn thanh ghi cuối không cũ hơn `signal_max_age_s` (10 s).
+2. Một **chuyến** là một hoặc nhiều đoạn chạy liên tiếp, cách nhau bởi các lần dừng ngắn hơn `stop_hold_s`, tổng thời gian chạy ≥ `min_run_s` (3 s) mà ứng dụng **đã chứng kiến**. Chạy ngắn hơn: bỏ (`trips_discarded`).
+3. Khi thang dừng, đồng hồ dừng bắt đầu. Khi dừng liên tục ≥ `stop_hold_s` thì chuyến kết thúc và bắt đầu giai đoạn quyết định (FALL-R3).
+4. **Không có tín hiệu thanh ghi, tín hiệu cũ, mất kết nối, hoặc chuyến không được chứng kiến (ứng dụng khởi động khi thang đã dừng) ⇒ không báo.** Mất tín hiệu giữa chuyến xoá chuyến (`signal_lost`); không báo cho tới chuyến mới.
+5. `update()` được gọi **mỗi vòng lặp chính**, kể cả vòng không có khung hình và vòng scheduler Idle (khi đó `tracks = nullptr`). Đồng hồ chuyến, đồng hồ dừng và bộ đếm kết thúc sự kiện chạy theo thời gian, không theo số khung YOLO.
 
-## FALL-R3: Xác nhận bằng bất động
-Sau ứng viên, bất động liên tục `still_s` (10 s): tâm box lệch ≤ `still_move_max × h_ref` (0,15) so với trung vị, `h ≤ 0,75 h_ref`. Lệch hoặc cao hơn thì đồng hồ bất động bắt đầu lại. `h ≥ 0,85 h_ref` trước khi xác nhận → huỷ (`reason=recovered`). Tỉ lệ mẫu thật trong khoảng đó ≥ 50%; thấp hơn thì chỉ log `suspected_not_visible`, **không** cảnh báo (D4, P2).
+## FALL-R2: Người trên cabin và tư thế
+1. Bộ nhớ theo track chỉ giữ mẫu **thật** (`Tracked && !predicted_only`). View Lost/predicted của id chưa có bộ nhớ bị bỏ qua. Tối đa `max_tracks` (16) track, mỗi track ≤ `max_samples` (64) mẫu chiều cao "đứng".
+2. Track được tính là **có mặt trong chuyến** khi được thấy thật ≥ `min_onboard_run_s` (3 s) trong lúc thang chạy. Người lên sau khi thang đã dừng thì không thuộc chuyến.
+3. Tư thế tính theo chiều cao đứng `h_ref` của chính track (trung vị mẫu đứng, `ar < ar_stand_max` 0,8, ≥ `min_ref_samples` 5 mẫu; camera chéo từ trần nên không dùng ngưỡng pixel tuyệt đối):
+   - **Nằm**: `w/h ≥ lie_ar_min` (0,9). Không cần baseline.
+   - **Ngồi/thấp**: `h/h_ref ≤ sit_h_ratio` (0,75). **Cần baseline đứng**: người chưa từng đứng (xe lăn, trẻ em, ngồi sẵn từ đầu) chỉ có thể bị tính là nằm.
+   - **Đứng**: `h/h_ref ≥ recover_h_min` (0,85) và `ar < ar_stand_max`.
+   - Giữa hai ngưỡng: không phải thấp, không phải đứng. Box chạm mép trên/dưới (≤ `edge_margin` 2%): tư thế không xác định.
+4. Hai box chồng nhau IoU > `overlap_iou` (0,5): mơ hồ, **thời gian thấp bắt đầu lại** (không tính chồng box là bất động). Log `ambiguous` một lần cho mỗi lần chồng.
 
-**Giữ ứng viên khi track Lost (brief W6):** ứng viên và lịch sử sống thêm `still_s + lost_hold_extra_s` (5 s) sau khi track Lost/mất; id mới cùng chỗ kế thừa. Mỗi lần chạy mà track vắng được tính là một mẫu không nhìn thấy.
+## FALL-R3: Quyết định sau khi thang dừng
+Sau khi thang đã dừng ≥ `stop_hold_s` sau một chuyến, mỗi vòng lặp xét từng track có mặt trong chuyến:
+1. **Báo** khi tư thế thấp (nằm/ngồi) liên tục ≥ `low_hold_s` (5 s; ngắt quãng < `low_gap_s` 2 s không tính là ngắt), **và** có bằng chứng mới: mẫu thấp thật cuối cùng không cũ hơn `evidence_max_age_ms` (3000 ms), tỉ lệ mẫu thật trong giai đoạn thấp ≥ `min_real_ratio` (0,5), và sau mẫu thấp đó không có mẫu đứng.
+2. Nếu có giai đoạn thấp đủ dài nhưng bằng chứng cũ hoặc phần lớn là dự đoán: chỉ log `suspected_not_visible`, **không** báo.
+3. Người **chỉ đứng** sau khi dừng: log một lần `post_trip_standing` (cấu hình `log_post_trip_standing`), **không** báo.
+4. **Không bao giờ báo khi thang đang chạy.**
+5. Mỗi lần dừng sau chuyến chỉ có **một** cảnh báo (kể cả nhiều người nằm). Chuyến sau có thể báo lại.
 
 ## FALL-R4: Sự kiện
-1. Xác nhận: `LOG_WARN("fall", "confirmed track=%d cabin=%d still_ms=%d h_ratio=%.2f ar=%.2f")` và `SosEvent{Fall, Start, cabin_id, track_id, ts_ms}`.
-2. `End` khi `h ≥ 0,85 h_ref` liên tục `recover_hold_s` (2 s), khi track rời qua cửa (`OccupancyEvent::Exit`), hoặc khi track vắng `end_missing_s` (60 s).
-3. Mỗi track một sự kiện mở. Cooldown `cooldown_s` (30 s) cho cùng vị trí (`cooldown_radius` × h_ref).
-4. Không lưu ảnh. Log `start ... recording=<0|1>`. **Chưa làm** ghi tên segment `.avi`: `EventVideoRecorder` không có accessor tên segment; thêm accessor là việc riêng.
+1. Báo: `LOG_WARN("fall", "confirmed track=%d cabin=%d stop_ms=%d low_ms=%d onboard_ms=%d")` và `SosEvent{Fall, Start, cabin_id, track_id, ts_ms}`.
+2. `End` khi: thang chạy lại; người đứng lại liên tục `recover_hold_s` (2 s); track rời qua cửa (`OccupancyEvent::Exit` → `on_track_exit`); hoặc track vắng quá `end_missing_s` (60 s). Mất tín hiệu thanh ghi **không** kết thúc sự kiện đang mở.
+3. Bộ nhớ của track vắng được giữ `lost_hold_s` (10 s). Track id mới trong bán kính `handoff_radius × h_ref` (0,5), trong `handoff_ms` (2000 ms; `lost_hold_s` nếu đang có giai đoạn thấp hoặc đang mở sự kiện) **kế thừa** bộ nhớ, kể cả khi id cũ vẫn xuất hiện ở dạng Lost/predicted **trong cùng khung hình**.
+4. Không lưu ảnh. Log `start ... recording=<0|1>`. **Chưa làm** ghi tên segment `.avi`: `EventVideoRecorder` không có accessor tên segment.
+5. Hàng đợi `fall_events` (bounded 32, drop-oldest) có consumer: `main` gọi `drain()` mỗi vòng lặp và log `event queue pushed/delivered/dropped/pending` mỗi 60 s khi có thay đổi. Gửi lên IoT Core vẫn ngoài phạm vi W6.
 
-## FALL-R5: Chống báo nhầm
-1. `DoorOpen` không chặn phát hiện nhưng cộng `door_open_extra_s` (5 s) vào thời gian bất động.
-2. Hai box chồng nhau IoU > `overlap_iou` (0,5) trong lúc ứng viên: `ambiguous`, không xác nhận cho tới khi tách ra.
-3. Box chạm mép trên/dưới khung (≤ `edge_margin` 2%): không tạo ứng viên.
+## FALL-R5: Cấu hình, hiệu năng
+1. `--fall-enable 0|1`, `--fall-config PATH`, `--fall-stop-hold-s F` (1–600); `env.sh`: `FACE_FALL_CONFIG`, `FACE_FALL_ENABLE`, `FACE_FALL_STOP_HOLD_S`. Áp dụng sau restart. Config `version` phải là 2; version 1 (luật cũ) bị từ chối, khoá của luật cũ bị bỏ qua.
+2. Bộ phân tích thuần, đồng bộ, không I/O ngoài log. Đo trên x86 (WSL, không tối ưu): ≈ 29 µs mỗi vòng với 14 người; **chưa có bằng chứng trên A55** (mục tiêu ≤ 0,5 ms).
+3. `min_sample_interval_ms` (0 mặc định; replay 15 fps dùng `config/fall_detection_replay.json` = 200) giới hạn tần suất lấy mẫu box; đồng hồ chuyến/dừng không bị ảnh hưởng.
 
-## FALL-R6: Cấu hình, hiệu năng
-1. `--fall-enable 0|1`, `--fall-config PATH`, `--fall-still-s F`; `env.sh`: `FACE_FALL_CONFIG`, `FACE_FALL_ENABLE`, `FACE_FALL_STILL_S`. Áp dụng sau restart.
-2. Analyzer thuần, đồng bộ, chạy sau `track_views`, chỉ trên frame có `run_person`; không I/O. Đo trên x86 ≈ 30 µs/frame với 6 track; **chưa có bằng chứng trên A55** (mục tiêu ≤ 0,5 ms).
-3. `min_sample_interval_ms` (0 mặc định; replay dùng `config/fall_detection_replay.json` = 200).
-
-## Tăng tần suất detect khi nghi rơi (brief W6, Research A.4.1)
-Khi trong cửa sổ `fall_window_ms` chiều cao box giảm ≥ `burst_hr_drop` (0,25 h_ref) hoặc mép trên đi xuống ≥ `burst_top_speed` (0,4 h_ref/s), hoặc khi tạo ứng viên: `FallDetector::wants_fast_detect()` đúng trong `burst_hold_ms` (3000 ms); `DoorInferenceScheduler::set_detect_boost_interval_ms()` nâng YOLO lên 1 lần / `burst_interval_ms` (66,7 ms ≈ 15 Hz) ở `Occupied`/`EmptyGrace`/`Degraded`. Tư thế thấp ổn định không giữ burst. `burst_hold_ms = 0` tắt. **Chi phí nhiệt/FPS: chưa có bằng chứng trên board** (ngưỡng dừng 85 °C).
+## Giới hạn đã biết
+- Thang phải báo trạng thái qua thanh ghi 8480. Không có tín hiệu thì không báo (chủ ý).
+- Người lên cabin lúc thang đã dừng rồi nằm/ngồi không thuộc "chuyến", không báo.
+- Người ngồi xuống chỉ sau khi thang đã dừng quá `stop_hold_s` vẫn bị báo nếu họ có mặt trong chuyến và thấp ≥ `low_hold_s` (đề xuất; chưa có quyết định của anh Sỹ về trường hợp này).
+- Bị che > `lost_hold_s` rồi xuất hiện lại là track mới, mất thông tin "có mặt trong chuyến" (thiên về không báo).
+- Ngồi bệt dài, trẻ em, phản chiếu inox, ngã về phía camera: chưa có dữ liệu.
 
 ## Chưa có bằng chứng
-AC-F1..F6 (dàn dựng, replay, soak, hiệu năng) chưa chạy: không có clip dàn dựng và board hiện không vào được. Toàn bộ ngưỡng là giả thuyết.
+Toàn bộ chạy trên dữ liệu tổng hợp (test đơn vị). AC-F1..F6 (dàn dựng, replay, soak, hiệu năng) chưa chạy: không có clip dàn dựng và board (100.89.0.72) hiện không vào được. Chưa kiểm chứng thanh ghi 8480 `running/up/down` trên board thật. Toàn bộ ngưỡng là giả thuyết, gồm cả `stop_hold_s = 30`.
