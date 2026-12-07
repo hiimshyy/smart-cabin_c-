@@ -166,9 +166,90 @@ void test_snapshot_is_only_the_animal_crop() {
     std::system(rm_cmd.c_str());
 }
 
+// QA round 4: two events in the same millisecond must not overwrite each other, and
+// saved_count must be the number of files that really exist.
+void test_file_names_are_unique() {
+    std::printf("test_file_names_are_unique\n");
+    const std::string base_dir = "/tmp/scabin_tests/animal_names_" + std::to_string(::getpid());
+    std::system(("rm -rf '" + base_dir + "'").c_str());
+    const auto fixed_clock = [] { return std::int64_t{1796644800123LL}; }; // one millisecond, always
+    const AnimalDet dog{40.0f, 60.0f, 80.0f, 100.0f, 0.9f, YoloDecoder::kCocoDog};
+    const cv::Scalar color_a(40, 80, 120), color_b(200, 10, 10);
+
+    AnimalSnapshotWriterConfig cfg;
+    cfg.output_dir    = base_dir;
+    cfg.wall_clock_ms = fixed_clock;
+    {
+        AnimalSnapshotWriter writer(cfg);
+        writer.start();
+        cv::Mat frame(240, 320, CV_8UC3, color_a);
+        // The instantaneous alert and the pet-alone Start, plus one more: same cabin, same species,
+        // same millisecond.
+        writer.enqueue(frame, {dog}, 2, "dog", 0.9f);
+        writer.enqueue(frame, {dog}, 2, "dog", 0.9f);
+        writer.enqueue(frame, {dog}, 2, "dog", 0.9f);
+        writer.close();
+        std::vector<std::string> files;
+        find_jpgs(base_dir, files);
+        CHECK(writer.saved_count() == 3 && files.size() == 3,
+              "QA round 4: three events in one millisecond give three files, saved_count == files");
+    }
+    {
+        // A second writer instance (or a restart) in the same millisecond: its first event gets the
+        // same event number, so the name collides with the old file. Nothing may be overwritten.
+        AnimalSnapshotWriter writer(cfg);
+        writer.start();
+        cv::Mat frame(240, 320, CV_8UC3, color_b);
+        writer.enqueue(frame, {dog}, 2, "dog", 0.9f);
+        writer.close();
+        std::vector<std::string> files;
+        find_jpgs(base_dir, files);
+        CHECK(writer.saved_count() == 1 && files.size() == 4,
+              "QA round 4: a colliding name gets a new name; four files exist, none replaced");
+        int a = 0, b = 0;
+        for (const std::string& path : files) {
+            const cv::Mat img = cv::imread(path);
+            if (img.empty()) continue;
+            const cv::Vec3b px = img.at<cv::Vec3b>(0, 0);
+            if (px[0] == 40 && px[1] == 80 && px[2] == 120) ++a;
+            if (px[0] == 200 && px[1] == 10 && px[2] == 10) ++b;
+        }
+        CHECK(a == 3 && b == 1, "the three first-writer files still hold their own image, plus the new one");
+    }
+    std::system(("rm -rf '" + base_dir + "'").c_str());
+}
+
+// QA round 4: the number of crops per event has a hard ceiling of 4, whatever is configured.
+void test_crop_ceiling() {
+    std::printf("test_crop_ceiling\n");
+    CHECK(kSnapshotMaxCropsCeiling == 4, "the ceiling is 4");
+    const std::string base_dir = "/tmp/scabin_tests/animal_ceiling_" + std::to_string(::getpid());
+    std::system(("rm -rf '" + base_dir + "'").c_str());
+    AnimalSnapshotWriterConfig cfg;
+    cfg.output_dir = base_dir;
+    cfg.max_crops  = 10; // asks for more than the ceiling
+    AnimalSnapshotWriter writer(cfg);
+    writer.start();
+    cv::Mat                frame(240, 320, CV_8UC3, cv::Scalar(40, 80, 120));
+    std::vector<AnimalDet> many;
+    for (int i = 0; i < 8; ++i) {
+        many.push_back(AnimalDet{10.0f + 38.0f * i, 10.0f, 30.0f + 38.0f * i, 40.0f, 0.5f + 0.04f * i,
+                                 YoloDecoder::kCocoDog});
+    }
+    writer.enqueue(frame, many, 2, "dog", 0.9f);
+    writer.close();
+    std::vector<std::string> files;
+    find_jpgs(base_dir, files);
+    CHECK(files.size() == 4 && writer.saved_count() == 4,
+          "QA round 4: eight boxes with max_crops=10 still give at most 4 files");
+    std::system(("rm -rf '" + base_dir + "'").c_str());
+}
+
 } // namespace
 
 int main() {
+    test_file_names_are_unique();
+    test_crop_ceiling();
     test_snapshot_is_only_the_animal_crop();
     const std::string base_dir = "/tmp/scabin_tests/animal_snap_" + std::to_string(::getpid());
 

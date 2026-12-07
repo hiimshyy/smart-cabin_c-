@@ -1,5 +1,6 @@
 #pragma once
 
+#include "sos1_config.h"
 #include "yolo_post.h"
 
 #include <opencv2/core.hpp>
@@ -9,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -22,7 +24,10 @@ struct AnimalSnapshotWriterConfig {
     // config/sos1_pet_alone.json (pet_alone.snapshot_*).
     double crop_margin        = 0.15; // each box grown by this fraction of its size per side
     double max_crop_area_frac = 0.25; // a crop larger than this share of the frame is NOT saved
-    int    max_crops          = 4;    // crops per event (highest scores first)
+    int    max_crops          = 4;    // crops per event (highest scores first); never above
+                                      // kSnapshotMaxCropsCeiling (4), whatever is configured
+    // Wall clock in ms used for file names; empty = system clock. Tests inject a fixed value.
+    std::function<std::int64_t()> wall_clock_ms;
 };
 
 // Policy (anh Sy 07/12): a snapshot is only taken when NO person is in the frame. `person_dets` =
@@ -70,6 +75,8 @@ public:
     bool enabled() const {
         return !config_.output_dir.empty();
     }
+    // Files written. Every file has a unique name and an existing file is never overwritten, so
+    // this equals the number of new files on disk.
     std::uint64_t saved_count() const {
         return saved_count_.load();
     }
@@ -88,6 +95,7 @@ private:
         std::string            species;
         float                  best_score = 0.0f;
         std::int64_t           wall_ms    = 0;
+        std::uint64_t          seq        = 0; // per-writer event number, part of every file name
     };
 
     void worker_loop();
@@ -102,4 +110,5 @@ private:
     std::atomic<std::uint64_t> saved_count_{0};
     std::atomic<std::uint64_t> dropped_count_{0};
     std::atomic<std::uint64_t> rejected_count_{0};
+    std::atomic<std::uint64_t> next_seq_{1};
 };

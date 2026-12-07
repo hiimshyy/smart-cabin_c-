@@ -93,8 +93,8 @@ bool validate_sos1_config(const Sos1Config& cfg, std::string& error) {
                 "frame is not a crop";
         return false;
     }
-    if (p.snapshot_max_crops < 1 || p.snapshot_max_crops > 16) {
-        error = "pet_alone.snapshot_max_crops must be in [1, 16]";
+    if (p.snapshot_max_crops < 1 || p.snapshot_max_crops > kSnapshotMaxCropsCeiling) {
+        error = "pet_alone.snapshot_max_crops must be in [1, 4]";
         return false;
     }
     if (p.event_queue_capacity < 1 || p.event_queue_capacity > 4096) {

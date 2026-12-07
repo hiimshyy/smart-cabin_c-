@@ -11,6 +11,8 @@
 #include <chrono>
 #include <cstdio>
 #include <ctime>
+#include <string>
+#include <unistd.h>
 #include <sys/stat.h>
 #include <utility>
 
@@ -130,7 +132,8 @@ void AnimalSnapshotWriter::enqueue(const cv::Mat& frame_bgr, std::vector<AnimalD
 
     const std::vector<AnimalCrop> crops =
         animal_snapshot_crops(frame_bgr.cols, frame_bgr.rows, detections, config_.crop_margin,
-                              config_.max_crop_area_frac, config_.max_crops);
+                              config_.max_crop_area_frac,
+                              std::min(config_.max_crops, kSnapshotMaxCropsCeiling));
     if (crops.empty()) {
         rejected_count_.fetch_add(1);
         LOG_WARN("animal", "snapshot not saved: no animal box within the crop limits");
@@ -149,7 +152,8 @@ void AnimalSnapshotWriter::enqueue(const cv::Mat& frame_bgr, std::vector<AnimalD
     job.cabin_id   = cabin_id;
     job.species    = species;
     job.best_score = best_score;
-    job.wall_ms    = now_wall_ms();
+    job.wall_ms    = config_.wall_clock_ms ? config_.wall_clock_ms() : now_wall_ms();
+    job.seq        = next_seq_.fetch_add(1);
 
     {
         std::lock_guard<std::mutex> lock(mtx_);
@@ -199,16 +203,22 @@ void AnimalSnapshotWriter::worker_loop() {
                             cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 165, 255), 2);
             }
 
-            char filename[160];
-            if (i == 0) {
-                std::snprintf(filename, sizeof(filename), "/cabin%d_%s_%s.jpg", job.cabin_id,
-                              job.species.empty() ? "animal" : job.species.c_str(), stamp.c_str());
-            } else {
-                std::snprintf(filename, sizeof(filename), "/cabin%d_%s_%s_%zu.jpg", job.cabin_id,
-                              job.species.empty() ? "animal" : job.species.c_str(), stamp.c_str(),
-                              i + 1);
+            // cabin + species + time + event number + crop number: two events in the same
+            // millisecond (instantaneous alert and pet-alone Start) never share a name.
+            char filename[192];
+            std::snprintf(filename, sizeof(filename), "/cabin%d_%s_%s_e%llu_c%zu",
+                          job.cabin_id, job.species.empty() ? "animal" : job.species.c_str(),
+                          stamp.c_str(), static_cast<unsigned long long>(job.seq), i + 1);
+            // Never overwrite: a second writer instance, a restart in the same millisecond or a
+            // leftover file would otherwise replace earlier evidence silently.
+            std::string out_path = sub_dir + filename + ".jpg";
+            for (int dup = 1; ::access(out_path.c_str(), F_OK) == 0 && dup < 1000; ++dup) {
+                out_path = sub_dir + filename + "_dup" + std::to_string(dup) + ".jpg";
             }
-            const std::string      out_path = sub_dir + filename;
+            if (::access(out_path.c_str(), F_OK) == 0) {
+                LOG_WARN("animal", "snapshot not written: no free file name");
+                continue;
+            }
             const std::vector<int> params   = {cv::IMWRITE_JPEG_QUALITY, 90};
             if (cv::imwrite(out_path, img, params)) {
                 ::chmod(out_path.c_str(), 0600);

@@ -92,6 +92,15 @@ int main(int argc, char** argv) {
                                 untouched_area, error), "a zero area limit is rejected");
         CHECK(!load_sos1_config(write_temp("crops_bad.json", R"({"pet_alone":{"snapshot_max_crops":0}})"),
                                 untouched_area, error), "snapshot_max_crops 0 is rejected");
+        CHECK(!load_sos1_config(write_temp("crops_5.json", R"({"pet_alone":{"snapshot_max_crops":5}})"),
+                                untouched_area, error) && same(untouched_area, defaults),
+              "QA round 4: snapshot_max_crops 5 is rejected (hard ceiling 4)");
+        CHECK(!load_sos1_config(write_temp("crops_16.json", R"({"pet_alone":{"snapshot_max_crops":16}})"),
+                                untouched_area, error), "snapshot_max_crops 16 is rejected");
+        Sos1Config four;
+        CHECK(load_sos1_config(write_temp("crops_4.json", R"({"pet_alone":{"snapshot_max_crops":4}})"), four,
+                               error) && four.pet.snapshot_max_crops == 4 && kSnapshotMaxCropsCeiling == 4,
+              "snapshot_max_crops 4 is accepted");
         Sos1Config untouched_margin = defaults;
         CHECK(!load_sos1_config(write_temp("margin_bad.json", R"({"pet_alone":{"snapshot_crop_margin":1.5}})"),
                                 untouched_margin, error) && same(untouched_margin, defaults),

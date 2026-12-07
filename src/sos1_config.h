@@ -9,6 +9,9 @@
 
 #include <string>
 
+// Hard ceiling of snapshot crops (files) per event. The config may choose fewer, never more.
+constexpr int kSnapshotMaxCropsCeiling = 4;
+
 struct OccupancyGuardConfig {
     int    max_count               = 14;     // cabin limit (~1000 kg), anh Sy 07/12; 0 => --traffic-cabin-capacity
     double empty_reconcile_s       = 20.0;   // visual-empty window before count is reset
