@@ -29,6 +29,9 @@ struct PetAloneConfig {
     double animal_clear_s         = 5.0;   // animal_present drops after this long without one
     bool   require_certain_count  = true;  // count must be 0, Certain and not drift_suspect
     int    event_queue_capacity   = 32;
+    // Snapshot privacy (anh Sy 07/12: no image of people): the saved image is only the animal
+    // boxes plus this fraction of their size on each side, never the whole frame. 0 = tight.
+    double snapshot_crop_margin   = 0.15;
 };
 
 struct Sos1Config {

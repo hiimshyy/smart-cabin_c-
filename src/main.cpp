@@ -885,9 +885,18 @@ int main(int argc, char** argv) {
     double                     last_cat_alert_ms      = -1e12;
     double                     last_dog_alert_ms      = -1e12;
     AnimalSnapshotWriterConfig animal_cfg;
-    animal_cfg.output_dir = (use_tracker && cfg.animal_dir) ? cfg.animal_dir : "";
+    animal_cfg.output_dir  = (use_tracker && cfg.animal_dir) ? cfg.animal_dir : "";
+    animal_cfg.crop_margin = sos1_cfg.pet.snapshot_crop_margin;
     AnimalSnapshotWriter animal_writer(std::move(animal_cfg));
     animal_writer.start();
+    // anh Sy 07/12: no image of people is stored. A snapshot is only taken when no person is in
+    // the frame: nothing detected this run (the Byte tracker decodes down to person_low_thr) and
+    // no live or recently lost track. The writer then keeps only the animal crop.
+    auto frame_has_people = [&]() {
+        return !animal_snapshot_allowed(persons.size(),
+                                        tracker ? tracker->active_tracks().size() : 0);
+    };
+    std::uint64_t snapshots_skipped_people = 0;
 
     cv::Mat frame, aligned;
     double  fps                 = 0.0;
@@ -1340,7 +1349,14 @@ int main(int argc, char** argv) {
                     save_snapshot = true;
                 }
                 if (save_snapshot) {
-                    animal_writer.enqueue(frame, animals, cfg.cabin_id, snap_species, snap_score);
+                    if (frame_has_people()) {
+                        ++snapshots_skipped_people;
+                        LOG_INFO("animal", "snapshot not taken: people in frame (skipped=%llu)",
+                                 (unsigned long long)snapshots_skipped_people);
+                    } else {
+                        animal_writer.enqueue(frame, animals, cfg.cabin_id, snap_species,
+                                              snap_score);
+                    }
                 }
             }
         }
@@ -1437,8 +1453,18 @@ int main(int argc, char** argv) {
                     }
                     for (SosEvent& event : pet_alone_rule->update(pet_obs)) {
                         if (event.phase == SosEventPhase::Start) {
-                            animal_writer.enqueue(frame, animals, cfg.cabin_id, event.species,
-                                                  pet_obs.best_score);
+                            // The rule already needs nobody confirmed; the snapshot additionally
+                            // needs nothing person-like at all in this frame.
+                            if (frame_has_people()) {
+                                ++snapshots_skipped_people;
+                                LOG_INFO("animal",
+                                         "pet-alone snapshot not taken: people in frame "
+                                         "(skipped=%llu)",
+                                         (unsigned long long)snapshots_skipped_people);
+                            } else {
+                                animal_writer.enqueue(frame, animals, cfg.cabin_id, event.species,
+                                                      pet_obs.best_score);
+                            }
                         }
                         sos_events.push(std::move(event));
                     }

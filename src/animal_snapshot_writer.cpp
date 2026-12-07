@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
@@ -57,6 +58,31 @@ void format_local_date_and_stamp(std::int64_t wall_ms, std::string& out_date,
 
 } // namespace
 
+cv::Rect animal_snapshot_crop_rect(int frame_w, int frame_h, const std::vector<AnimalDet>& detections,
+                                   double margin) {
+    if (frame_w <= 0 || frame_h <= 0) return cv::Rect();
+    double x1 = 1e18, y1 = 1e18, x2 = -1e18, y2 = -1e18;
+    bool   any = false;
+    for (const AnimalDet& d : detections) {
+        if (!(d.x2 > d.x1) || !(d.y2 > d.y1)) continue;
+        x1  = std::min<double>(x1, d.x1);
+        y1  = std::min<double>(y1, d.y1);
+        x2  = std::max<double>(x2, d.x2);
+        y2  = std::max<double>(y2, d.y2);
+        any = true;
+    }
+    if (!any) return cv::Rect();
+    const double m  = std::max(0.0, margin);
+    const double mx = (x2 - x1) * m;
+    const double my = (y2 - y1) * m;
+    const int    rx1 = std::max(0, static_cast<int>(std::floor(x1 - mx)));
+    const int    ry1 = std::max(0, static_cast<int>(std::floor(y1 - my)));
+    const int    rx2 = std::min(frame_w, static_cast<int>(std::ceil(x2 + mx)));
+    const int    ry2 = std::min(frame_h, static_cast<int>(std::ceil(y2 + my)));
+    if (rx2 <= rx1 || ry2 <= ry1) return cv::Rect();
+    return cv::Rect(rx1, ry1, rx2 - rx1, ry2 - ry1);
+}
+
 AnimalSnapshotWriter::AnimalSnapshotWriter(AnimalSnapshotWriterConfig config)
     : config_(std::move(config)) {}
 
@@ -88,9 +114,21 @@ void AnimalSnapshotWriter::enqueue(const cv::Mat& frame_bgr, std::vector<AnimalD
                                    int cabin_id, const std::string& species, float best_score) {
     if (!enabled() || !running_.load() || frame_bgr.empty()) return;
 
+    const cv::Rect crop =
+        animal_snapshot_crop_rect(frame_bgr.cols, frame_bgr.rows, detections, config_.crop_margin);
+    if (crop.empty()) {
+        LOG_WARN("animal", "snapshot skipped: no usable animal box to crop to");
+        return;
+    }
     SnapshotJob job;
-    job.frame      = frame_bgr.clone();
+    job.frame      = frame_bgr(crop).clone(); // only this region is ever kept
     job.detections = std::move(detections);
+    for (AnimalDet& d : job.detections) { // boxes are drawn in crop coordinates
+        d.x1 -= static_cast<float>(crop.x);
+        d.x2 -= static_cast<float>(crop.x);
+        d.y1 -= static_cast<float>(crop.y);
+        d.y2 -= static_cast<float>(crop.y);
+    }
     job.cabin_id   = cabin_id;
     job.species    = species;
     job.best_score = best_score;

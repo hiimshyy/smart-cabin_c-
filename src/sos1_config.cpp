@@ -84,6 +84,10 @@ bool validate_sos1_config(const Sos1Config& cfg, std::string& error) {
         error = "pet_alone: require 1 <= animal_window_min_hits <= animal_window_runs <= 64";
         return false;
     }
+    if (!(p.snapshot_crop_margin >= 0.0 && p.snapshot_crop_margin <= 1.0)) {
+        error = "pet_alone.snapshot_crop_margin must be in [0, 1]";
+        return false;
+    }
     if (p.event_queue_capacity < 1 || p.event_queue_capacity > 4096) {
         error = "pet_alone.event_queue_capacity must be in [1, 4096]";
         return false;
@@ -143,6 +147,7 @@ bool load_sos1_config(const std::string& path, Sos1Config& out, std::string& err
             !read_int(*pet, "animal_window_min_hits", p.animal_window_min_hits, error) ||
             !read_number(*pet, "animal_clear_s", p.animal_clear_s, error) ||
             !read_bool(*pet, "require_certain_count", p.require_certain_count, error) ||
+            !read_number(*pet, "snapshot_crop_margin", p.snapshot_crop_margin, error) ||
             !read_int(*pet, "event_queue_capacity", p.event_queue_capacity, error)) {
             return false;
         }

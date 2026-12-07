@@ -37,6 +37,8 @@ static bool same(const Sos1Config& a, const Sos1Config& b) {
            a.occupancy.empty_reconcile_s == b.occupancy.empty_reconcile_s &&
            a.occupancy.empty_max_gap_ms == b.occupancy.empty_max_gap_ms &&
            a.occupancy.idle_person_interval_ms == b.occupancy.idle_person_interval_ms &&
+           a.occupancy.require_known_door == b.occupancy.require_known_door &&
+           a.pet.snapshot_crop_margin == b.pet.snapshot_crop_margin &&
            a.pet.enable == b.pet.enable && a.pet.alone_hold_s == b.pet.alone_hold_s &&
            a.pet.end_clear_s == b.pet.end_clear_s && a.pet.cooldown_s == b.pet.cooldown_s &&
            a.pet.animal_window_runs == b.pet.animal_window_runs &&
@@ -62,7 +64,27 @@ int main(int argc, char** argv) {
               defaults.pet.animal_window_min_hits == 3 && defaults.pet.animal_clear_s == 5.0 &&
               defaults.pet.event_queue_capacity == 32 && defaults.pet.enable,
           "pet-alone defaults follow the spec proposal");
+    CHECK(defaults.pet.snapshot_crop_margin == 0.15, "snapshot crop margin default is 0.15");
     CHECK(validate_sos1_config(defaults, error), "defaults validate");
+    {
+        // QA re-review P2: the shipped JSON must not drift on require_known_door either.
+        Sos1Config drifted = defaults;
+        drifted.occupancy.require_known_door = !defaults.occupancy.require_known_door;
+        CHECK(!same(drifted, defaults), "the comparator notices require_known_door drift");
+        Sos1Config margin = defaults;
+        margin.pet.snapshot_crop_margin = 0.5;
+        CHECK(!same(margin, defaults), "the comparator notices snapshot_crop_margin drift");
+    }
+    {
+        Sos1Config m;
+        CHECK(load_sos1_config(write_temp("margin.json", R"({"pet_alone":{"snapshot_crop_margin":0}})"), m,
+                               error) && m.pet.snapshot_crop_margin == 0.0,
+              "snapshot_crop_margin 0 (tight box) is accepted");
+        Sos1Config untouched_margin = defaults;
+        CHECK(!load_sos1_config(write_temp("margin_bad.json", R"({"pet_alone":{"snapshot_crop_margin":1.5}})"),
+                                untouched_margin, error) && same(untouched_margin, defaults),
+              "snapshot_crop_margin above 1 is rejected");
+    }
 
     // The shipped file must not drift from the compiled defaults.
     Sos1Config loaded;
