@@ -137,14 +137,23 @@ struct CancelScope {
 
 // Runs `sql` (which must carry its own LIMIT) in separate transactions until a
 // transaction changes fewer rows than `batch`. Returns the rows changed.
+// `guard`, when given, runs INSIDE every batch transaction right after BEGIN IMMEDIATE (the write
+// lock is held, so nothing can change under it): returning false rolls the batch back and stops.
 bool run_batched(Conn& conn, const std::string& sql, const Binder& bind, int batch,
-                 std::int64_t& changed_total, std::string& error) {
+                 std::int64_t& changed_total, std::string& error,
+                 const std::function<bool()>& guard = nullptr) {
     while (true) {
         if (g_cancel && g_cancel->load()) {
             error = "cancelled by shutdown";
             return false;
         }
         if (!conn.exec("BEGIN IMMEDIATE;", error)) return false;
+        if (guard && !guard()) {
+            std::string ignored;
+            conn.exec("ROLLBACK;", ignored);
+            error = "identity check failed inside the batch transaction";
+            return false;
+        }
         Stmt st;
         if (!st.prepare(conn.get(), sql)) {
             error = sqlite3_errmsg(conn.get());
@@ -178,6 +187,22 @@ bool scalar_int(Conn& conn, const std::string& sql, const Binder& bind, std::int
     if (sqlite3_step(st.get()) != SQLITE_ROW) return false;
     out = sqlite3_column_int64(st.get(), 0);
     return true;
+}
+
+// An identity question has THREE answers. scalar_int() folds "no row" and "SQLite error" into one
+// `false`, which is fine for COUNT(*) but wrong for "who owns this id": an error must never read as
+// "nobody does". Callers that decide whether something may be deleted use this one.
+enum class Q { Row, None, Error };
+Q query_int(Conn& conn, const std::string& sql, const std::function<void(sqlite3_stmt*)>& bind,
+            std::int64_t& out) {
+    Stmt st;
+    if (!st.prepare(conn.get(), sql)) return Q::Error;
+    if (bind) bind(st.get());
+    const int rc = sqlite3_step(st.get());
+    if (rc == SQLITE_DONE) return Q::None;
+    if (rc != SQLITE_ROW) return Q::Error;
+    out = sqlite3_column_int64(st.get(), 0);
+    return Q::Row;
 }
 
 Binder bind_int64(std::int64_t value) {
@@ -490,23 +515,27 @@ bool purge_people_for_resident(Conn& people, std::int64_t resident_id, int batch
     return true;
 }
 
-std::set<std::int64_t> id_set(Conn& conn, const std::string& sql) {
-    std::set<std::int64_t> ids;
-    Stmt                   st;
-    if (!st.prepare(conn.get(), sql)) return ids;
-    while (sqlite3_step(st.get()) == SQLITE_ROW) ids.insert(sqlite3_column_int64(st.get(), 0));
-    return ids;
+// false = the set could not be read completely. An empty set from a failed read would make every
+// resident, embedding, visitor or trip look like an orphan and get deleted: callers must stop.
+bool id_set(Conn& conn, const std::string& sql, std::set<std::int64_t>& out) {
+    out.clear();
+    Stmt st;
+    if (!st.prepare(conn.get(), sql)) return false;
+    int rc = SQLITE_DONE;
+    while ((rc = sqlite3_step(st.get())) == SQLITE_ROW) out.insert(sqlite3_column_int64(st.get(), 0));
+    return rc == SQLITE_DONE;
 }
 
-std::set<std::string> text_set(Conn& conn, const std::string& sql) {
-    std::set<std::string> values;
-    Stmt                  st;
-    if (!st.prepare(conn.get(), sql)) return values;
-    while (sqlite3_step(st.get()) == SQLITE_ROW) {
+bool text_set(Conn& conn, const std::string& sql, std::set<std::string>& out) {
+    out.clear();
+    Stmt st;
+    if (!st.prepare(conn.get(), sql)) return false;
+    int rc = SQLITE_DONE;
+    while ((rc = sqlite3_step(st.get())) == SQLITE_ROW) {
         const unsigned char* v = sqlite3_column_text(st.get(), 0);
-        if (v) values.insert(reinterpret_cast<const char*>(v));
+        if (v) out.insert(reinterpret_cast<const char*>(v));
     }
-    return values;
+    return rc == SQLITE_DONE;
 }
 
 } // namespace
@@ -600,10 +629,13 @@ JournalState journal_state(Conn& res, std::int64_t id, std::string* journal_ext 
 // there, it must keep carrying that ext-id, or the purge stops (somebody else now has the id).
 bool run_resident_steps(const PrivacyPaths& paths, const RetentionConfig& cfg, Conn& res,
                         std::int64_t resident_id, const std::string& ext, int done_step,
-                        std::int64_t now_ms, int fail_after_step, PurgeReport& report) {
+                        std::int64_t now_ms, int fail_after_step, PurgeReport& report,
+                        const std::function<void()>* before_batch = nullptr) {
     std::string error;
-    const auto  same_resident = [&]() { // true when the id is free or still `ext`
-        if (ext.empty()) return true;
+    // True when the id is free or the resident row there still carries exactly `ext` (an empty
+    // `ext` means "a resident without an ext-id": a row with an ext-id is somebody else). Any
+    // SQLite error is false, so a purge never goes on when it cannot tell.
+    const auto  same_resident = [&]() {
         Stmt st;
         if (!st.prepare(res.get(), "SELECT ext_id FROM residents WHERE id=?1;")) return false;
         sqlite3_bind_int64(st.get(), 1, resident_id);
@@ -613,6 +645,7 @@ bool run_resident_steps(const PrivacyPaths& paths, const RetentionConfig& cfg, C
         const unsigned char* v = sqlite3_column_text(st.get(), 0);
         return (v ? std::string(reinterpret_cast<const char*>(v)) : std::string()) == ext;
     };
+    const std::function<bool()> identity_guard = same_resident;
     const auto  mark = [&](int step) {
         Stmt st;
         if (!st.prepare(res.get(), "UPDATE pending_purges SET step=?1 WHERE resident_id=?2;")) {
@@ -658,12 +691,13 @@ bool run_resident_steps(const PrivacyPaths& paths, const RetentionConfig& cfg, C
                 return fail(report, "identity check",
                             "another resident now has this id; the purge stopped");
             }
+            if (before_batch && *before_batch) (*before_batch)(); // test hook: the race window
             if (!run_batched(res, events_sql, bind_int64(resident_id), cfg.batch_rows, events,
-                             error)) {
+                             error, identity_guard)) {
                 return fail(report, "match_events purge", error);
             }
             if (!run_batched(res, embeddings_sql, bind_int64(resident_id), cfg.batch_rows,
-                             embeddings, error)) {
+                             embeddings, error, identity_guard)) {
                 return fail(report, "embeddings purge", error);
             }
             if (!res.exec("BEGIN IMMEDIATE;", error)) return fail(report, "residents purge", error);
@@ -788,27 +822,49 @@ bool PrivacyPurger::purge_resident(const ResidentRef& ref, std::int64_t now_ms,
     if (!res.open(paths_.resident_db, error)) return fail(report, "residents.db", error);
     if (!ensure_journal(res, error)) return fail(report, "journal", error);
 
+    // Every identity question below has three answers (row / none / SQLite error). An error is
+    // never "nobody": it refuses, before the journal is written or a single row is deleted.
+    const auto cannot_tell = [&]() {
+        return fail(report, "identity check",
+                    std::string("the identity of this resident could not be read (") +
+                        sqlite3_errmsg(res.get()) + "); nothing was deleted");
+    };
+    const auto exact_row = [&](const char* sql, std::int64_t* step_out, Q& answer) {
+        Stmt st;
+        if (!st.prepare(res.get(), sql)) {
+            answer = Q::Error;
+            return false;
+        }
+        sqlite3_bind_int64(st.get(), 1, ref.id);
+        sqlite3_bind_text(st.get(), 2, ref.ext_id.c_str(), -1, SQLITE_TRANSIENT);
+        const int rc = sqlite3_step(st.get());
+        if (rc == SQLITE_DONE) {
+            answer = Q::None;
+            return false;
+        }
+        if (rc != SQLITE_ROW) {
+            answer = Q::Error;
+            return false;
+        }
+        if (step_out) *step_out = sqlite3_column_int64(st.get(), 0);
+        answer = Q::Row;
+        return true;
+    };
+
     // Both identifiers given: the PAIR must be exact in the residents table OR in the journal of an
-    // interrupted purge (either one is enough: a purge that was journalled must stay resumable
-    // even if something else now carries the same id). A pair that is exact in neither is refused,
-    // whether it names two different residents or none at all: trusting the numeric id alone
-    // would purge whatever orphan data carries it. Refusals happen before the journal is written
-    // or a single row is deleted.
+    // interrupted purge. A pair that is exact in neither is refused, whether it names two different
+    // residents or none at all: trusting the numeric id alone would purge whatever orphan data
+    // carries it.
     if (ref.id > 0 && !ref.ext_id.empty()) {
-        const auto exact_row = [&](const char* sql, std::int64_t* step_out) {
-            Stmt st;
-            if (!st.prepare(res.get(), sql)) return false;
-            sqlite3_bind_int64(st.get(), 1, ref.id);
-            sqlite3_bind_text(st.get(), 2, ref.ext_id.c_str(), -1, SQLITE_TRANSIENT);
-            if (sqlite3_step(st.get()) != SQLITE_ROW) return false;
-            if (step_out) *step_out = sqlite3_column_int64(st.get(), 0);
-            return true;
-        };
         std::int64_t pending_step = 0;
+        Q            q_resident = Q::None, q_pending = Q::None;
         const bool   exact_resident =
-            exact_row("SELECT id FROM residents WHERE id=?1 AND ext_id=?2;", nullptr);
+            exact_row("SELECT id FROM residents WHERE id=?1 AND ext_id=?2;", nullptr, q_resident);
         const bool exact_pending = exact_row(
-            "SELECT step FROM pending_purges WHERE resident_id=?1 AND ext_id=?2;", &pending_step);
+            "SELECT step FROM pending_purges WHERE resident_id=?1 AND ext_id=?2;", &pending_step,
+            q_pending);
+        if (q_resident == Q::Error || q_pending == Q::Error) return cannot_tell();
+        (void)pending_step;
         if (!exact_resident && !exact_pending) {
             return fail(report, "identity check",
                         "resident id and ext-id refer to different residents, or to none; nothing "
@@ -818,21 +874,11 @@ bool PrivacyPurger::purge_resident(const ResidentRef& ref, std::int64_t now_ms,
             // INSERT OR IGNORE would keep it and the steps would run with ITS progress.
             std::string journal_ext;
             const JournalState js = journal_state(res, ref.id, &journal_ext);
-            if (js == JournalState::Error ||
-                (js != JournalState::None && journal_ext != ref.ext_id)) {
+            if (js == JournalState::Error) return cannot_tell();
+            if (js != JournalState::None && journal_ext != ref.ext_id) {
                 return fail(report, "identity check",
-                            "a pending purge for this id names a different (or no) ext-id; resume "
-                            "it with its own id + ext-id; nothing was deleted");
-            }
-        }
-        if (!exact_resident && exact_pending && pending_step < 1) {
-            // The journal matches but the resident row has not been removed yet, and the row that
-            // carries this id has another ext-id: step 1 would delete THAT resident.
-            std::int64_t other = 0;
-            if (scalar_int(res, "SELECT id FROM residents WHERE id=?1;", bind_int64(ref.id), other)) {
-                return fail(report, "identity check",
-                            "the journalled purge would delete a different resident with this id; "
-                            "nothing was deleted");
+                            "a pending purge for this id names a different (or no) ext-id; it "
+                            "cannot be resumed with this pair; nothing was deleted");
             }
         }
     }
@@ -840,22 +886,25 @@ bool PrivacyPurger::purge_resident(const ResidentRef& ref, std::int64_t now_ms,
     std::string  ext = ref.ext_id;
     if (id <= 0 && !ext.empty()) {
         std::int64_t found = 0;
-        if (scalar_int(res, "SELECT id FROM residents WHERE ext_id=?1;", bind_text(ext), found)) {
-            id = found;
-        } else if (scalar_int(res, "SELECT resident_id FROM pending_purges WHERE ext_id=?1;",
-                              bind_text(ext), found)) {
-            id = found; // an interrupted purge left the id in the journal
+        Q            q = query_int(res, "SELECT id FROM residents WHERE ext_id=?1;", bind_text(ext), found);
+        if (q == Q::None) {
+            q = query_int(res, "SELECT resident_id FROM pending_purges WHERE ext_id=?1;",
+                          bind_text(ext), found); // an interrupted purge left the id in the journal
         }
+        if (q == Q::Error) return cannot_tell();
+        if (q == Q::Row) id = found;
     }
     if (id > 0 && ext.empty()) {
         // Keep the external id in the journal so a resumed purge can be asked for by ext_id again.
         Stmt st;
-        if (st.prepare(res.get(), "SELECT ext_id FROM residents WHERE id=?1;")) {
-            sqlite3_bind_int64(st.get(), 1, id);
-            if (sqlite3_step(st.get()) == SQLITE_ROW) {
-                const unsigned char* v = sqlite3_column_text(st.get(), 0);
-                if (v) ext = reinterpret_cast<const char*>(v);
-            }
+        if (!st.prepare(res.get(), "SELECT ext_id FROM residents WHERE id=?1;")) return cannot_tell();
+        sqlite3_bind_int64(st.get(), 1, id);
+        const int rc = sqlite3_step(st.get());
+        if (rc == SQLITE_ROW) {
+            const unsigned char* v = sqlite3_column_text(st.get(), 0);
+            if (v) ext = reinterpret_cast<const char*>(v);
+        } else if (rc != SQLITE_DONE) {
+            return cannot_tell();
         }
     }
     if (id <= 0) {
@@ -863,18 +912,37 @@ bool PrivacyPurger::purge_resident(const ResidentRef& ref, std::int64_t now_ms,
         LOG_INFO("privacy", "resident purge found nothing to delete");
         return true;
     }
-    if (!(ref.id > 0 && !ref.ext_id.empty())) {
-        // Asked by number only (or by ext-id, resolved to a number): if a journal for this id says
-        // the id now belongs to somebody else, or the query cannot tell, refuse. A journal with no
-        // ext-id is allowed here: an operator naming the id by hand is the only way to finish it.
+    {
+        // What the journal for this id says, for EVERY manual route (number, ext-id, pair):
+        //  * Conflict (the id now belongs to another resident) or Error: refused, always. The steps
+        //    are keyed by the numeric id and would erase that other person.
+        //  * Unverified (a journal with no ext-id): nobody can say whose purge it was. It is only
+        //    finished when the operator confirms it on purpose (ref.confirm_unverified, CLI
+        //    --confirm-unverified) AND no resident carries this id any more.
         const JournalState js = journal_state(res, id);
-        if (js == JournalState::Conflict || js == JournalState::Error) {
+        if (js == JournalState::Error) return cannot_tell();
+        if (js == JournalState::Conflict) {
             return fail(report, "identity check",
-                        "a pending purge for this id names a different resident; resume it with "
-                        "its exact id + ext-id; nothing was deleted");
+                        "a pending purge for this id names a different resident; manual purge is "
+                        "refused; nothing was deleted");
+        }
+        if (js == JournalState::Unverified) {
+            std::int64_t holder = 0;
+            const Q      q = query_int(res, "SELECT id FROM residents WHERE id=?1;", bind_int64(id), holder);
+            if (q == Q::Error) return cannot_tell();
+            if (!ref.confirm_unverified) {
+                return fail(report, "identity check",
+                            "a pending purge for this id has no ext-id to verify; pass the explicit "
+                            "confirmation (--confirm-unverified) once you know whose it is; nothing "
+                            "was deleted");
+            }
+            if (q == Q::Row) {
+                return fail(report, "identity check",
+                            "a resident still carries this id, so the unverified journal cannot be "
+                            "finished; nothing was deleted");
+            }
         }
     }
-
     // The journal must be durable BEFORE anything is deleted: without it a crash after the
     // resident row is gone could never be resumed. A failure here aborts the whole purge.
     {
@@ -896,13 +964,13 @@ bool PrivacyPurger::purge_resident(const ResidentRef& ref, std::int64_t now_ms,
         }
     }
     std::int64_t step = 0;
-    if (!scalar_int(res, "SELECT step FROM pending_purges WHERE resident_id=?1;", bind_int64(id),
-                    step)) {
+    if (query_int(res, "SELECT step FROM pending_purges WHERE resident_id=?1;", bind_int64(id), step) !=
+        Q::Row) {
         return fail(report, "journal", "journal row is not readable; nothing was deleted");
     }
 
     const bool ok = run_resident_steps(paths_, cfg_, res, id, ext, static_cast<int>(step), now_ms,
-                                       fail_after_step, report);
+                                       fail_after_step, report, &test_before_batch);
     if (ok) {
         LOG_INFO("privacy", "resident purged id=%lld", (long long)id);
         for (const StoreResult& s : report.stores) log_store(s);
@@ -959,10 +1027,11 @@ bool PrivacyPurger::resume_pending(std::int64_t now_ms, PurgeReport& report) {
                      js == JournalState::Conflict ? "another resident now has this id"
                                                   : "the journal has no ext-id to verify");
             continue;
-        }        LOG_WARN("privacy", "resuming interrupted resident purge id=%lld step=%d",
+        }
+        LOG_WARN("privacy", "resuming interrupted resident purge id=%lld step=%d",
                  (long long)entry.id, entry.step);
         all_ok = run_resident_steps(paths_, cfg_, res, entry.id, entry.ext, entry.step, now_ms,
-                                    fail_after_step, report) &&
+                                    fail_after_step, report, &test_before_batch) &&
                  all_ok;
     }
     return all_ok;
@@ -981,7 +1050,14 @@ bool PrivacyPurger::cleanup_orphans(std::int64_t now_ms, PurgeReport& report) {
     Conn        res;
     if (!res.open(paths_.resident_db, error)) return fail(report, "residents.db", error);
 
-    const std::set<std::int64_t> resident_ids = id_set(res, "SELECT id FROM residents;");
+    // Every "does it still exist" set below is read completely or the cleanup stops: a failed read
+    // must not look like "nothing exists", which would send every row and file to the bin.
+    std::set<std::int64_t> resident_ids;
+    if (!id_set(res, "SELECT id FROM residents;", resident_ids)) {
+        return fail(report, "orphan cleanup",
+                    std::string("cannot read the residents table (") + sqlite3_errmsg(res.get()) +
+                        "); nothing was cleaned");
+    }
 
     // S4: portrait directories without a resident, and files whose embedding is gone.
     {
@@ -989,7 +1065,11 @@ bool PrivacyPurger::cleanup_orphans(std::int64_t now_ms, PurgeReport& report) {
         StoreResult&    out = report.store("S4.cabin_faces");
         std::error_code ec;
         if (!paths_.cabin_faces_dir.empty() && fs::is_directory(paths_.cabin_faces_dir, ec)) {
-            const std::set<std::int64_t> embedding_ids = id_set(res, "SELECT id FROM embeddings;");
+            std::set<std::int64_t> embedding_ids;
+            if (!id_set(res, "SELECT id FROM embeddings;", embedding_ids)) {
+                return fail(report, "orphan cleanup",
+                            "cannot read the embeddings table; nothing was cleaned");
+            }
             for (fs::directory_iterator it(paths_.cabin_faces_dir, ec), end; !ec && it != end;
                  it.increment(ec)) {
                 std::error_code entry_ec;
@@ -1046,12 +1126,16 @@ bool PrivacyPurger::cleanup_orphans(std::int64_t now_ms, PurgeReport& report) {
         Timer timer;
         Conn  traffic;
         if (!traffic.open(paths_.traffic_db, error)) return fail(report, "traffic open", error);
-        std::set<std::int64_t> named =
-            id_set(traffic, "SELECT DISTINCT resident_id FROM passenger_trips WHERE resident_id IS NOT NULL "
-                            "UNION SELECT DISTINCT suggested_resident_id FROM passenger_trips WHERE "
-                            "suggested_resident_id IS NOT NULL UNION SELECT DISTINCT "
-                            "promoted_resident_id FROM visitors WHERE promoted_resident_id IS NOT NULL "
-                            "UNION SELECT DISTINCT resident_id FROM admin_audit WHERE resident_id IS NOT NULL;");
+        std::set<std::int64_t> named;
+        if (!id_set(traffic,
+                    "SELECT DISTINCT resident_id FROM passenger_trips WHERE resident_id IS NOT NULL "
+                    "UNION SELECT DISTINCT suggested_resident_id FROM passenger_trips WHERE "
+                    "suggested_resident_id IS NOT NULL UNION SELECT DISTINCT "
+                    "promoted_resident_id FROM visitors WHERE promoted_resident_id IS NOT NULL "
+                    "UNION SELECT DISTINCT resident_id FROM admin_audit WHERE resident_id IS NOT NULL;",
+                    named)) {
+            return fail(report, "orphan cleanup", "cannot read the resident ids named in traffic.db");
+        }
         for (const std::int64_t rid : named) {
             if (resident_ids.count(rid)) continue;
             if (!deidentify_traffic(traffic, paths_.traffic_faces_dir, rid, now_ms, cfg_.batch_rows,
@@ -1068,18 +1152,30 @@ bool PrivacyPurger::cleanup_orphans(std::int64_t now_ms, PurgeReport& report) {
             Conn people;
             if (people.open(paths_.people_labels_db, error)) {
                 StoreResult&                 out         = report.store("S15.people_labels");
-                const std::set<std::int64_t> visitor_ids = id_set(traffic, "SELECT id FROM visitors;");
-                const std::set<std::string>  trip_keys = text_set(traffic, "SELECT trip_key FROM passenger_trips;");
+                std::set<std::int64_t> visitor_ids;
+                std::set<std::string>  trip_keys;
+                const bool identities_ok =
+                    id_set(traffic, "SELECT id FROM visitors;", visitor_ids) &&
+                    text_set(traffic, "SELECT trip_key FROM passenger_trips;", trip_keys);
+                if (!identities_ok) {
+                    note_failure("cannot read the visitors/trips of traffic.db; people labels left untouched");
+                }
                 const auto sweep = [&](const char* table, const char* key_col, auto exists) {
-                    if (!people.table_exists(table)) return;
+                    if (!identities_ok || !people.table_exists(table)) return;
                     Stmt st;
                     if (!st.prepare(people.get(), std::string("SELECT rowid, ") + key_col +
                                                       " FROM " + table + ";")) {
+                        note_failure("cannot read a people_labels table; it was left untouched");
                         return;
                     }
                     std::vector<std::int64_t> rowids;
-                    while (sqlite3_step(st.get()) == SQLITE_ROW) {
+                    int                       scan_rc = SQLITE_DONE;
+                    while ((scan_rc = sqlite3_step(st.get())) == SQLITE_ROW) {
                         if (!exists(st.get())) rowids.push_back(sqlite3_column_int64(st.get(), 0));
+                    }
+                    if (scan_rc != SQLITE_DONE) { // a half-read table: delete nothing from it
+                        note_failure("a people_labels table could not be read completely; left untouched");
+                        return;
                     }
                     for (std::size_t i = 0; i < rowids.size(); i += cfg_.batch_rows) {
                         std::string ignored;
@@ -1113,34 +1209,34 @@ bool PrivacyPurger::cleanup_orphans(std::int64_t now_ms, PurgeReport& report) {
                     return p && file_exists(reinterpret_cast<const char*>(p));
                 });
                 // people linked to a resident that is gone; clusters left without members.
-                if (people.table_exists("people")) {
+                if (identities_ok && people.table_exists("people")) {
                     std::int64_t changed = 0;
                     std::string  err2;
                     Stmt         st;
-                    if (st.prepare(people.get(),
-                                   "SELECT id FROM people WHERE linked_resident_id IS NOT NULL;")) {
+                    if (!st.prepare(people.get(),
+                                    "SELECT id, linked_resident_id FROM people WHERE linked_resident_id IS NOT NULL;")) {
+                        note_failure("cannot read people.linked_resident_id; left untouched");
+                    } else {
                         std::vector<std::int64_t> doomed_people;
-                        while (sqlite3_step(st.get()) == SQLITE_ROW) {
-                            const std::int64_t pid = sqlite3_column_int64(st.get(), 0);
-                            std::int64_t       linked = 0;
-                            Stmt               link;
-                            if (link.prepare(people.get(),
-                                             "SELECT linked_resident_id FROM people WHERE id=?1;")) {
-                                sqlite3_bind_int64(link.get(), 1, pid);
-                                if (sqlite3_step(link.get()) == SQLITE_ROW) {
-                                    linked = sqlite3_column_int64(link.get(), 0);
-                                }
+                        int                       scan_rc = SQLITE_DONE;
+                        while ((scan_rc = sqlite3_step(st.get())) == SQLITE_ROW) {
+                            if (!resident_ids.count(sqlite3_column_int64(st.get(), 1))) {
+                                doomed_people.push_back(sqlite3_column_int64(st.get(), 0));
                             }
-                            if (!resident_ids.count(linked)) doomed_people.push_back(pid);
+                        }
+                        if (scan_rc != SQLITE_DONE) {
+                            note_failure("people could not be read completely; left untouched");
+                            doomed_people.clear();
                         }
                         for (const std::int64_t pid : doomed_people) {
-                            run_batched(people, "DELETE FROM people WHERE id=?1;", bind_int64(pid),
-                                        1000, changed, err2);
+                            if (!run_batched(people, "DELETE FROM people WHERE id=?1;", bind_int64(pid),
+                                             1000, changed, err2)) {
+                                note_failure("cannot delete a person linked to a vanished resident");
+                            }
                         }
                     }
                     out.deleted += changed;
-                }
-                if (people.table_exists("clusters") && people.table_exists("cluster_members")) {
+                }                if (people.table_exists("clusters") && people.table_exists("cluster_members")) {
                     std::int64_t changed = 0;
                     std::string  err2;
                     run_batched(people,
@@ -1199,9 +1295,15 @@ bool PrivacyPurger::run_retention(std::int64_t now_ms, PurgeReport& report) {
         const std::string cut = cutoff_text(now_ms, cfg_.inactive_resident_days);
         std::vector<std::int64_t> inactive;
         Stmt                      st;
-        if (st.prepare(res.get(), "SELECT id FROM residents WHERE active=0 AND updated_at < ?1;")) {
-            sqlite3_bind_text(st.get(), 1, cut.c_str(), -1, SQLITE_TRANSIENT);
-            while (sqlite3_step(st.get()) == SQLITE_ROW) inactive.push_back(sqlite3_column_int64(st.get(), 0));
+        if (!st.prepare(res.get(), "SELECT id FROM residents WHERE active=0 AND updated_at < ?1;")) {
+            return fail(report, "inactive resident scan",
+                        std::string("cannot read the residents table (") + sqlite3_errmsg(res.get()) + ")");
+        }
+        sqlite3_bind_text(st.get(), 1, cut.c_str(), -1, SQLITE_TRANSIENT);
+        int scan_rc = SQLITE_DONE;
+        while ((scan_rc = sqlite3_step(st.get())) == SQLITE_ROW) inactive.push_back(sqlite3_column_int64(st.get(), 0));
+        if (scan_rc != SQLITE_DONE) {
+            return fail(report, "inactive resident scan", "the residents table could not be read completely");
         }
         for (const std::int64_t rid : inactive) {
             // The pass that just skipped a conflicted/unverified journal must not come back to the
@@ -1392,11 +1494,22 @@ bool PrivacyPurger::audit(std::int64_t resident_id, std::int64_t now_ms, AuditRe
     out.counts.clear();
     Conn res;
     if (!res.open(paths_.resident_db, error)) return false;
-    const auto count = [&](Conn& conn, const std::string& key, const std::string& sql,
+    // A count that cannot be read is NOT zero: "0 left" from an unreadable store would be a false
+    // all-clear. Any unreadable count makes the whole audit fail (and says which).
+    bool        readable = true;
+    std::string unreadable;
+    const auto  count    = [&](Conn& conn, const std::string& key, const std::string& sql,
                            const Binder& bind) {
         std::int64_t value = 0;
-        scalar_int(conn, sql, bind, value);
+        if (!scalar_int(conn, sql, bind, value)) {
+            if (readable) unreadable = key;
+            readable = false;
+        }
         out.counts[key] = value;
+    };
+    const auto finish = [&]() {
+        if (!readable) error = "audit could not read " + unreadable + "; its count is not reliable";
+        return readable;
     };
 
     const bool have_traffic = file_exists(paths_.traffic_db);
@@ -1431,18 +1544,30 @@ bool PrivacyPurger::audit(std::int64_t resident_id, std::int64_t now_ms, AuditRe
         }
         if (have_people) {
             std::int64_t refs = 0, value = 0;
-            if (people.table_exists("people") &&
-                scalar_int(people, "SELECT COUNT(*) FROM people WHERE linked_resident_id=?1;", id, value)) {
-                refs += value;
+            if (people.table_exists("people")) {
+                if (scalar_int(people, "SELECT COUNT(*) FROM people WHERE linked_resident_id=?1;", id, value)) {
+                    refs += value;
+                } else {
+                    readable = false;
+                    unreadable = "S15.people_labels";
+                }
             }
-            if (people.table_exists("dismissed_resident_matches") &&
-                scalar_int(people, "SELECT COUNT(*) FROM dismissed_resident_matches WHERE resident_id=?1;", id, value)) {
-                refs += value;
+            if (people.table_exists("dismissed_resident_matches")) {
+                if (scalar_int(people, "SELECT COUNT(*) FROM dismissed_resident_matches WHERE resident_id=?1;", id, value)) {
+                    refs += value;
+                } else {
+                    readable = false;
+                    unreadable = "S15.people_labels";
+                }
             }
             out.counts["S15.people_labels"] = refs;
         }
-        count(res, "pending_purges", "SELECT COUNT(*) FROM sqlite_master WHERE name='pending_purges' AND type='table' AND EXISTS (SELECT 1 FROM pending_purges WHERE resident_id=?1);", id);
-        return true;
+        if (res.table_exists("pending_purges")) { // no journal table yet is a real 0, not an error
+            count(res, "pending_purges", "SELECT COUNT(*) FROM pending_purges WHERE resident_id=?1;", id);
+        } else {
+            out.counts["pending_purges"] = 0;
+        }
+        return finish();
     }
 
     // Global mode: overdue rows/files (RET-R1) and orphans (RES-R4).
@@ -1476,11 +1601,16 @@ bool PrivacyPurger::audit(std::int64_t resident_id, std::int64_t now_ms, AuditRe
             count(traffic, "overdue.S11.admin_audit", "SELECT COUNT(*) FROM admin_audit WHERE at_ms < ?1;", bind_int64(now_ms - static_cast<std::int64_t>(cfg_.audit_days) * DAY_MS));
         }
         count(traffic, "overdue.S10.visitors", "SELECT COUNT(*) FROM visitors v WHERE v.status IN ('expired','deleted','merged') AND NOT EXISTS (SELECT 1 FROM passenger_trips t WHERE t.visitor_id = v.id);", nullptr);
-        const std::set<std::int64_t> resident_ids = id_set(res, "SELECT id FROM residents;");
-        const std::set<std::int64_t> named = id_set(
-            traffic, "SELECT DISTINCT resident_id FROM passenger_trips WHERE resident_id IS NOT NULL "
-                     "UNION SELECT DISTINCT suggested_resident_id FROM passenger_trips WHERE "
-                     "suggested_resident_id IS NOT NULL");
+        std::set<std::int64_t> resident_ids, named;
+        if (!id_set(res, "SELECT id FROM residents;", resident_ids) ||
+            !id_set(traffic,
+                    "SELECT DISTINCT resident_id FROM passenger_trips WHERE resident_id IS NOT NULL "
+                    "UNION SELECT DISTINCT suggested_resident_id FROM passenger_trips WHERE "
+                    "suggested_resident_id IS NOT NULL",
+                    named)) {
+            readable   = false;
+            unreadable = "orphan.S9.resident_ids_in_trips";
+        }
         std::int64_t orphan_ids = 0;
         for (const std::int64_t rid : named) orphan_ids += resident_ids.count(rid) ? 0 : 1;
         out.counts["orphan.S9.resident_ids_in_trips"] = orphan_ids;
@@ -1489,7 +1619,11 @@ bool PrivacyPurger::audit(std::int64_t resident_id, std::int64_t now_ms, AuditRe
         std::int64_t dirs = 0;
         std::error_code ec;
         if (!paths_.cabin_faces_dir.empty() && fs::is_directory(paths_.cabin_faces_dir, ec)) {
-            const std::set<std::int64_t> resident_ids = id_set(res, "SELECT id FROM residents;");
+            std::set<std::int64_t> resident_ids;
+            if (!id_set(res, "SELECT id FROM residents;", resident_ids)) {
+                readable   = false;
+                unreadable = "orphan.S4.cabin_face_dirs";
+            }
             for (fs::directory_iterator it(paths_.cabin_faces_dir, ec), end; !ec && it != end; it.increment(ec)) {
                 const std::string name = it->path().filename().string();
                 char*             tail = nullptr;
@@ -1518,7 +1652,7 @@ bool PrivacyPurger::audit(std::int64_t resident_id, std::int64_t now_ms, AuditRe
     overdue_files("overdue.S7.face_files", paths_.traffic_faces_dir, cfg_.trip_face_image_days, {".png", ".jpg"});
     overdue_files("overdue.S12.record_video", paths_.record_dir, cfg_.record_video_days, {".avi"});
     overdue_files("overdue.S13.animal_snapshots", paths_.animal_dir, cfg_.animal_snapshot_days, {".jpg", ".jpeg", ".png"});
-    return true;
+    return finish();
 }
 
 bool scrub_resident_in_traffic_db(const std::string& traffic_db, const std::string& traffic_faces_dir,

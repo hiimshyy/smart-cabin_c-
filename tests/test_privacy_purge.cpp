@@ -1041,9 +1041,9 @@ static void test_identity_mismatch_is_refused() {
               "the same id + ext-id resume from the journal row");
     }
     {
-        // QA round 4: the journal row (id, OLD) is exact, but a resident row with the same id and
-        // another ext-id now exists. The exact journalled pair must still resume, and the other
-        // resident must not be touched.
+        // QA round 7 (reverses round 4): the journal row (id, OLD) is exact, but a resident row with
+        // the same id and another ext-id now exists (Conflict). Even the exact journalled pair is
+        // refused by hand: every step is keyed by the numeric id and would erase the other resident.
         const std::int64_t d = env.add_resident("IDOLD", "TEST_NAME_D");
         PrivacyPurger      crashy(env.paths, RetentionConfig{});
         crashy.fail_after_step = 1; // the resident row is gone, the journal says step 1
@@ -1056,11 +1056,12 @@ static void test_identity_mismatch_is_refused() {
                           std::to_string(d) + ", 'TEST_NAME_NEW', 'TEST_APT_NEW', 1, 'IDNEW');");
         crashy.fail_after_step = -1;
         PurgeReport second;
-        CHECK(crashy.purge_resident(ref, NOW, second) && second.ok,
-              "QA round 4: the exact journal pair resumes although another resident now has this id");
+        CHECK(!crashy.purge_resident(ref, NOW, second) && !second.ok,
+              "QA round 7: a Conflict journal is refused even for its exact id + ext-id pair");
         CHECK(scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(d) +
-                                  " AND ext_id='IDNEW'") == 1,
-              "and that other resident is untouched");
+                                  " AND ext_id='IDNEW'") == 1 &&
+                  scalar(env.res, "SELECT COUNT(*) FROM pending_purges WHERE resident_id=" + std::to_string(d)) == 1,
+              "and that other resident is untouched, the journal waits");
         // Asking for the other pair is checked against the residents table as before.
         PurgeReport third;
         ResidentRef other;
@@ -1205,13 +1206,27 @@ static void test_conflicted_journal_blocks_every_numeric_path() {
                   scalar(env.res, "SELECT COUNT(*) FROM pending_purges WHERE resident_id=" + std::to_string(y)) == 1,
               "QA round 6: a journal without an ext-id is not resumed and its resident is not scanned away");
         CHECK(report.store("J.unverified_journals").files >= 1, "it is counted as unverified");
-        PurgeReport manual;
-        ResidentRef ref;
-        ref.id = y;
-        CHECK(purger.purge_resident(ref, NOW + 6000, manual) && manual.ok &&
-                  scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(y)) == 0 &&
-                  scalar(env.res, "SELECT COUNT(*) FROM pending_purges WHERE resident_id=" + std::to_string(y)) == 0,
-              "an operator naming the id by hand finishes it");
+        // QA round 7: by hand it needs an explicit confirmation AND no resident under that id.
+        const auto journal_waits = [&] {
+            return scalar(env.res, "SELECT COUNT(*) FROM pending_purges WHERE resident_id=" + std::to_string(y)) == 1;
+        };
+        ResidentRef plain;
+        plain.id = y;
+        ResidentRef confirmed;
+        confirmed.id                 = y;
+        confirmed.confirm_unverified = true;
+        PurgeReport m1, m2, m3, m4;
+        CHECK(!purger.purge_resident(plain, NOW + 6000, m1) && !m1.ok &&
+                  scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(y)) == 1 && journal_waits(),
+              "QA round 7: an unverified journal is not finished by hand without the confirmation");
+        CHECK(!purger.purge_resident(confirmed, NOW + 6100, m2) && !m2.ok &&
+                  scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(y)) == 1 && journal_waits(),
+              "QA round 7: not even with the confirmation while a resident still carries the id");
+        exec(env.res, "DELETE FROM residents WHERE id=" + std::to_string(y) + ";");
+        CHECK(!purger.purge_resident(plain, NOW + 6200, m3) && journal_waits(),
+              "the id is free now, but without the confirmation it is still refused");
+        CHECK(purger.purge_resident(confirmed, NOW + 6300, m4) && m4.ok && !journal_waits(),
+              "QA round 7: confirmation + no resident under the id: the operator finishes it");
     }
 }
 
@@ -1232,6 +1247,129 @@ static void test_identity_check_error_fails_closed() {
           "QA round 6: when the identity of a journal cannot be checked the resume fails");
     CHECK(scalar(env.res, "SELECT COUNT(*) FROM pending_purges WHERE resident_id=11") == 1,
           "and the journal is kept, nothing ran");
+}
+
+// QA round 7: the identity of the resident is checked INSIDE every batch transaction. A swap that
+// happens after the check but before the batch (the hook) must roll the batch back and stop.
+static void test_batch_rechecks_identity_inside_the_transaction() {
+    std::printf("test_batch_rechecks_identity_inside_the_transaction\n");
+    Env env("batch_identity");
+    const std::int64_t rid = env.add_resident("IDA", "TEST_NAME_A");
+    exec(env.res, "BEGIN;");
+    for (int i = 0; i < 1200; ++i) env.add_event(std::to_string(rid), "matched", 1, false);
+    for (int i = 0; i < 3; ++i) env.add_embedding(rid);
+    exec(env.res, "COMMIT;");
+    PrivacyPurger purger(env.paths, RetentionConfig{});
+    int           swaps = 0;
+    purger.test_before_batch = [&] {
+        if (swaps++ == 0) { // the id changes hands right after the loop-top identity check
+            exec(env.res, "UPDATE residents SET ext_id='IDSWAP' WHERE id=" + std::to_string(rid) + ";");
+        }
+    };
+    PurgeReport report;
+    ResidentRef ref;
+    ref.id     = rid;
+    ref.ext_id = "IDA";
+    CHECK(!purger.purge_resident(ref, NOW, report) && !report.ok,
+          "QA round 7: the purge stops when the resident changes between the check and the batch");
+    CHECK(scalar(env.res, "SELECT COUNT(*) FROM match_events WHERE resident_id=" + std::to_string(rid)) == 1200 &&
+              scalar(env.res, "SELECT COUNT(*) FROM embeddings WHERE resident_id=" + std::to_string(rid)) == 3 &&
+              scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(rid) + " AND ext_id='IDSWAP'") == 1,
+          "QA round 7: not one event or embedding of the new holder was deleted (batch rolled back)");
+    CHECK(scalar(env.res, "SELECT COUNT(*) FROM pending_purges WHERE resident_id=" + std::to_string(rid)) == 1,
+          "the journal is kept");
+}
+
+// QA round 7: a SQLite error while reading an identity is never "nobody": nothing is deleted.
+static void test_unreadable_identities_fail_closed() {
+    std::printf("test_unreadable_identities_fail_closed\n");
+    // (a) orphan cleanup: the residents table cannot be read -> no portrait directory, trip or
+    //     person is treated as an orphan.
+    {
+        Env env("closed_cleanup");
+        const std::int64_t rid = env.add_resident("IDK", "TEST_NAME_K");
+        const fs::path     dir = fs::path(env.paths.cabin_faces_dir) / std::to_string(rid);
+        fs::create_directories(dir);
+        std::ofstream(dir / "emb_1.png") << "x";
+        env.add_trip("kept", 0, std::to_string(rid), "NULL", true, false);
+        exec(env.res, "PRAGMA foreign_keys=OFF;");
+        exec(env.res, "DROP TABLE embeddings;");
+        exec(env.res, "DROP TABLE match_events;");
+        exec(env.res, "DROP TABLE residents;");
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        PurgeReport   report;
+        CHECK(!purger.cleanup_orphans(NOW, report) && !report.ok,
+              "QA round 7: cleanup fails when the residents table cannot be read");
+        CHECK(fs::exists(dir / "emb_1.png") &&
+                  scalar(env.traf, "SELECT COUNT(*) FROM passenger_trips WHERE trip_key='kept' AND resident_id=" +
+                                       std::to_string(rid) + " AND face_embedding IS NOT NULL") == 1,
+              "QA round 7: the portrait and the trip of the (really existing) resident are untouched");
+    }
+    // (b) people labels: the visitors of traffic.db cannot be read -> no override is deleted.
+    {
+        Env env("closed_people");
+        exec(env.traf, "INSERT INTO visitors (id, first_seen_ms, last_seen_ms, status) VALUES (3,1,2,'active');");
+        const std::string pdb = (env.root / "people_labels.db").string();
+        {
+            sqlite3* db = nullptr;
+            sqlite3_open(pdb.c_str(), &db);
+            exec(db, "CREATE TABLE visitor_overrides (visitor_id INTEGER PRIMARY KEY, person_id INTEGER, hidden INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL);"
+                     "INSERT INTO visitor_overrides VALUES (3, NULL, 0, 0), (777, NULL, 0, 0);");
+            sqlite3_close(db);
+        }
+        env.paths.people_labels_db = pdb;
+        // visitors.id can no longer be read, while everything the earlier cleanup steps read still can
+        exec(env.traf, "ALTER TABLE visitors RENAME COLUMN id TO vid;");
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        PurgeReport   report;
+        purger.cleanup_orphans(NOW, report);
+        sqlite3* db = nullptr;
+        sqlite3_open(pdb.c_str(), &db);
+        CHECK(!report.ok && scalar(db, "SELECT COUNT(*) FROM visitor_overrides") == 2,
+              "QA round 7: with the visitors unreadable no people_labels row is deleted and the failure is reported");
+        sqlite3_close(db);
+    }
+    // (c) purge by ext-id when the residents table cannot be read: an error, not "nothing to delete".
+    {
+        Env env("closed_lookup");
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        {
+            PurgeReport r;
+            purger.resume_pending(NOW, r);
+        }
+        exec(env.res, "PRAGMA foreign_keys=OFF;");
+        exec(env.res, "DROP TABLE embeddings;");
+        exec(env.res, "DROP TABLE match_events;");
+        exec(env.res, "DROP TABLE residents;");
+        PurgeReport report;
+        ResidentRef ref;
+        ref.ext_id = "IDX";
+        CHECK(!purger.purge_resident(ref, NOW, report) && !report.ok,
+              "QA round 7: an unreadable lookup is a failure, not a silent 'found nothing'");
+        PurgeReport by_id_report;
+        ResidentRef by_id;
+        by_id.id = 5;
+        CHECK(!purger.purge_resident(by_id, NOW, by_id_report) && !by_id_report.ok,
+              "and so is purge by number");
+    }
+    // (d) the inactive-resident scan and (e) the audit
+    {
+        Env env("closed_scan");
+        const std::int64_t rid = env.add_resident("IDM", "TEST_NAME_M", 0, "2020-01-01 00:00:00");
+        env.add_embedding(rid);
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        exec(env.res, "PRAGMA foreign_keys=OFF;");
+        exec(env.res, "DROP TABLE embeddings;"); // the audit counts embeddings: unreadable
+        AuditReport audit;
+        std::string error;
+        CHECK(!purger.audit(rid, NOW, audit, error) && !error.empty(),
+              "QA round 7: an unreadable count makes the audit fail instead of reporting 0");
+        exec(env.res, "DROP TABLE match_events;");
+        exec(env.res, "ALTER TABLE residents RENAME TO residents_hidden;");
+        PurgeReport report;
+        CHECK(!purger.run_retention(NOW, report) && !report.ok,
+              "the retention pass fails when the residents table cannot be read");
+    }
 }
 
 int main(int argc, char** argv) {
@@ -1268,6 +1406,8 @@ int main(int argc, char** argv) {
     test_retention_pass_can_be_cancelled();
     test_conflicted_journal_blocks_every_numeric_path();
     test_identity_check_error_fails_closed();
+    test_batch_rechecks_identity_inside_the_transaction();
+    test_unreadable_identities_fail_closed();
     std::printf("\n[test_privacy_purge] %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

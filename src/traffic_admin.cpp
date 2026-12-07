@@ -449,6 +449,8 @@ void print_privacy_help() {
         "  --record-dir DIR         event video directory (S12), enables its retention rule\n"
         "  --animal-dir DIR         animal snapshot directory (S13)\n"
         "  --stale-report PATH      write ids of residents not recognised for stale_resident_days\n"
+        "  --confirm-unverified     finish a pending purge that has no ext-id, only when no resident carries\n"
+        "                           that id any more (a conflicting journal is never finished by hand)\n"
         "  --json                   print one JSON line (numbers only)\n"
         "  --yes                    do not ask for confirmation\n"
         "\n"
@@ -546,6 +548,8 @@ int handle_privacy(const std::string& cmd, const std::vector<std::string>& args,
             assume_yes = true;
         } else if (a == "--strict") {
             strict = true;
+        } else if (a == "--confirm-unverified") {
+            ref.confirm_unverified = true;
         } else if (cmd == "residents" && !a.empty() && a[0] != '-' && ref.id <= 0) {
             if (!parse_resident_id(a, ref.id)) {
                 std::fprintf(stderr, "Invalid resident id (a positive number)\n");

@@ -104,6 +104,36 @@ fi
 [ "$(python3 -c "import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute('SELECT COUNT(*) FROM residents').fetchone()[0])" "$RDB2")" = "2" ]
 "$BIN" --db "$DB" residents purge "$IDA" --ext-id CLI-A --resident-db "$RDB2" --yes >/dev/null
 [ "$(python3 -c "import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute('SELECT COUNT(*) FROM residents').fetchone()[0])" "$RDB2")" = "1" ]
+# QA round 7: a journal with no ext-id is not finished by hand without --confirm-unverified, and never
+# while a resident still carries the id; a journal whose id belongs to ANOTHER resident is never finished
+RDB3="$TMP/res_journal.db"
+python3 - "$RDB3" <<'PY'
+import sqlite3, sys
+res = sqlite3.connect(sys.argv[1])
+res.executescript(open("db/schema.sql", encoding="utf-8", errors="replace").read())
+res.execute("CREATE TABLE IF NOT EXISTS pending_purges (resident_id INTEGER PRIMARY KEY, ext_id TEXT, step INTEGER NOT NULL DEFAULT 0, requested_at_ms INTEGER NOT NULL)")
+res.execute("INSERT INTO residents(id, name, apartment, ext_id) VALUES (50, 'CLI_NAME_J', 'CLI_APT_J', 'CLI-J')")
+res.execute("INSERT INTO pending_purges VALUES (50, NULL, 0, 1)")        # unverified, resident still there
+res.execute("INSERT INTO residents(id, name, apartment, ext_id) VALUES (60, 'CLI_NAME_K', 'CLI_APT_K', 'CLI-K')")
+res.execute("INSERT INTO pending_purges VALUES (60, 'CLI-OLD', 0, 1)") # conflict: id 60 is CLI-K now
+res.execute("INSERT INTO pending_purges VALUES (70, NULL, 0, 1)")        # unverified, nobody has id 70
+res.commit()
+PY
+rcount() { python3 -c "import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute(sys.argv[2]).fetchone()[0])" "$RDB3" "$1"; }
+if "$BIN" --db "$DB" residents purge 50 --confirm-unverified --resident-db "$RDB3" --yes >/dev/null 2>&1; then
+    echo "unverified journal finished while a resident carries the id" >&2; exit 1
+fi
+[ "$(rcount "SELECT COUNT(*) FROM residents WHERE id=50")" = "1" ]
+if "$BIN" --db "$DB" residents purge 60 --ext-id CLI-OLD --confirm-unverified --resident-db "$RDB3" --yes >/dev/null 2>&1; then
+    echo "conflicting journal finished by hand" >&2; exit 1
+fi
+[ "$(rcount "SELECT COUNT(*) FROM residents WHERE id=60")" = "1" ]
+if "$BIN" --db "$DB" residents purge 70 --resident-db "$RDB3" --yes >/dev/null 2>&1; then
+    echo "unverified journal finished without --confirm-unverified" >&2; exit 1
+fi
+[ "$(rcount "SELECT COUNT(*) FROM pending_purges WHERE resident_id=70")" = "1" ]
+"$BIN" --db "$DB" residents purge 70 --confirm-unverified --resident-db "$RDB3" --yes >/dev/null
+[ "$(rcount "SELECT COUNT(*) FROM pending_purges WHERE resident_id=70")" = "0" ]
 # the purge never creates a traffic DB that is not there
 "$BIN" --db "$TMP/no_such_traffic.db" privacy audit --resident-db "$RDB" >/dev/null
 [ ! -e "$TMP/no_such_traffic.db" ]

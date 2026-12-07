@@ -17,6 +17,7 @@
 #include "retention_config.h"
 
 #include <atomic>
+#include <functional>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -57,6 +58,9 @@ struct PurgeReport {
 struct ResidentRef {
     std::int64_t id = -1; // residents.id
     std::string  ext_id;  // residents.ext_id (ElevCore / Mongo resident_id)
+    // Operator override for ONE case: a journal with no ext-id (cannot be verified) whose resident
+    // row is gone. Without it such a journal is never finished by hand either.
+    bool confirm_unverified = false;
 };
 
 struct AuditReport {
@@ -103,6 +107,10 @@ public:
     // wait for a long purge. The cancelled pass is simply repeated next hour (every batch is
     // idempotent); a resident purge (purge_resident/resume_pending) is never cancelled.
     const std::atomic<bool>* cancel = nullptr;
+
+    // Test hook: called inside the purge of a resident, after the identity check and before each
+    // batch, i.e. exactly in the window where somebody else could change the resident.
+    std::function<void()> test_before_batch;
 
     // Test hook: pretend the process died right after this purge step finished
     // (1 = residents/embeddings/match_events, 2 = cabin faces, 3 = traffic.db,
