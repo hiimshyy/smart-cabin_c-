@@ -58,3 +58,5 @@ Hot reload mỗi 1000 ms đã có sẵn (xoá danh tính track). Thêm: khi cata
 - S6 thư mục `faces/` trong repo, S14 log (đã có 14 ngày), S16 log PM2: ngoài code C++; chưa kiểm tra PM2 trên board.
 - Mã hoá dữ liệu lúc lưu, bằng chứng đồng ý (`consent_at`), DPIA: ngoài phạm vi.
 - AC-RES-1/2/3 và AC-RET-1 trên board: **chưa có bằng chứng** (board chỉ đọc, hiện không vào được).
+
+- **Journal xoá dở và resident khác dùng lại cùng id (QA vòng 5):** `resume_pending()` (worker retention gọi mỗi giờ, và `privacy purge`/`cleanup`) chỉ resume một journal `(id, ext-id)` khi resident hiện có ở `id` đó có đúng `ext-id` của journal, hoặc không còn resident nào ở `id`. Nếu `id` đã thuộc resident khác (ext-id khác) thì **không chạy bước nào** (mọi bước xoá theo id số nên sẽ xoá nhầm người đó): journal được giữ, log WARN và đếm ở `J.conflicted_journals`; người vận hành resume tay bằng đúng cặp id + ext-id. `residents.id` là AUTOINCREMENT nên tình huống này chỉ xảy ra khi bảng bị sửa tay hoặc khôi phục từ bản sao lưu.

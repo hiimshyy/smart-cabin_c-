@@ -140,6 +140,66 @@ static void test_stop_during_a_long_pass(const std::string& resident_schema) {
     fs::remove_all(root);
 }
 
+// QA round 5: the worker resumes journals by itself. A journal for (7, IDOLD) must not erase a
+// different resident that now has id 7.
+static void test_worker_does_not_resume_into_another_resident(const std::string& resident_schema) {
+    std::printf("test_worker_does_not_resume_into_another_resident\n");
+    const fs::path root = fs::temp_directory_path() / ("privacy-worker-id-" + std::to_string(getpid()));
+    fs::remove_all(root);
+    fs::create_directories(root);
+    const std::string db_path = (root / "residents.db").string();
+    sqlite3*          db      = nullptr;
+    sqlite3_open(db_path.c_str(), &db);
+    sqlite3_exec(db, read_file(resident_schema).c_str(), nullptr, nullptr, nullptr);
+    sqlite3_exec(db, "PRAGMA foreign_keys=ON;", nullptr, nullptr, nullptr);
+
+    PrivacyPaths paths;
+    paths.resident_db = db_path;
+    {   // create the journal table the way the app does
+        PrivacyPurger purger(paths, RetentionConfig{});
+        PurgeReport   report;
+        purger.resume_pending(1796644800000LL, report);
+    }
+    // Journal for (7, IDOLD) at step 0, but id 7 now belongs to IDNEW (with an embedding and an event).
+    // And a control: journal (8, IDX) whose resident row really is IDX.
+    sqlite3_exec(db,
+                 "INSERT INTO residents (id, name, apartment, active, ext_id) VALUES "
+                 "(7, 'TEST_NAME_NEW', 'APT_NEW', 1, 'IDNEW');"
+                 "INSERT INTO embeddings (resident_id, vector) VALUES (7, x'00000000');"
+                 "INSERT INTO match_events (ts, cabin_id, resident_id, action) VALUES "
+                 "('2026-12-07 10:00:00', 1, 7, 'matched');"
+                 "INSERT INTO pending_purges (resident_id, ext_id, step, requested_at_ms) VALUES "
+                 "(7, 'IDOLD', 0, 1);"
+                 "INSERT INTO residents (id, name, apartment, active, ext_id) VALUES "
+                 "(8, 'TEST_NAME_X', 'APT_X', 1, 'IDX');"
+                 "INSERT INTO embeddings (resident_id, vector) VALUES (8, x'00000000');"
+                 "INSERT INTO pending_purges (resident_id, ext_id, step, requested_at_ms) VALUES "
+                 "(8, 'IDX', 0, 1);",
+                 nullptr, nullptr, nullptr);
+
+    PrivacyPurgeWorker::Options options;
+    options.interval_ms      = 3600000;
+    options.initial_delay_ms = 0;
+    options.now_ms           = [] { return std::int64_t{1796644800000LL}; };
+    PrivacyPurgeWorker worker(paths, RetentionConfig{}, options);
+    worker.start();
+    for (int i = 0; i < 300 && worker.runs() < 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    worker.stop();
+    CHECK(worker.runs() >= 1 && worker.failures() == 0, "the worker ran and a conflicted journal is not a failure");
+    CHECK(scalar(db, "SELECT COUNT(*) FROM residents WHERE id=7 AND ext_id='IDNEW'") == 1 &&
+              scalar(db, "SELECT COUNT(*) FROM embeddings WHERE resident_id=7") == 1 &&
+              scalar(db, "SELECT COUNT(*) FROM match_events WHERE resident_id=7") == 1,
+          "QA round 5: the other resident (IDNEW) keeps its row, embedding and event");
+    CHECK(scalar(db, "SELECT COUNT(*) FROM pending_purges WHERE resident_id=7") == 1,
+          "the conflicted journal stays for an operator");
+    CHECK(scalar(db, "SELECT COUNT(*) FROM residents WHERE id=8") == 0 &&
+              scalar(db, "SELECT COUNT(*) FROM embeddings WHERE resident_id=8") == 0 &&
+              scalar(db, "SELECT COUNT(*) FROM pending_purges WHERE resident_id=8") == 0,
+          "control: a journal whose resident really is the one named is resumed and finished");
+    sqlite3_close(db);
+    fs::remove_all(root);
+}
+
 static PassengerTripRecord sample_trip(std::int64_t resident, std::int64_t suggested) {
     PassengerTripRecord t;
     t.trip_key               = "t";
@@ -216,6 +276,7 @@ int main(int argc, char** argv) {
     Logger::instance().init(quiet);
     test_worker_runs_and_stops(argv[1]);
     test_stop_during_a_long_pass(argv[1]);
+    test_worker_does_not_resume_into_another_resident(argv[1]);
     test_scrub_resident_from_trip();
     test_assembler_forgets_resident();
     std::printf("\n[test_privacy_worker] %d checks, %d failed\n", checks, failed);

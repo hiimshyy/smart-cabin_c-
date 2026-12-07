@@ -833,21 +833,55 @@ bool PrivacyPurger::resume_pending(std::int64_t now_ms, PurgeReport& report) {
     if (!res.open(paths_.resident_db, error)) return fail(report, "residents.db", error);
     if (!ensure_journal(res, error)) return fail(report, "journal", error);
 
-    std::vector<std::pair<std::int64_t, int>> pending;
+    struct Pending {
+        std::int64_t id   = 0;
+        int          step = 0;
+        std::string  ext;
+    };
+    std::vector<Pending> pending;
     {
         Stmt st;
-        if (!st.prepare(res.get(), "SELECT resident_id, step FROM pending_purges;")) {
+        if (!st.prepare(res.get(), "SELECT resident_id, step, ext_id FROM pending_purges;")) {
             return fail(report, "journal", sqlite3_errmsg(res.get()));
         }
         while (sqlite3_step(st.get()) == SQLITE_ROW) {
-            pending.emplace_back(sqlite3_column_int64(st.get(), 0), sqlite3_column_int(st.get(), 1));
+            Pending p;
+            p.id                 = sqlite3_column_int64(st.get(), 0);
+            p.step               = sqlite3_column_int(st.get(), 1);
+            const unsigned char* v = sqlite3_column_text(st.get(), 2);
+            if (v) p.ext = reinterpret_cast<const char*>(v);
+            pending.push_back(std::move(p));
         }
     }
     bool all_ok = true;
-    for (const auto& entry : pending) {
+    for (const Pending& entry : pending) {
+        // The journal names a resident by (id, ext-id). If the residents table now holds a
+        // DIFFERENT resident under that id, every step below (which is keyed by the numeric id
+        // alone) would erase that other person, so nothing is run: the journal stays for an
+        // operator, who can still resume it explicitly with the exact pair. This guard is the
+        // same one purge_resident applies to a pair that was asked for by hand, and it covers the
+        // automatic path of the retention worker (QA round 5).
+        if (!entry.ext.empty()) {
+            Stmt st;
+            if (st.prepare(res.get(), "SELECT ext_id FROM residents WHERE id=?1;")) {
+                sqlite3_bind_int64(st.get(), 1, entry.id);
+                if (sqlite3_step(st.get()) == SQLITE_ROW) {
+                    const unsigned char* v      = sqlite3_column_text(st.get(), 0);
+                    const std::string    stored = v ? reinterpret_cast<const char*>(v) : "";
+                    if (stored != entry.ext) {
+                        ++report.store("J.conflicted_journals").files;
+                        LOG_WARN("privacy",
+                                 "pending purge id=%lld step=%d NOT resumed: another resident now "
+                                 "has this id (resume by hand with the exact id + ext-id)",
+                                 (long long)entry.id, entry.step);
+                        continue;
+                    }
+                }
+            }
+        }
         LOG_WARN("privacy", "resuming interrupted resident purge id=%lld step=%d",
-                 (long long)entry.first, entry.second);
-        all_ok = run_resident_steps(paths_, cfg_, res, entry.first, entry.second, now_ms,
+                 (long long)entry.id, entry.step);
+        all_ok = run_resident_steps(paths_, cfg_, res, entry.id, entry.step, now_ms,
                                     fail_after_step, report) &&
                  all_ok;
     }

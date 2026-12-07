@@ -1081,6 +1081,17 @@ static void test_identity_mismatch_is_refused() {
         CHECK(!purger2.purge_resident(ref, NOW, report) &&
                   scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(e)) == 1,
               "a step-0 journal never deletes a different resident that carries the id");
+        // The same through resume_pending() (what the retention worker calls): a journal (e, OLD)
+        // at step 0 with a different resident under id e is NOT resumed.
+        {
+            PrivacyPurger p3(env.paths, RetentionConfig{});
+            PurgeReport   r3;
+            CHECK(p3.resume_pending(NOW, r3) && r3.ok &&
+                      scalar(env.res, "SELECT COUNT(*) FROM residents WHERE ext_id='IDE'") == 1 &&
+                      scalar(env.res, "SELECT COUNT(*) FROM pending_purges WHERE ext_id='IDE_OLD'") == 1,
+                  "QA round 5: resume_pending leaves the other resident and keeps the journal");
+        }
+
     }
 }
 
