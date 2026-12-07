@@ -56,8 +56,12 @@ riêng từ lúc khớp đủ 5 khung hình liên tiếp đến khi lệnh đư�
 khoảng **0,1 giây** (P95: ~0,23 giây).
 
 **10. Độ chính xác nhận diện là bao nhiêu?**
-`[CẦN ĐIỀN: tỉ lệ nhận nhầm / bỏ sót đo trên dữ liệu thật]`. Ngưỡng nhận diện điều chỉnh được theo
-từng cabin để cân bằng giữa nhận nhầm và bỏ sót.
+Trên tập kiểm thử đã xác nhận tại công trình (14 cư dân / 76 mẫu thử, 92 người lạ / 794 mẫu thử, DB gồm ảnh đăng ký `id_photo` kết hợp ảnh thực tế `cabin`, `margin top-2 = 0,06`), tại ngưỡng đang cấu hình cho service (`0,42`):
+- **Nhầm giữa các cư dân với nhau:** **0%** (`0/76`).
+- **Người lạ vượt ngưỡng (Stranger-FAR):** **0,25%** (`2/794` mẫu đơn lẻ).
+- **Nhận đúng cư dân (TAR):** **68,4%** (`52/76` mẫu đơn lẻ).
+
+*(Lưu ý: số liệu trên đo theo từng mẫu đơn lẻ ở quy mô 14 cư dân; khi vận hành thực tế thiết bị còn yêu cầu khớp ổn định qua 5 khung hình liên tiếp nên khả năng nhận nhầm người lạ thấp hơn nữa.)* Ngưỡng nhận diện điều chỉnh được theo từng cabin để cân bằng giữa nhận nhầm và bỏ sót.
 
 **11. Hệ thống nhận diện được tối đa bao nhiêu cư dân?**
 `[CẦN ĐIỀN: số cư dân tối đa đã kiểm chứng]`. Mỗi mẫu khuôn mặt chiếm 2 KB dữ liệu.
@@ -174,7 +178,7 @@ Với mọi người trong cabin, kể cả người chưa đăng ký:
 - **Ảnh cảnh báo chó/mèo**: mỗi lần phát hiện chó hoặc mèo, thiết bị lưu nguyên khung hình camera, nên
   ảnh có thể có hình bất kỳ ai đang ở trong cabin. Ảnh lưu trên thiết bị, phần mềm không gửi ảnh này qua
   mạng. Ảnh dùng cho gỡ lỗi nội bộ và nghiên cứu phát triển (R&D) của DAT Group, không cung cấp ra bên
-  ngoài. Phiên bản hiện tại chưa có xóa tự động (xem câu 36).
+  ngoài. Thời hạn lưu mặc định là 30 ngày, cho phép người dùng cài đặt tùy theo mục đích sử dụng (xem câu 36).
 - **Video sự kiện** (nếu bật, mặc định tắt): ghi hình tất cả người trong cabin (xem câu 27).
 
 Riêng mẫu và ảnh khuôn mặt của người chưa đăng ký, tùy cấu hình của từng công trình:
@@ -201,7 +205,7 @@ nhạy cảm theo Luật 91/2025/QH15. Phải có căn cứ xử lý hợp pháp
 trong từng hợp đồng: `[CẦN ĐIỀN]`. Trước khi vận hành, đơn vị vận hành cần:
 
 1. Niêm yết thông báo tại thang máy: mục đích thu thập, phạm vi xử lý, đầu mối liên hệ.
-2. Có căn cứ xử lý cho từng cư dân đăng ký (ví dụ văn bản đồng ý). `[CẦN ĐIỀN: mẫu văn bản đồng ý]`
+2. Có căn cứ xử lý cho từng cư dân đăng ký (ví dụ văn bản đồng ý). `[CẦN ĐIỀN: mẫu văn bản đồng ý — cần thảo luận với bộ phận pháp chế DAT Group]`
    Văn bản đồng ý về sử dụng hình ảnh mà cư dân ký khi vào ở cần nêu đủ các mục đích: chọn tầng tự
    động, thống kê lưu lượng, ảnh cảnh báo chó/mèo dùng cho gỡ lỗi nội bộ và R&D của DAT Group, video sự
    kiện (nếu bật). Thông báo niêm yết ở mục 1 cũng cần nêu các mục đích này cho khách đến tòa nhà.
@@ -231,9 +235,9 @@ Thao tác xóa cư dân hiện **chưa** xóa các dữ liệu sau:
   cư dân đã xóa.
 - Ảnh khuôn mặt theo chuyến của cư dân, khi chế độ lưu ảnh theo chuyến là "tất cả": giữ đến khi hết
   thời hạn (mặc định 30 ngày, tối đa 5 GB).
-- Ảnh cảnh báo chó/mèo và video sự kiện (nếu bật) có hình cư dân: chưa có xóa tự động.
+- Ảnh cảnh báo chó/mèo và video sự kiện (nếu bật) có hình cư dân: giữ theo thời hạn cài đặt của người dùng (mặc định 30 ngày).
 
-`[CẦN ĐIỀN: quy trình xóa bổ sung cho lịch sử chuyến đi, nhật ký nhận diện và ảnh/video khi cư dân yêu cầu xóa]`
+`[CẦN ĐIỀN: cần thảo luận với bộ phận pháp chế DAT Group để chốt chính sách và quy trình xóa bổ sung nếu có. Theo định hướng vận hành hiện tại: sau khi xóa cư dân, hệ thống không còn thu thập/sử dụng hình ảnh mới của cư dân đó; các dữ liệu/hình ảnh đã thu thập trước thời điểm xóa vẫn giữ và sử dụng bình thường theo thời hạn lưu trữ hiện hành]`
 
 **36. Dữ liệu được giữ bao lâu?**
 
@@ -245,11 +249,12 @@ Thao tác xóa cư dân hiện **chưa** xóa các dữ liệu sau:
 | Nhật ký hệ thống | 14 ngày |
 | Dữ liệu cư dân đã đăng ký | Đến khi bị xóa thủ công |
 | Nhật ký nhận diện cư dân | Phiên bản hiện tại chưa có xóa tự động; giữ đến khi xóa thủ công. `[CẦN ĐIỀN: chính sách và cách xóa định kỳ]` |
-| Ảnh cảnh báo chó/mèo (nguyên khung hình) | Phiên bản hiện tại chưa có xóa tự động. `[CẦN ĐIỀN: thời hạn lưu ảnh cảnh báo chó/mèo]` |
-| Video sự kiện (nếu bật) | Phiên bản hiện tại chưa có xóa tự động. `[CẦN ĐIỀN: thời hạn lưu video sự kiện]` |
+| Ảnh cảnh báo chó/mèo (nguyên khung hình) | 30 ngày (cài đặt được tùy theo mục đích sử dụng) |
+| Video sự kiện (nếu bật) | 30 ngày (cài đặt được tùy theo mục đích sử dụng) |
 
-Dữ liệu lưu lượng, mẫu khách vãng lai và ảnh theo chuyến hết hạn được tự động xóa mỗi giờ. Nhật ký hệ
-thống được giữ 14 ngày. Ảnh cảnh báo chó/mèo và video sự kiện chưa có xóa tự động.
+Dữ liệu lưu lượng, mẫu khách vãng lai, ảnh theo chuyến, ảnh cảnh báo chó/mèo và video sự kiện hết hạn
+được xóa theo thời hạn cấu hình (mặc định 30 ngày cho ảnh theo chuyến, ảnh cảnh báo và video sự kiện).
+Nhật ký hệ thống được giữ 14 ngày.
 
 **37. Dữ liệu được bảo vệ như thế nào?**
 - Dữ liệu nằm trên thiết bị tại tòa nhà.
@@ -295,8 +300,8 @@ thống được giữ 14 ngày. Ảnh cảnh báo chó/mèo và video sự ki�
 - Không nói nhận diện lại khách vãng lai "mặc định tắt" khi chưa xác nhận cấu hình bàn giao.
 - Không nói người không đăng ký không bao giờ bị chụp ảnh hay ghi hình: ảnh cảnh báo chó/mèo là nguyên
   khung hình camera, và video sự kiện (nếu bật) ghi hình mọi người trong cabin.
-- Không nói mọi dữ liệu đều tự động xóa khi hết hạn: ảnh cảnh báo chó/mèo, video sự kiện, nhật ký nhận
-  diện và dữ liệu cư dân chưa có xóa tự động.
+- Không nói mọi dữ liệu đều tự động xóa khi hết hạn: nhật ký nhận diện và dữ liệu cư dân đã đăng ký
+  chưa có xóa tự động.
 - Không nói xóa cư dân là xóa toàn bộ dữ liệu liên quan: lịch sử chuyến đi, nhật ký nhận diện, ảnh theo
   chuyến (chế độ "tất cả") và ảnh/video có hình cư dân vẫn còn (xem câu 35).
 - Không trình bày đếm người và dữ liệu từng hành khách như tính năng đã hoàn thiện.

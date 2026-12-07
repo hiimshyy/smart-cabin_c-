@@ -24,15 +24,15 @@ Mỗi tiến trình phần mềm phục vụ một cabin.
 
 | Hạng mục | Thông số |
 |---|---|
-| Bo mạch xử lý | Orange Pi A733 |
+| Bo mạch xử lý | Orange Pi 4 Pro (SoC Allwinner A733) |
 | Bộ tăng tốc AI | NPU tích hợp (1 lõi NPU dùng chung cho các mô hình) |
-| Hiệu năng NPU (TOPS) | `[CẦN ĐIỀN]` |
-| CPU / RAM / bộ nhớ lưu trữ | `[CẦN ĐIỀN]` |
-| Hệ điều hành | Linux trên Orange Pi `[CẦN ĐIỀN: bản phân phối và phiên bản]` |
-| Nguồn điện, công suất tiêu thụ | `[CẦN ĐIỀN]` |
-| Kích thước, vỏ, cách lắp | `[CẦN ĐIỀN]` |
+| Hiệu năng NPU (TOPS) | 3 TOPS (INT8); hỗ trợ tính toán hỗn hợp INT8 / INT16 / FP16 / BF16 |
+| CPU / RAM / bộ nhớ lưu trữ | CPU 8 nhân (2× Cortex-A76 @ 2,0 GHz + 6× Cortex-A55 @ 1,8 GHz); RAM LPDDR5 (hỗ trợ 4 / 8 / 12 / 16 GB, bản thử nghiệm 4 GB); lưu trữ M.2 M-Key NVMe, eMMC/UFS hoặc thẻ nhớ TF tối đa 128 GB (bản thử nghiệm ~60 GB) |
+| Hệ điều hành | Linux trên Orange Pi (Debian GNU/Linux 12 `bookworm`) |
+| Nguồn điện, công suất tiêu thụ | 5 V / 3 A DC qua USB Type-C (hỗ trợ PoE tùy chọn qua HAT mở rộng); `[CẦN ĐIỀN: công suất đo thực tế khi tải AI và phương án nguồn trong cabin]` |
+| Kích thước, vỏ, cách lắp | Bo mạch 89 mm × 56 mm, trọng lượng ~58 g; `[CẦN ĐIỀN: kích thước vỏ bảo vệ và cách lắp hoàn chỉnh]` |
 | Nhiệt độ / độ ẩm hoạt động | `[CẦN ĐIỀN]` |
-| Chứng nhận (CE, FCC, hợp quy...) | `[CẦN ĐIỀN]` |
+| Chứng nhận (CE, FCC, hợp quy...) | Bo mạch Orange Pi 4 Pro đạt chuẩn CE, FCC (theo công bố nhà sản xuất); `[CẦN ĐIỀN: hồ sơ hợp quy cho bộ thiết bị hoàn chỉnh]` |
 
 ### Camera
 
@@ -100,7 +100,7 @@ Chưa đo hoặc chưa xác nhận:
 
 | Chỉ số | Giá trị |
 |---|---|
-| Tỉ lệ nhận nhầm (FAR) / tỉ lệ bỏ sót (FRR) | `[CẦN ĐIỀN]` |
+| Tỉ lệ nhận nhầm (FAR) / tỉ lệ bỏ sót (FRR) | Đo trên tập đã xác nhận tại People UI (14 cư dân / 76 mẫu thử, 92 người lạ / 794 mẫu thử, DB `id_photo + cabin`, `margin top-2 = 0,06`, đánh giá từng mẫu đơn lẻ chưa tính xác nhận 5 khung hình liên tiếp): ở ngưỡng vận hành Cabin 2 (`0,42`): **TAR 68,4%** (`52/76`, FRR đơn mẫu 31,6%), **nhầm giữa các cư dân 0%** (`0/76`), **Stranger-FAR 0,25%** (`2/794`). Ở ngưỡng `0,45`: TAR 65,8%, Stranger-FAR 0,00%. *(Ghi chú: quy mô mẫu thử còn nhỏ; `[CẦN ĐIỀN: bổ sung số liệu trên tập lớn hơn nếu cần]`)* |
 | Số cư dân tối đa đã kiểm chứng | `[CẦN ĐIỀN]` |
 | Độ chính xác đếm người | `[CẦN ĐIỀN]` |
 
@@ -220,10 +220,10 @@ kiểm chứng tại công trình. Không dùng số đếm này cho cam kết v
 | Thời hạn giữ ảnh khuôn mặt theo chuyến | 30 ngày, tối đa 5 GB (cấu hình được) |
 | Dọn dữ liệu hết hạn | Tự động mỗi giờ cho dữ liệu lưu lượng, mẫu khách vãng lai và ảnh theo chuyến |
 | Bảo vệ ổ đĩa | Ngừng lưu ảnh khi còn dưới 4 096 MB trống; ngừng ghi bản ghi lưu lượng khi dưới 1 024 MB |
-| Thời hạn giữ nhật ký nhận diện cư dân | Phiên bản hiện tại chưa có xóa tự động; giữ đến khi xóa thủ công. `[CẦN ĐIỀN: chính sách và cách xóa định kỳ]` |
+| Thời hạn giữ nhật ký nhận diện cư dân | Phiên bản hiện tại chưa có xóa tự động; giữ đến khi xóa thủ công. `[CẦN ĐIỀN: chính sách và cách xóa định kỳ — cần thảo luận với bộ phận pháp chế DAT Group]` |
 | Ảnh cảnh báo chó/mèo | Bật trong chế độ vận hành. Mỗi lần cảnh báo lưu nguyên khung hình camera, nên ảnh có thể có hình bất kỳ ai đang ở trong cabin, kể cả người chưa đăng ký. Lưu trên thiết bị, quyền file 0600; phần mềm không gửi ảnh này qua mạng. Mục đích: gỡ lỗi nội bộ và nghiên cứu phát triển (R&D) của DAT Group, không cung cấp ra bên ngoài |
-| Thời hạn giữ ảnh cảnh báo chó/mèo | Phiên bản hiện tại chưa có xóa tự động. `[CẦN ĐIỀN: thời hạn lưu và cách xóa ảnh cảnh báo chó/mèo]` |
-| Thời hạn giữ video sự kiện (nếu bật) | Phiên bản hiện tại chưa có xóa tự động. `[CẦN ĐIỀN: thời hạn lưu và cách xóa video sự kiện]` |
+| Thời hạn giữ ảnh cảnh báo chó/mèo | 30 ngày mặc định (cho phép người dùng cài đặt tùy theo mục đích sử dụng) |
+| Thời hạn giữ video sự kiện (nếu bật) | 30 ngày mặc định (cho phép người dùng cài đặt tùy theo mục đích sử dụng) |
 | Mã hóa dữ liệu lưu trữ | `[CẦN ĐIỀN]` |
 | Xác thực truy cập API quản trị trên thiết bị | Chưa có trong phiên bản hiện tại; chỉ đặt thiết bị trong mạng nội bộ được kiểm soát |
 | Mã hóa kết nối API quản trị trên thiết bị | Chưa có (HTTP) trong phiên bản hiện tại |
@@ -253,7 +253,7 @@ kiểm chứng tại công trình. Không dùng số đếm này cho cam kết v
   camera không thấy hết cửa hoặc người chồng lấn.
 - API quản trị trên thiết bị chưa có xác thực và chưa mã hóa kết nối.
 - Kết nối thiết bị ↔ IoT Core chưa mã hóa và chưa xác thực.
-- Nhật ký nhận diện cư dân, ảnh cảnh báo chó/mèo và video sự kiện chưa có xóa tự động.
+- Nhật ký nhận diện cư dân chưa có xóa tự động.
 - NPU một lõi dùng chung: khi đang đăng ký khuôn mặt, tốc độ xử lý có thể chững lại trong thời gian ngắn.
 
 ---

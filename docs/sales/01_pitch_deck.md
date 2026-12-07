@@ -144,7 +144,7 @@ nhau thì số đếm có thể lệch.
 
 **Nội dung trên slide**
 
-- Phần cứng: Orange Pi A733 có NPU tích hợp.
+- Phần cứng: Orange Pi 4 Pro (Allwinner A733), CPU 8 nhân, NPU tích hợp 3 TOPS (INT8).
 - 3 mô hình AI chạy trên NPU:
   - YOLOv5s: phát hiện người (và chó/mèo);
   - SCRFD 2.5G: phát hiện khuôn mặt và 5 điểm mốc;
@@ -158,8 +158,7 @@ nhau thì số đếm có thể lệch.
 1920×1080 @ 25 FPS (có bật điều phối AI theo cửa): tốc độ toàn luồng đạt trung vị 24,5 FPS khi có người
 trong cabin (P10–P95: 23,7–25,0 FPS) và 24,8 FPS khi cabin trống; thời gian chạy từng mô hình trên NPU
 gồm YOLOv5s trung vị ~36,2 ms (P95: 64,7 ms), SCRFD ~10,7 ms (P95: 13,8 ms), MobileFaceNet P95 ~3,7 ms.
-Độ chính xác nhận diện:
-`[CẦN ĐIỀN: tỉ lệ nhận nhầm / bỏ sót đo trên bộ dữ liệu thật]`.
+Độ chính xác nhận diện (đo qua People UI trên tập đã xác nhận gồm 14 cư dân / 76 mẫu thử và 92 người lạ / 794 mẫu thử, DB `id_photo + cabin`, `margin = 0,06`, đánh giá theo từng mẫu đơn lẻ trước bước xác nhận 5 khung hình liên tiếp): tại ngưỡng đang cấu hình cho service (`0,42`), tỉ lệ nhận nhầm giữa các cư dân bằng **0%**, tỉ lệ người lạ vượt ngưỡng (**Stranger-FAR**) là **0,25%** (`2/794`), và tỉ lệ nhận đúng cư dân (**TAR**) đạt **68,4%** (`52/76`). *(Lưu ý: quy mô mẫu kiểm thử còn nhỏ; `[CẦN ĐIỀN: bổ sung số liệu trên tập dữ liệu lớn hơn nếu có]`)*
 
 ---
 
@@ -172,10 +171,10 @@ gồm YOLOv5s trung vị ~36,2 ms (P95: 64,7 ms), SCRFD ~10,7 ms (P95: 13,8 ms),
 - Nhật ký hệ thống chỉ ghi mã số, không ghi tên, căn hộ, vector hay ảnh.
 - Nhận diện lại khách vãng lai và lưu ảnh khuôn mặt khách là **tính năng tùy chọn**, bật hay tắt
   theo từng công trình; chỉ bật sau khi hoàn tất thủ tục pháp lý.
-- Dữ liệu lưu lượng, mẫu khuôn mặt khách vãng lai, ảnh khuôn mặt theo chuyến và nhật ký hệ thống
-  có thời hạn lưu cấu hình được và tự động xóa khi hết hạn.
-- Dữ liệu cư dân, nhật ký nhận diện cư dân, ảnh cảnh báo chó/mèo và video sự kiện (nếu bật) được giữ
-  đến khi xóa thủ công.
+- Dữ liệu lưu lượng, mẫu khuôn mặt khách vãng lai, ảnh khuôn mặt theo chuyến, ảnh cảnh báo chó/mèo,
+  video sự kiện (nếu bật) và nhật ký hệ thống có thời hạn lưu cấu hình được (mặc định 30 ngày cho ảnh
+  theo chuyến, ảnh cảnh báo chó/mèo và video sự kiện).
+- Dữ liệu cư dân và nhật ký nhận diện cư dân được giữ đến khi xóa thủ công.
 - Hỗ trợ đơn vị vận hành đáp ứng Luật Bảo vệ dữ liệu cá nhân số 91/2025/QH15.
 
 **Hình ảnh gợi ý:** biểu tượng khiên/ổ khóa, sơ đồ "dữ liệu ở lại tòa nhà".
@@ -281,4 +280,4 @@ dự kiến, có camera sẵn hay chưa.
   (ví dụ "anh Nam") để hiển thị đúng.
 - Nếu không có thang máy thật, phần gọi tầng chỉ trình diễn được trên màn hình.
 - Chỉ đăng ký khuôn mặt khách tham quan khi họ đồng ý, và xóa dữ liệu sau sự kiện.
-  `[CẦN ĐIỀN: mẫu phiếu đồng ý cho khách tham quan]`
+  `[CẦN ĐIỀN: mẫu phiếu đồng ý cho khách tham quan — cần thảo luận với bộ phận pháp chế DAT Group]`

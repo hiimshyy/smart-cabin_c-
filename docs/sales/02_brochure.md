@@ -55,13 +55,13 @@ Toàn bộ xử lý AI chạy ngay trên thiết bị, không gửi video lên c
 
 | Hạng mục | Thông số |
 |---|---|
-| Phần cứng xử lý | Orange Pi A733, NPU tích hợp |
+| Phần cứng xử lý | Orange Pi 4 Pro (Allwinner A733), NPU 3 TOPS (INT8), CPU 8 nhân |
 | Mô hình AI | YOLOv5s (người, chó/mèo), SCRFD 2.5G (khuôn mặt), MobileFaceNet (đặc trưng 512 chiều) |
 | Camera | Camera IP qua RTSP/HTTP |
 | Tốc độ xử lý (chế độ vận hành: phát hiện người + khuôn mặt + theo dõi) | ~24,5 FPS (trung vị trên camera IP RTSP 1920×1080 @ 25 FPS) |
 | Bộ điều khiển thang máy đã tích hợp | INVT (qua IoT Core). Hãng khác: `[CẦN ĐIỀN]` |
 | Số cư dân tối đa | `[CẦN ĐIỀN]` |
-| Độ chính xác nhận diện | `[CẦN ĐIỀN]` |
+| Độ chính xác nhận diện | Đo trên tập kiểm thử (14 cư dân / 76 mẫu, 92 người lạ / 794 mẫu, ngưỡng service `0,42`): **0%** nhầm giữa cư dân, **0,25%** người lạ vượt ngưỡng, **68,4%** nhận đúng trên từng mẫu đơn lẻ (vận hành thực tế còn lọc qua 5 khung hình liên tiếp) |
 
 Chi tiết xem tài liệu **Thông số kỹ thuật (Datasheet)**.
 
@@ -69,9 +69,9 @@ Chi tiết xem tài liệu **Thông số kỹ thuật (Datasheet)**.
 
 - Lưu đặc trưng khuôn mặt dạng vector số; nhật ký hệ thống chỉ ghi mã số, không ghi tên hay ảnh.
 - Nhận diện lại khách vãng lai và lưu ảnh khuôn mặt khách: tùy chọn, bật hay tắt theo từng công trình.
-- Dữ liệu lưu lượng, dữ liệu khách vãng lai, ảnh theo chuyến và nhật ký hệ thống: thời hạn lưu cấu hình
-  được, tự động xóa khi hết hạn. Dữ liệu cư dân, nhật ký nhận diện, ảnh cảnh báo chó/mèo và video sự
-  kiện (nếu bật): giữ đến khi xóa thủ công.
+- Dữ liệu lưu lượng, dữ liệu khách vãng lai, ảnh theo chuyến, ảnh cảnh báo chó/mèo, video sự kiện
+  (nếu bật) và nhật ký hệ thống: thời hạn lưu cấu hình được (mặc định 30 ngày cho ảnh theo chuyến,
+  ảnh cảnh báo và video sự kiện). Dữ liệu cư dân và nhật ký nhận diện: giữ đến khi xóa thủ công.
 - Ảnh cảnh báo chó/mèo là nguyên khung hình camera, lưu trên thiết bị, chỉ dùng cho gỡ lỗi nội bộ và
   R&D của DAT Group.
 - Hỗ trợ đơn vị vận hành thực hiện nghĩa vụ theo Luật Bảo vệ dữ liệu cá nhân số 91/2025/QH15.
