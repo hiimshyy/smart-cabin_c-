@@ -24,7 +24,8 @@
 #   * sqlite3 comes from the system (libsqlite3-dev); python3 is needed for test_traffic_admin.sh.
 #
 # Environment: OCV_DIR (default ~/occv), BUILD_DIR (default /tmp/scabin_unit_build),
-#              CXX (default g++), KEEP_LOGS=1 to keep the per-test logs in $BUILD_DIR/logs.
+#              CXX (default g++), COMMIT=<hash> to print the commit under test (git in WSL cannot
+#              read a worktree made by Windows git). Per-test logs: $BUILD_DIR/logs/<test>.log.
 
 set -u
 ROOT="$(pwd)"
@@ -115,6 +116,9 @@ build_run() {
     local srcs=() f
     for f in "$@"; do
         case "$f" in
+            *\?) # optional source: only when this branch has it (e.g. privacy_purge.cpp)
+                f="${f%\?}"
+                [ -f "$ROOT/$f" ] && srcs+=("$ROOT/$f") ;;
             tests/wsl_stubs/*) srcs+=("$STUBS/${f#tests/wsl_stubs/}") ;;
             *) srcs+=("$ROOT/$f") ;;
         esac
@@ -185,7 +189,7 @@ do_run() {
     build_run test_privacy_purge "$TS $RS" tests/test_privacy_purge.cpp src/privacy_purge.cpp $LOGGER
     build_run test_retention_config "config/retention.json" tests/test_retention_config.cpp src/retention_config.cpp
     build_run test_privacy_worker "$RS" tests/test_privacy_worker.cpp src/privacy_worker.cpp src/privacy_purge.cpp $TRIP $LOGGER
-    build_run test_traffic_log_writer "$TS" tests/test_traffic_log_writer.cpp src/traffic_log_writer.cpp src/privacy_purge.cpp \
+    build_run test_traffic_log_writer "$TS" tests/test_traffic_log_writer.cpp src/traffic_log_writer.cpp "src/privacy_purge.cpp?" \
         src/visitor_gallery.cpp src/traffic_db.cpp src/resident_db.cpp src/match_engine.cpp $TRIP $LOGGER $IMGSTUB
     build_run test_traffic_db "$TS $RS" tests/test_traffic_db.cpp src/traffic_db.cpp src/resident_db.cpp src/resident_enroll.cpp \
         src/match_engine.cpp $TRIP $LOGGER $IMGSTUB
@@ -207,11 +211,13 @@ do_run() {
     build_run test_door_inference "" tests/test_door_inference.cpp src/door_inference.cpp
 
     echo
-    echo "== results ($(git -c safe.directory="*" -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo no-git)) =="
+    # A worktree created by Windows git has a .git file that points to C:/..., which git inside WSL
+    # cannot follow: then pass the hash yourself (COMMIT=<hash>) or read it with git on Windows.
+    local commit="${COMMIT:-$(git -c safe.directory="*" -C "$ROOT" rev-parse --short HEAD 2>/dev/null)}"
+    echo "== results (commit: ${commit:-unknown, pass COMMIT=<hash>}) =="
     local r
     for r in "${RESULTS[@]}"; do printf '%-28s %s\n' "${r%%|*}" "${r#*|}"; done
     echo "== $FAILED failed or not built =="
-    [ "${KEEP_LOGS:-0}" = 1 ] || true
     [ "$FAILED" -eq 0 ]
 }
 
