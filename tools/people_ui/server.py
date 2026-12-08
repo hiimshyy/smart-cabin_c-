@@ -15,6 +15,7 @@ import json
 import mimetypes
 import os
 import re
+import signal
 import sys
 import threading
 from http import HTTPStatus
@@ -2087,6 +2088,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         f"visitors={meta.get('visitor_count', 0)}, clusters={meta.get('cluster_count', 0)})",
         flush=True,
     )
+    stop_once = threading.Event()
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        if stop_once.is_set():
+            return
+        stop_once.set()
+        print("\n[people-ui] received SIGTERM, stopping...", flush=True)
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:
