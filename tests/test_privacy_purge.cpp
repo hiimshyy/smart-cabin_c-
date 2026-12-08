@@ -1650,6 +1650,251 @@ static void test_unreadable_table_check_is_not_an_absent_table() {
     }
 }
 
+// ---- QA round 9: the S7 existence scan and the people_labels sweeps report their write errors ----
+//
+// Faults are real SQLite behaviour again: a trigger that RAISEs makes a statement fail; a trigger
+// that inserts a row violating a DEFERRABLE INITIALLY DEFERRED foreign key makes COMMIT itself
+// fail; a second connection holding BEGIN IMMEDIATE makes the purger's BEGIN fail with SQLITE_BUSY
+// (after its 5 s busy timeout); a dropped column makes a prepare fail; a generated column that
+// evaluates abs(min int64) makes sqlite3_step() fail on one chosen row. Every case has a control:
+// the same data after the fault is repaired must be processed and counted in full.
+
+static const char* const kFailCommitTables =
+    "CREATE TABLE fk_parent (id INTEGER PRIMARY KEY);"
+    "CREATE TABLE fk_child (p INTEGER REFERENCES fk_parent(id) DEFERRABLE INITIALLY DEFERRED);";
+
+// A retention config that reaches the S7 existence scan and runs no other passenger_trips stage.
+static RetentionConfig scan_only_config(int scan_rows = 2000) {
+    RetentionConfig cfg;
+    cfg.trip_face_image_days = 0; // no age rule: the existence scan is the only S7 step left
+    cfg.trip_embedding_days  = 0;
+    cfg.face_scan_rows       = scan_rows;
+    return cfg;
+}
+
+// A trip whose face_image file is gone (the scan must clear the reference).
+static void add_gone_trip(Env& env, const std::string& key) {
+    const std::string path = env.add_trip(key, 1, "NULL", "NULL", false, true, "unidentified");
+    fs::remove(path);
+}
+
+static std::int64_t refs_left(Env& env) {
+    return scalar(env.traf, "SELECT COUNT(*) FROM passenger_trips WHERE face_image IS NOT NULL");
+}
+
+static void test_face_scan_errors_fail_the_pass() {
+    std::printf("test_face_scan_errors_fail_the_pass\n");
+    const auto failed_scan = [](const PurgeReport& r) {
+        return !r.ok && r.error.find("face image existence scan") != std::string::npos;
+    };
+    // (a) prepare fails: the scan query cannot be compiled.
+    for (int healthy = 0; healthy <= 1; ++healthy) {
+        Env env(healthy ? "scan_prepare_ok" : "scan_prepare");
+        add_gone_trip(env, "gone1");
+        if (!healthy) exec(env.traf, "ALTER TABLE passenger_trips DROP COLUMN face_image;");
+        PrivacyPurger purger(env.paths, scan_only_config());
+        PurgeReport   report;
+        const bool    ok = purger.run_retention(NOW, report);
+        if (healthy) {
+            CHECK(ok && report.ok && report.store("S7.face_images").nulled == 1 && refs_left(env) == 0,
+                  "control: the scan clears the reference to the missing file and counts it");
+        } else {
+            CHECK(!ok && failed_scan(report),
+                  "QA round 9 (S7): a scan whose query cannot be prepared fails the pass");
+        }
+    }
+    // (b) the read dies half way: the row before the bad one was read, then sqlite3_step() fails.
+    for (int healthy = 0; healthy <= 1; ++healthy) {
+        Env env(healthy ? "scan_read_ok" : "scan_read");
+        add_gone_trip(env, "a_gone");
+        env.add_trip("boom", 1, "NULL", "NULL", false, true, "unidentified"); // its file exists
+        if (!healthy) {
+            exec(env.traf,
+                 "ALTER TABLE passenger_trips ADD COLUMN fi_store TEXT;"
+                 "UPDATE passenger_trips SET fi_store=face_image;"
+                 "ALTER TABLE passenger_trips DROP COLUMN face_image;"
+                 "ALTER TABLE passenger_trips ADD COLUMN face_image TEXT GENERATED ALWAYS AS "
+                 "(CASE WHEN trip_key='boom' THEN abs(-9223372036854775807-1) ELSE fi_store END) VIRTUAL;");
+        }
+        PrivacyPurger purger(env.paths, scan_only_config());
+        PurgeReport   report;
+        const bool    ok = purger.run_retention(NOW, report);
+        if (healthy) {
+            CHECK(ok && report.ok && report.store("S7.face_images").nulled == 1 && refs_left(env) == 1,
+                  "control: the same rows with a readable table: one reference cleared, one kept");
+        } else {
+            CHECK(!ok && failed_scan(report) && report.store("S7.face_images").nulled == 0,
+                  "QA round 9 (S7): a scan read only in part fails the pass and counts nothing");
+        }
+    }
+    // (c) an UPDATE fails inside the batch.
+    for (int healthy = 0; healthy <= 1; ++healthy) {
+        Env env(healthy ? "scan_update_ok" : "scan_update");
+        add_gone_trip(env, "gone1");
+        add_gone_trip(env, "gone2");
+        if (!healthy) {
+            exec(env.traf, "CREATE TRIGGER no_update BEFORE UPDATE ON passenger_trips BEGIN "
+                           "SELECT RAISE(ABORT, 'io error'); END;");
+        }
+        PrivacyPurger purger(env.paths, scan_only_config());
+        PurgeReport   report;
+        const bool    ok = purger.run_retention(NOW, report);
+        if (healthy) {
+            CHECK(ok && report.store("S7.face_images").nulled == 2 && refs_left(env) == 0,
+                  "control: both references are cleared and counted");
+        } else {
+            CHECK(!ok && failed_scan(report) && report.store("S7.face_images").nulled == 0 &&
+                      refs_left(env) == 2,
+                  "QA round 9 (S7): a failing UPDATE fails the pass, rolls back and counts nothing");
+        }
+    }
+    // (d) COMMIT fails (deferred foreign key): nothing is counted, nothing changed, and the scan
+    //     cursor did not move, so the next pass looks at the same rows again.
+    {
+        Env env("scan_commit");
+        add_gone_trip(env, "gone1");
+        add_gone_trip(env, "gone2");
+        exec(env.traf, kFailCommitTables);
+        exec(env.traf, "CREATE TRIGGER fail_commit AFTER UPDATE ON passenger_trips BEGIN "
+                       "INSERT INTO fk_child VALUES (12345); END;");
+        PrivacyPurger purger(env.paths, scan_only_config(/*scan_rows=*/1)); // one row per run
+        PurgeReport   report;
+        CHECK(!purger.run_retention(NOW, report) && failed_scan(report) &&
+                  report.store("S7.face_images").nulled == 0 && refs_left(env) == 2,
+              "QA round 9 (S7): a failing COMMIT fails the pass; the rolled-back row is not counted");
+        exec(env.traf, "DROP TRIGGER fail_commit;");
+        PurgeReport again;
+        CHECK(purger.run_retention(NOW + 1000, again) && again.ok &&
+                  again.store("S7.face_images").nulled == 1 &&
+                  scalar(env.traf, "SELECT COUNT(*) FROM passenger_trips WHERE trip_key='gone1' AND "
+                                   "face_image IS NULL") == 1,
+              "control: after the repair the same first row is cleared (the cursor had not moved)");
+    }
+    // (e) BEGIN fails: another connection holds the write lock (the purger waits 5 s, then fails).
+    {
+        Env env("scan_begin");
+        add_gone_trip(env, "gone1");
+        exec(env.traf, "BEGIN IMMEDIATE;");
+        PrivacyPurger purger(env.paths, scan_only_config());
+        PurgeReport   report;
+        CHECK(!purger.run_retention(NOW, report) && failed_scan(report) &&
+                  report.store("S7.face_images").nulled == 0,
+              "QA round 9 (S7): a BEGIN that cannot get the write lock fails the pass");
+        exec(env.traf, "COMMIT;");
+        PurgeReport again;
+        CHECK(purger.run_retention(NOW + 1000, again) && again.ok &&
+                  again.store("S7.face_images").nulled == 1 && refs_left(env) == 0,
+              "control: once the lock is free the reference is cleared and counted");
+    }
+}
+
+// people_labels.db with one orphan row (visitor 777 is not in traffic.db) and one that stays.
+static std::string make_sweep_people_db(Env& env, const std::string& extra_sql) {
+    exec(env.traf, "INSERT INTO visitors (id, first_seen_ms, last_seen_ms, status) VALUES (3,1,2,'active');");
+    const std::string pdb = (env.root / "people_labels.db").string();
+    sqlite3*          db  = nullptr;
+    sqlite3_open(pdb.c_str(), &db);
+    exec(db, "CREATE TABLE visitor_overrides (visitor_id INTEGER PRIMARY KEY, person_id INTEGER, "
+             "hidden INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL);"
+             "INSERT INTO visitor_overrides VALUES (3, NULL, 0, 0), (777, NULL, 0, 0);" + extra_sql);
+    sqlite3_close(db);
+    env.paths.people_labels_db = pdb;
+    return pdb;
+}
+
+static void exec_on(const std::string& path, const std::string& sql) {
+    sqlite3* db = nullptr;
+    sqlite3_open(path.c_str(), &db);
+    exec(db, sql);
+    sqlite3_close(db);
+}
+
+static std::int64_t scalar_on(const std::string& path, const std::string& sql) {
+    sqlite3* db = nullptr;
+    sqlite3_open(path.c_str(), &db);
+    const std::int64_t v = scalar(db, sql);
+    sqlite3_close(db);
+    return v;
+}
+
+static void test_people_cleanup_write_errors_are_reported() {
+    std::printf("test_people_cleanup_write_errors_are_reported\n");
+    const std::string kOrphans = "SELECT COUNT(*) FROM visitor_overrides";
+    const auto        nothing_deleted = [&](const std::string& pdb, PurgeReport& r) {
+        return !r.ok && scalar_on(pdb, kOrphans) == 2 && r.store("S15.people_labels").deleted == 0;
+    };
+    const auto repaired_and_done = [&](Env& env, const std::string& pdb, const char* label) {
+        PurgeReport again;
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        const bool done = purger.cleanup_orphans(NOW + 1000, again) && again.ok &&
+                          scalar_on(pdb, kOrphans) == 1 && again.store("S15.people_labels").deleted == 1;
+        CHECK(done, label);
+    };
+    // (a) the DELETE of an orphan row fails
+    {
+        Env env("people_delete");
+        const std::string pdb = make_sweep_people_db(env, "CREATE TRIGGER no_del BEFORE DELETE ON "
+                                                          "visitor_overrides BEGIN SELECT RAISE(ABORT, 'io error'); END;");
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        PurgeReport   report;
+        purger.cleanup_orphans(NOW, report);
+        CHECK(nothing_deleted(pdb, report),
+              "QA round 9 (S15): a failing DELETE fails the cleanup, keeps the row and counts nothing");
+        exec_on(pdb, "DROP TRIGGER no_del;");
+        repaired_and_done(env, pdb, "control: after the repair the orphan row is deleted and counted once");
+    }
+    // (b) COMMIT of the batch fails (deferred foreign key)
+    {
+        Env env("people_commit");
+        const std::string pdb = make_sweep_people_db(
+            env, std::string(kFailCommitTables) + "CREATE TRIGGER fail_commit AFTER DELETE ON "
+                                                  "visitor_overrides BEGIN INSERT INTO fk_child VALUES (12345); END;");
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        PurgeReport   report;
+        purger.cleanup_orphans(NOW, report);
+        CHECK(nothing_deleted(pdb, report),
+              "QA round 9 (S15): a failing COMMIT fails the cleanup and the rolled-back row is not counted");
+        exec_on(pdb, "DROP TRIGGER fail_commit;");
+        repaired_and_done(env, pdb, "control: after the repair the orphan row is deleted and counted once");
+    }
+    // (c) BEGIN fails: another connection holds the write lock of people_labels.db
+    {
+        Env env("people_begin");
+        const std::string pdb = make_sweep_people_db(env, "");
+        sqlite3*          holder = nullptr;
+        sqlite3_open(pdb.c_str(), &holder);
+        exec(holder, "BEGIN IMMEDIATE;");
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        PurgeReport   report;
+        purger.cleanup_orphans(NOW, report);
+        CHECK(nothing_deleted(pdb, report),
+              "QA round 9 (S15): a BEGIN that cannot get the write lock fails the cleanup");
+        exec(holder, "COMMIT;");
+        sqlite3_close(holder);
+        repaired_and_done(env, pdb, "control: once the lock is free the orphan row is deleted and counted once");
+    }
+    // (d) the delete of the empty clusters fails: it used to be ignored
+    {
+        Env env("people_clusters");
+        const std::string pdb = make_sweep_people_db(
+            env, "CREATE TABLE clusters (cluster_id INTEGER PRIMARY KEY);"
+                 "CREATE TABLE cluster_members (cluster_id INTEGER, visitor_id INTEGER);"
+                 "INSERT INTO clusters VALUES (5);" // no member: an empty cluster
+                 "CREATE TRIGGER no_cluster_del BEFORE DELETE ON clusters BEGIN "
+                 "SELECT RAISE(ABORT, 'io error'); END;");
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        PurgeReport   report;
+        purger.cleanup_orphans(NOW, report);
+        CHECK(!report.ok && scalar_on(pdb, "SELECT COUNT(*) FROM clusters") == 1,
+              "QA round 9 (S15): a failing delete of the empty clusters fails the cleanup");
+        exec_on(pdb, "DROP TRIGGER no_cluster_del;");
+        PurgeReport again;
+        CHECK(purger.cleanup_orphans(NOW + 1000, again) && again.ok &&
+                  scalar_on(pdb, "SELECT COUNT(*) FROM clusters") == 0,
+              "control: after the repair the empty cluster is deleted and the cleanup succeeds");
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: %s <traffic_schema.sql> <residents_schema.sql>\n", argv[0]);
@@ -1691,6 +1936,8 @@ int main(int argc, char** argv) {
     test_inactive_scan_read_error_cancels_the_scan();
     test_unopenable_people_labels_db_stops_cleanup();
     test_unreadable_table_check_is_not_an_absent_table();
+    test_face_scan_errors_fail_the_pass();
+    test_people_cleanup_write_errors_are_reported();
     std::printf("\n[test_privacy_purge] %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

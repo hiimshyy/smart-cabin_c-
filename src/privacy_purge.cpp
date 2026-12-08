@@ -195,6 +195,26 @@ bool run_batched(Conn& conn, const std::string& sql, const Binder& bind, int bat
     }
 }
 
+// Runs `body` in ONE write transaction: BEGIN IMMEDIATE, the body, COMMIT. Every return code is
+// checked. Any failure (BEGIN, the body, COMMIT) ends in ROLLBACK and `false` with `error` set, so
+// the caller counts what it did only when this returns true: a count never describes rows that a
+// failed COMMIT took back. `body` returns false (with `error`) to abort.
+bool in_transaction(Conn& conn, const std::function<bool(std::string&)>& body, std::string& error) {
+    if (!conn.exec("BEGIN IMMEDIATE;", error)) return false;
+    if (!body(error)) {
+        std::string ignored;
+        conn.exec("ROLLBACK;", ignored);
+        return false;
+    }
+    if (!conn.exec("COMMIT;", error)) {
+        std::string ignored; // a failed COMMIT (deferred constraint, I/O) can leave the txn open
+        conn.exec("ROLLBACK;", ignored);
+        return false;
+    }
+    ++g_tx_count;
+    return true;
+}
+
 bool scalar_int(Conn& conn, const std::string& sql, const Binder& bind, std::int64_t& out) {
     Stmt st;
     if (!st.prepare(conn.get(), sql)) return false;
@@ -1234,18 +1254,40 @@ bool PrivacyPurger::cleanup_orphans(std::int64_t now_ms, PurgeReport& report) {
                         return;
                     }
                     for (std::size_t i = 0; i < rowids.size(); i += cfg_.batch_rows) {
-                        std::string ignored;
-                        people.exec("BEGIN IMMEDIATE;", ignored);
-                        for (std::size_t j = i; j < rowids.size() && j < i + cfg_.batch_rows; ++j) {
-                            Stmt del;
-                            if (del.prepare(people.get(), std::string("DELETE FROM ") + table +
-                                                              " WHERE rowid=?1;")) {
-                                sqlite3_bind_int64(del.get(), 1, rowids[j]);
-                                sqlite3_step(del.get());
-                                ++out.deleted;
-                            }
+                        // One transaction per batch. The rows are counted only once COMMIT
+                        // succeeded; a failure of BEGIN, a DELETE or COMMIT rolls the batch back,
+                        // is reported, and ends the sweep of this table (the rows stay for the
+                        // next pass).
+                        std::int64_t batch_deleted = 0;
+                        std::string  tx_error;
+                        const bool   committed = in_transaction(
+                            people,
+                            [&](std::string& err) {
+                                for (std::size_t j = i; j < rowids.size() && j < i + cfg_.batch_rows; ++j) {
+                                    Stmt del;
+                                    if (!del.prepare(people.get(), std::string("DELETE FROM ") + table +
+                                                                       " WHERE rowid=?1;")) {
+                                        err = sqlite3_errmsg(people.get());
+                                        return false;
+                                    }
+                                    sqlite3_bind_int64(del.get(), 1, rowids[j]);
+                                    if (sqlite3_step(del.get()) != SQLITE_DONE) {
+                                        err = sqlite3_errmsg(people.get());
+                                        return false;
+                                    }
+                                    batch_deleted += sqlite3_changes(people.get());
+                                }
+                                return true;
+                            },
+                            tx_error);
+                        if (!committed) {
+                            note_failure(("a people_labels orphan sweep failed and was rolled back (" +
+                                          tx_error + "); the rows stay for the next pass")
+                                             .c_str());
+                            return;
                         }
-                        people.exec("COMMIT;", ignored);
+                        out.deleted += batch_deleted;
+                        g_tx_max_rows = std::max<std::int64_t>(g_tx_max_rows, batch_deleted);
                     }
                 };
                 const auto visitor_exists = [&](sqlite3_stmt* st) {
@@ -1305,12 +1347,16 @@ bool PrivacyPurger::cleanup_orphans(std::int64_t now_ms, PurgeReport& report) {
                 if (tables_ok && has_clusters && has_members) {
                     std::int64_t changed = 0;
                     std::string  err2;
-                    run_batched(people,
-                                "DELETE FROM clusters WHERE cluster_id IN (SELECT cluster_id FROM "
-                                "clusters WHERE cluster_id NOT IN (SELECT cluster_id FROM "
-                                "cluster_members) LIMIT " + std::to_string(cfg_.batch_rows) + ");",
-                                nullptr, cfg_.batch_rows, changed, err2);
-                    out.deleted += changed;
+                    if (!run_batched(people,
+                                     "DELETE FROM clusters WHERE cluster_id IN (SELECT cluster_id FROM "
+                                     "clusters WHERE cluster_id NOT IN (SELECT cluster_id FROM "
+                                     "cluster_members) LIMIT " + std::to_string(cfg_.batch_rows) + ");",
+                                     nullptr, cfg_.batch_rows, changed, err2)) {
+                        note_failure(("cannot delete the empty clusters of people_labels (" + err2 +
+                                      "); they stay for the next pass")
+                                         .c_str());
+                    }
+                    out.deleted += changed; // run_batched adds a batch only after its COMMIT
                 }
             }
         }
@@ -1471,37 +1517,76 @@ bool PrivacyPurger::run_retention(std::int64_t now_ms, PurgeReport& report) {
             }
             // Existence scan with a cursor: face_image points at a file that is gone.
             if (cfg_.face_scan_rows > 0) {
-                Stmt sel;
-                if (sel.prepare(traffic.get(),
-                                "SELECT rowid, trip_key, face_image FROM passenger_trips WHERE "
-                                "face_image IS NOT NULL AND rowid > ?1 ORDER BY rowid LIMIT ?2;")) {
+                // Every step of the scan is checked. A prepare error, a read that dies half way, a
+                // failed BEGIN / UPDATE / COMMIT fails the pass: the face_image column still
+                // points at a file that is gone, which is not "nothing to do". The cursor moves
+                // (and out.nulled grows) only when the whole scan and its COMMIT succeeded, so a
+                // failed pass is retried from the same rows.
+                std::vector<std::string> missing;
+                std::int64_t             next_cursor = face_cursor_;
+                int                      seen        = 0;
+                {
+                    Stmt sel;
+                    if (!sel.prepare(traffic.get(),
+                                     "SELECT rowid, trip_key, face_image FROM passenger_trips WHERE "
+                                     "face_image IS NOT NULL AND rowid > ?1 ORDER BY rowid LIMIT ?2;")) {
+                        return fail(report, "face image existence scan",
+                                    std::string("cannot read passenger_trips (") +
+                                        sqlite3_errmsg(traffic.get()) + ")");
+                    }
                     sqlite3_bind_int64(sel.get(), 1, face_cursor_);
                     sqlite3_bind_int(sel.get(), 2, cfg_.face_scan_rows);
-                    std::vector<std::string> missing;
-                    int                      seen = 0;
-                    while (sqlite3_step(sel.get()) == SQLITE_ROW) {
+                    int rc = SQLITE_DONE;
+                    while ((rc = sqlite3_step(sel.get())) == SQLITE_ROW) {
                         ++seen;
-                        face_cursor_ = sqlite3_column_int64(sel.get(), 0);
+                        next_cursor = sqlite3_column_int64(sel.get(), 0);
                         const unsigned char* k = sqlite3_column_text(sel.get(), 1);
                         const unsigned char* p = sqlite3_column_text(sel.get(), 2);
                         if (k && p && !file_exists(reinterpret_cast<const char*>(p))) {
                             missing.emplace_back(reinterpret_cast<const char*>(k));
                         }
                     }
-                    if (seen < cfg_.face_scan_rows) face_cursor_ = 0; // wrap around next run
-                    if (!missing.empty()) {
-                        traffic.exec("BEGIN IMMEDIATE;", error);
-                        for (const std::string& key : missing) {
-                            Stmt upd;
-                            if (upd.prepare(traffic.get(), "UPDATE passenger_trips SET face_image=NULL WHERE trip_key=?1;")) {
-                                sqlite3_bind_text(upd.get(), 1, key.c_str(), -1, SQLITE_TRANSIENT);
-                                sqlite3_step(upd.get());
-                                ++out.nulled;
-                            }
-                        }
-                        traffic.exec("COMMIT;", error);
+                    if (rc != SQLITE_DONE) {
+                        return fail(report, "face image existence scan",
+                                    std::string("passenger_trips could not be read completely (") +
+                                        sqlite3_errmsg(traffic.get()) + ")");
                     }
                 }
+                // At most `batch` rows per write transaction, like every other purge step.
+                for (std::size_t from = 0; from < missing.size(); from += static_cast<std::size_t>(batch)) {
+                    const std::size_t to = std::min(missing.size(), from + static_cast<std::size_t>(batch));
+                    std::int64_t      cleared = 0;
+                    std::string       tx_error;
+                    if (!in_transaction(
+                            traffic,
+                            [&](std::string& err) {
+                                for (std::size_t m = from; m < to; ++m) {
+                                    const std::string& key = missing[m];
+                                    Stmt upd;
+                                    if (!upd.prepare(traffic.get(),
+                                                     "UPDATE passenger_trips SET face_image=NULL WHERE "
+                                                     "trip_key=?1;")) {
+                                        err = sqlite3_errmsg(traffic.get());
+                                        return false;
+                                    }
+                                    sqlite3_bind_text(upd.get(), 1, key.c_str(), -1, SQLITE_TRANSIENT);
+                                    if (sqlite3_step(upd.get()) != SQLITE_DONE) {
+                                        err = sqlite3_errmsg(traffic.get());
+                                        return false;
+                                    }
+                                    cleared += sqlite3_changes(traffic.get());
+                                }
+                                return true;
+                            },
+                            tx_error)) {
+                        return fail(report, "face image existence scan",
+                                    "could not clear the references to missing files (" + tx_error +
+                                        "); that batch was rolled back");
+                    }
+                    g_tx_max_rows = std::max<std::int64_t>(g_tx_max_rows, cleared);
+                    out.nulled += cleared; // after this batch's COMMIT succeeded
+                }
+                face_cursor_ = seen < cfg_.face_scan_rows ? 0 : next_cursor; // 0: wrap around next run
             }
             out.ms += timer.ms();
         }
