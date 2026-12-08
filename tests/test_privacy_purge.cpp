@@ -1895,6 +1895,368 @@ static void test_people_cleanup_write_errors_are_reported() {
     }
 }
 
+// ---- QA round 10: one pass over every SQLite call and file operation ---------------------------
+//
+// Faults that are not "always", with real SQLite only:
+//   * once_fail(x): a SQL function (registered on every new connection through an auto extension)
+//     that raises an error the first time it runs while g_once_fail_armed > 0 and returns x
+//     afterwards: a read that dies once and works on the retry.
+//   * SQLITE_LIMIT_LENGTH lowered on new connections while g_limit_length > 0: sqlite3_bind_text of
+//     a longer string returns SQLITE_TOOBIG, a bind that fails without any SQL error.
+//   * directories without permission (skipped when running as root).
+
+static std::atomic<int> g_once_fail_armed{0};
+static int              g_limit_length = 0;
+
+static void once_fail_fn(sqlite3_context* ctx, int, sqlite3_value** argv) {
+    if (g_once_fail_armed.load() > 0) {
+        --g_once_fail_armed;
+        sqlite3_result_error(ctx, "injected read error", -1);
+        return;
+    }
+    sqlite3_result_value(ctx, argv[0]);
+}
+
+static int fault_auto_extension(sqlite3* db, char**, const sqlite3_api_routines*) {
+    sqlite3_create_function(db, "once_fail", 1, SQLITE_UTF8, nullptr, once_fail_fn, nullptr, nullptr);
+    if (g_limit_length > 0) sqlite3_limit(db, SQLITE_LIMIT_LENGTH, g_limit_length);
+    return SQLITE_OK;
+}
+
+// passenger_trips becomes a view over pt_base whose face_image of the trip 'boom' fails once when
+// once_fail is armed. UPDATEs are forwarded to pt_base, so a purge that goes on can finish.
+static void install_flaky_trips(sqlite3* traf) {
+    exec(traf,
+         "ALTER TABLE passenger_trips RENAME TO pt_base;"
+         "CREATE VIEW passenger_trips AS SELECT trip_key, cabin_id, entered_at_ms, exited_at_ms, "
+         "floor_in, floor_out, identity_kind, resident_id, visitor_id, identity_sim, "
+         "suggested_resident_id, suggested_resident_sim, called_floor, call_state, "
+         "call_register_confirmed, car_calls_mask, rides, boarded_stop_key, alighted_stop_key, "
+         "hall_call_key, car_call_key, confidence, flags, "
+         "CASE WHEN trip_key='boom' THEN once_fail(face_image) ELSE face_image END AS face_image, "
+         "face_det_score, face_sharpness, face_px, face_quality, face_embedding FROM pt_base;"
+         "CREATE TRIGGER pt_upd INSTEAD OF UPDATE ON passenger_trips BEGIN UPDATE pt_base SET "
+         "identity_kind=NEW.identity_kind, resident_id=NEW.resident_id, identity_sim=NEW.identity_sim, "
+         "suggested_resident_id=NEW.suggested_resident_id, "
+         "suggested_resident_sim=NEW.suggested_resident_sim, face_image=NEW.face_image, "
+         "face_embedding=NEW.face_embedding WHERE trip_key=OLD.trip_key; END;");
+}
+
+// A retention config whose only traffic.db step is the S7 age rule.
+static RetentionConfig face_age_only_config() {
+    RetentionConfig cfg;
+    cfg.trip_embedding_days = 0;
+    cfg.face_scan_rows      = 0;
+    return cfg;
+}
+
+// 1. remove_face_images(): a list read only in part, and a failing COMMIT.
+static void test_remove_face_images_fails_closed() {
+    std::printf("test_remove_face_images_fails_closed\n");
+    const auto refs = [](Env& env, const char* table) {
+        return scalar(env.traf, std::string("SELECT COUNT(*) FROM ") + table + " WHERE face_image IS NOT NULL");
+    };
+    const auto files_left = [](const std::string& a, const std::string& b) {
+        return static_cast<int>(fs::exists(a)) + static_cast<int>(fs::exists(b));
+    };
+    // (a) resident purge: the read of the face image rows dies once.
+    {
+        Env env("faces_partial_resident");
+        const std::int64_t rid = env.add_resident("IDR", "TEST_NAME_R");
+        const std::string  a   = env.add_trip("a_ok", 1, std::to_string(rid), "NULL", false, true);
+        const std::string  b   = env.add_trip("boom", 1, std::to_string(rid), "NULL", false, true);
+        install_flaky_trips(env.traf);
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        ResidentRef   ref;
+        ref.id     = rid;
+        ref.ext_id = "IDR";
+        g_once_fail_armed = 1;
+        PurgeReport report;
+        CHECK(!purger.purge_resident(ref, NOW, report) && !report.ok &&
+                  report.error.find("completely") != std::string::npos,
+              "QA round 10 (1): a face image list read only in part fails the resident purge");
+        g_once_fail_armed = 0;
+        CHECK(files_left(a, b) == 2 && refs(env, "pt_base") == 2 &&
+                  scalar(env.res, "SELECT step FROM pending_purges WHERE resident_id=" + std::to_string(rid)) == 2,
+              "QA round 10 (1): no file was removed or cleared and the journal waits at step 2");
+        PurgeReport retry;
+        CHECK(purger.resume_pending(NOW, retry) && retry.ok && files_left(a, b) == 0 &&
+                  refs(env, "pt_base") == 0 && scalar(env.res, "SELECT COUNT(*) FROM pending_purges") == 0,
+              "control: the retry removes both files, clears both references and closes the journal");
+    }
+    // (b) aging: the same fault in the retention pass
+    {
+        Env env("faces_partial_aging");
+        const std::string a = env.add_trip("a_ok", 100, "NULL", "NULL", false, true, "unidentified");
+        const std::string b = env.add_trip("boom", 100, "NULL", "NULL", false, true, "unidentified");
+        install_flaky_trips(env.traf);
+        PrivacyPurger purger(env.paths, face_age_only_config());
+        g_once_fail_armed = 1;
+        PurgeReport report;
+        CHECK(!purger.run_retention(NOW, report) && !report.ok &&
+                  report.error.find("face image purge") != std::string::npos,
+              "QA round 10 (1): a face image list read only in part fails the aging pass");
+        g_once_fail_armed = 0;
+        CHECK(files_left(a, b) == 2 && refs(env, "pt_base") == 2 && report.store("S7.face_images").nulled == 0,
+              "QA round 10 (1): the aging pass removed and cleared nothing");
+        PurgeReport retry;
+        // (nulled is not asserted here: sqlite3_changes() does not count the rows an INSTEAD OF
+        // trigger of the stand-in view updates; the aging COMMIT case below uses a real table)
+        CHECK(purger.run_retention(NOW + 1000, retry) && retry.ok && files_left(a, b) == 0 &&
+                  refs(env, "pt_base") == 0,
+              "control: the retry removes both files and clears both references");
+    }
+    // (c) resident purge: COMMIT of the face image batch fails (deferred foreign key)
+    {
+        Env env("faces_commit_resident");
+        const std::int64_t rid = env.add_resident("IDR", "TEST_NAME_R");
+        const std::string  a   = env.add_trip("t1", 1, std::to_string(rid), "NULL", false, true);
+        exec(env.traf, kFailCommitTables);
+        exec(env.traf, "CREATE TRIGGER fail_commit AFTER UPDATE ON passenger_trips BEGIN "
+                       "INSERT INTO fk_child VALUES (12345); END;");
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        ResidentRef   ref;
+        ref.id     = rid;
+        ref.ext_id = "IDR";
+        PurgeReport report;
+        CHECK(!purger.purge_resident(ref, NOW, report) && !report.ok &&
+                  report.store("S7.face_images").nulled == 0 && refs(env, "passenger_trips") == 1,
+              "QA round 10 (1): a failing COMMIT fails the resident purge; nulled counts only committed rows");
+        CHECK(scalar(env.res, "SELECT COUNT(*) FROM pending_purges WHERE resident_id=" + std::to_string(rid)) == 1,
+              "and the journal stays");
+        exec(env.traf, "DROP TRIGGER fail_commit;");
+        PurgeReport retry;
+        CHECK(purger.resume_pending(NOW, retry) && retry.ok && refs(env, "passenger_trips") == 0 &&
+                  !fs::exists(a),
+              "control: after the repair the retry finishes the purge (the missing file is not an error)");
+    }
+    // (d) aging: COMMIT fails
+    {
+        Env env("faces_commit_aging");
+        env.add_trip("t1", 100, "NULL", "NULL", false, true, "unidentified");
+        exec(env.traf, kFailCommitTables);
+        exec(env.traf, "CREATE TRIGGER fail_commit AFTER UPDATE ON passenger_trips BEGIN "
+                       "INSERT INTO fk_child VALUES (12345); END;");
+        PrivacyPurger purger(env.paths, face_age_only_config());
+        PurgeReport   report;
+        CHECK(!purger.run_retention(NOW, report) && !report.ok &&
+                  report.store("S7.face_images").nulled == 0 && refs(env, "passenger_trips") == 1,
+              "QA round 10 (1): a failing COMMIT fails the aging pass and nothing uncommitted is counted");
+        exec(env.traf, "DROP TRIGGER fail_commit;");
+        PurgeReport retry;
+        CHECK(purger.run_retention(NOW + 1000, retry) && retry.ok && refs(env, "passenger_trips") == 0 &&
+                  retry.store("S7.face_images").nulled == 1,
+              "control: after the repair the reference is cleared and counted");
+    }
+}
+
+// 2. D3 stale-resident report.
+static void test_stale_report_errors_fail_the_pass() {
+    std::printf("test_stale_report_errors_fail_the_pass\n");
+    const std::string kStale = format_sqlite_utc(NOW - 500 * DAY_MS);
+    const auto        failed_report = [](const PurgeReport& r) {
+        return !r.ok && r.error.find("stale resident report") != std::string::npos;
+    };
+    // (a) the query cannot be prepared; the report written earlier is not clobbered
+    {
+        Env env("stale_prepare");
+        env.add_resident("IDS", "TEST_NAME_S", 1, "", kStale);
+        std::ofstream(env.paths.stale_report_path) << "7\n"; // the last good report
+        exec(env.res, "ALTER TABLE residents DROP COLUMN last_seen_at;");
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        PurgeReport   report;
+        CHECK(!purger.run_retention(NOW, report) && failed_report(report) &&
+                  read_file(env.paths.stale_report_path) == "7\n",
+              "QA round 10 (2): a stale-resident query that cannot be prepared fails the pass and keeps the old report");
+    }
+    // (b) the read dies half way: no partial report replaces the old one
+    for (int healthy = 0; healthy <= 1; ++healthy) {
+        Env env(healthy ? "stale_read_ok" : "stale_read");
+        const std::int64_t first = env.add_resident("IDS", "TEST_NAME_S", 1, "", kStale);
+        env.add_resident("BOOM", "TEST_NAME_B", 1, "", kStale);
+        std::ofstream(env.paths.stale_report_path) << "7\n";
+        if (!healthy) {
+            exec(env.res, "ALTER TABLE residents RENAME COLUMN last_seen_at TO ls_store;"
+                          "ALTER TABLE residents ADD COLUMN last_seen_at TEXT GENERATED ALWAYS AS "
+                          "(CASE WHEN ext_id='BOOM' THEN abs(-9223372036854775807-1) ELSE ls_store END) VIRTUAL;");
+        }
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        PurgeReport   report;
+        const bool    ok = purger.run_retention(NOW, report);
+        if (healthy) {
+            CHECK(ok && report.ok && read_file(env.paths.stale_report_path) == std::to_string(first) + "\n" +
+                                          std::to_string(first + 1) + "\n",
+                  "control: with a readable table both stale ids are reported");
+        } else {
+            CHECK(!ok && failed_report(report) && read_file(env.paths.stale_report_path) == "7\n",
+                  "QA round 10 (2): a stale-resident read that stops half way fails the pass; the report is not replaced");
+        }
+    }
+    // (c) the report cannot be written (directory missing) and (d) cannot be moved into place
+    for (int kind = 0; kind <= 1; ++kind) {
+        Env env(kind == 0 ? "stale_write" : "stale_rename");
+        env.add_resident("IDS", "TEST_NAME_S", 1, "", kStale);
+        if (kind == 0) {
+            env.paths.stale_report_path = (env.root / "no_such_dir" / "stale.txt").string();
+        } else {
+            fs::create_directories(env.paths.stale_report_path); // a directory where the file belongs
+        }
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        PurgeReport   report;
+        CHECK(!purger.run_retention(NOW, report) && failed_report(report),
+              kind == 0 ? "QA round 10 (2): a report that cannot be written fails the pass"
+                        : "QA round 10 (2): a report that cannot be moved into place fails the pass");
+        CHECK(!fs::exists(env.paths.stale_report_path + ".tmp"), "and no temporary file is left behind");
+    }
+}
+
+// 3. Unknown is not absent: a path that cannot be examined fails the step, it is not "nothing there".
+static void test_unexaminable_paths_fail_closed() {
+    std::printf("test_unexaminable_paths_fail_closed\n");
+    if (running_as_root()) {
+        std::printf("  (skipped: running as root, permissions cannot be used to force a failure)\n");
+        return;
+    }
+    // (a) traffic.db sits behind a directory that cannot be searched
+    {
+        Env env("unknown_traffic_db");
+        const std::int64_t rid = env.add_resident("IDR", "TEST_NAME_R");
+        const fs::path     locked = env.root / "locked";
+        fs::create_directories(locked);
+        env.paths.traffic_db = (locked / "traffic.db").string();
+        const fs::path orphan = fs::path(env.paths.cabin_faces_dir) / "4242";
+        fs::create_directories(orphan);
+        ::chmod(locked.c_str(), 0000);
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        ResidentRef   ref;
+        ref.id     = rid;
+        ref.ext_id = "IDR";
+        PurgeReport report;
+        CHECK(!purger.purge_resident(ref, NOW, report) && !report.ok &&
+                  scalar(env.res, "SELECT step FROM pending_purges WHERE resident_id=" + std::to_string(rid)) == 2,
+              "QA round 10 (3): a traffic.db whose existence cannot be told fails the purge before step 3 is journaled");
+        PurgeReport cleanup;
+        CHECK(!purger.cleanup_orphans(NOW, cleanup) && fs::exists(orphan),
+              "QA round 10 (3): and the orphan cleanup fails and cleans nothing");
+        AuditReport audit;
+        std::string error;
+        CHECK(!purger.audit(rid, NOW, audit, error) && !error.empty(),
+              "QA round 10 (3): and the audit fails instead of reporting zeros");
+        ::chmod(locked.c_str(), 0755);
+        PurgeReport retry;
+        CHECK(purger.resume_pending(NOW, retry) && retry.ok, "control: once it can be told, the retry finishes");
+    }
+    // (b) the cabin portrait directory cannot be searched: not "no portraits"
+    {
+        Env env("unknown_portraits");
+        const std::int64_t rid = env.add_resident("IDR", "TEST_NAME_R");
+        const fs::path     dir = fs::path(env.paths.cabin_faces_dir) / std::to_string(rid);
+        fs::create_directories(dir);
+        touch_old(dir / "emb_1.png", 1);
+        ::chmod(env.paths.cabin_faces_dir.c_str(), 0000);
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        ResidentRef   ref;
+        ref.id     = rid;
+        ref.ext_id = "IDR";
+        PurgeReport report;
+        CHECK(!purger.purge_resident(ref, NOW, report) && !report.ok &&
+                  report.error.find("cabin faces purge") != std::string::npos,
+              "QA round 10 (3): a portrait directory that cannot be examined fails the purge");
+        PurgeReport cleanup;
+        CHECK(!purger.cleanup_orphans(NOW, cleanup), "and so does the orphan cleanup");
+        ::chmod(env.paths.cabin_faces_dir.c_str(), 0755);
+        CHECK(fs::exists(dir / "emb_1.png"), "the portrait is still there");
+        PurgeReport retry;
+        CHECK(purger.resume_pending(NOW, retry) && retry.ok && !fs::exists(dir),
+              "control: the retry removes the portrait directory");
+    }
+    // (c) the S7 scan: a face_image path that cannot be examined keeps its reference
+    {
+        Env env("unknown_face_path");
+        const fs::path locked = env.root / "locked";
+        fs::create_directories(locked);
+        touch_old(locked / "x.png", 1);
+        env.add_trip("t1", 1, "NULL", "NULL", false, false, "unidentified");
+        exec(env.traf, "UPDATE passenger_trips SET face_image='" + (locked / "x.png").string() + "' WHERE trip_key='t1';");
+        ::chmod(locked.c_str(), 0000);
+        PrivacyPurger purger(env.paths, scan_only_config());
+        PurgeReport   report;
+        CHECK(!purger.run_retention(NOW, report) && !report.ok &&
+                  report.error.find("face image existence scan") != std::string::npos &&
+                  refs_left(env) == 1,
+              "QA round 10 (3): a path that cannot be examined is not 'missing': the reference is kept and the pass fails");
+        ::chmod(locked.c_str(), 0755);
+        PurgeReport again;
+        CHECK(purger.run_retention(NOW + 1000, again) && again.ok && refs_left(env) == 1 &&
+                  fs::exists(locked / "x.png"),
+              "control: once it can be examined the file exists, so the reference stays and the pass succeeds");
+    }
+    // (d) file retention (S12): a directory that cannot be listed is reported, not skipped
+    {
+        Env env("unknown_record_dir");
+        const fs::path sub = fs::path(env.paths.record_dir) / "sub";
+        fs::create_directories(sub);
+        touch_old(sub / "old.avi", 30);
+        ::chmod(sub.c_str(), 0000);
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        PurgeReport   report;
+        CHECK(!purger.run_retention(NOW, report) && !report.ok,
+              "QA round 10 (3): a recordings sub-directory that cannot be listed fails the pass");
+        AuditReport audit;
+        std::string error;
+        CHECK(!purger.audit(0, NOW, audit, error) && error.find("S12") != std::string::npos,
+              "QA round 10 (3): and the audit cannot count the overdue videos, so it says so");
+        ::chmod(sub.c_str(), 0755);
+        PurgeReport again;
+        CHECK(purger.run_retention(NOW + 1000, again) && again.ok && !fs::exists(sub / "old.avi"),
+              "control: once it can be listed the overdue video is removed");
+    }
+    // (e) orphan cleanup / audit: a resident's portrait directory that cannot be listed
+    {
+        Env env("unknown_listing");
+        const std::int64_t rid = env.add_resident("IDR", "TEST_NAME_R");
+        const fs::path     dir = fs::path(env.paths.cabin_faces_dir) / std::to_string(rid);
+        fs::create_directories(dir);
+        touch_old(dir / "emb_1.png", 1);
+        ::chmod(dir.c_str(), 0000);
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        PurgeReport   cleanup2;
+        CHECK(!purger.cleanup_orphans(NOW, cleanup2) && !cleanup2.ok,
+              "QA round 10 (3): a resident's portrait directory that cannot be listed fails the cleanup");
+        AuditReport audit;
+        std::string error;
+        CHECK(!purger.audit(rid, NOW, audit, error) && error.find("S4.cabin_faces") != std::string::npos,
+              "QA round 10 (3): and the audit cannot count its files, so it says so");
+        ::chmod(dir.c_str(), 0755);
+        PurgeReport again;
+        CHECK(purger.cleanup_orphans(NOW + 1000, again) && again.ok,
+              "control: once it can be listed the cleanup succeeds");
+    }
+}
+
+// 4. A bind that fails (SQLITE_TOOBIG) is an error, never an empty answer.
+static void test_failed_bind_is_an_error() {
+    std::printf("test_failed_bind_is_an_error\n");
+    Env env("bind_error");
+    PrivacyPurger purger(env.paths, RetentionConfig{});
+    {
+        PurgeReport r; // create the journal table before the limit is lowered
+        purger.resume_pending(NOW, r);
+    }
+    const std::string long_ext(6000, 'A'); // longer than any schema statement and than the limit
+    ResidentRef       ref;
+    ref.ext_id = long_ext;
+    g_limit_length = 5000; // above every schema row (they must still load), below the ext-id
+    PurgeReport report;
+    const bool  ok = purger.purge_resident(ref, NOW, report);
+    g_limit_length = 0;
+    CHECK(!ok && !report.ok,
+          "QA round 10 (bind): a lookup whose parameter could not be bound fails, it is not 'nothing to delete'");
+    PurgeReport control;
+    CHECK(purger.purge_resident(ref, NOW, control) && control.ok,
+          "control: with the limit lifted the same request is a real 'nothing to delete'");
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: %s <traffic_schema.sql> <residents_schema.sql>\n", argv[0]);
@@ -1902,6 +2264,7 @@ int main(int argc, char** argv) {
     }
     g_traffic_schema  = argv[1];
     g_resident_schema = argv[2];
+    sqlite3_auto_extension(reinterpret_cast<void (*)(void)>(fault_auto_extension)); // QA round 10 faults
     LogConfig quiet;
     quiet.level     = LogLevel::OFF;
     quiet.to_stderr = false;
@@ -1938,6 +2301,10 @@ int main(int argc, char** argv) {
     test_unreadable_table_check_is_not_an_absent_table();
     test_face_scan_errors_fail_the_pass();
     test_people_cleanup_write_errors_are_reported();
+    test_remove_face_images_fails_closed();
+    test_stale_report_errors_fail_the_pass();
+    test_unexaminable_paths_fail_closed();
+    test_failed_bind_is_an_error();
     std::printf("\n[test_privacy_purge] %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }
