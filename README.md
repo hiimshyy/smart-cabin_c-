@@ -213,6 +213,7 @@ Khi bật Socket.IO (`FACE_CABIN_SOCKETIO=1` và `FACE_IOT_WS='ws://127.0.0.1:30
   ./traffic_admin --db db/traffic.db visitors promote 42 --resident-id 7 --resident-db db/residents.db
   ```
 - **Lưu ý pháp lý (Luật Bảo vệ dữ liệu cá nhân số 91/2025/QH15)**: ảnh mặt và embedding của người chưa đăng ký là dữ liệu sinh trắc học. Trước khi bật `FACE_TRAFFIC_VISITOR_REID=1` hoặc `FACE_TRAFFIC_SAVE_FACES=visitors|all` trên hệ thống vận hành, đơn vị quản lý cần hoàn tất thông báo tại thang máy, xác lập căn cứ pháp lý, kiểm soát quyền truy cập file (`0600`) và tuân thủ thời hạn lưu giữ (`--visitor-retention-days 90`, `--face-retention-days 30`).
+- **Xoá cư dân & journal xoá dở** (spec `.kiro/specs/face-data-retention`): xoá cư dân chạy bằng `traffic_admin residents purge` và được ghi journal (bảng `pending_purges` trong `db/residents.db`) để chạy tiếp khi bị gián đoạn. Journal chỉ tự chạy tiếp khi xác minh được danh tính. Journal **xung đột danh tính** (id nay thuộc cư dân khác) được giữ nguyên, không công cụ nào hoàn tất và **không được xoá bằng SQL**: nó chờ quy trình xử lý có sao lưu và ghi vết (đề xuất, chưa xây, chờ anh Sỹ duyệt). Journal không có ext-id chỉ hoàn tất khi người vận hành chủ động truyền `--confirm-unverified` và không còn cư dân nào mang id đó. Mọi lỗi đọc SQLite trong lượt xoá/quét đều làm dừng cả lượt và báo lỗi, không xoá thêm gì.
 
 ---
 

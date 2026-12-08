@@ -75,16 +75,31 @@ public:
         }
         return true;
     }
-    bool table_exists(const char* name) const {
+    // "Is there a table called `name`?" has THREE answers: yes, no, and "SQLite could not say" (a
+    // damaged or unreadable file, a lock that never cleared). The third one is a failure, never
+    // "no": the callers skip a table only when it is really absent, and report an error otherwise.
+    // Returns false when the question could not be answered (`error` says why); `present` is only
+    // meaningful when it returns true.
+    bool has_table(const char* name, bool& present, std::string& error) const {
+        present = false;
         sqlite3_stmt* st = nullptr;
-        bool          found = false;
         if (sqlite3_prepare_v2(db_, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?;",
-                               -1, &st, nullptr) == SQLITE_OK) {
-            sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
-            found = sqlite3_step(st) == SQLITE_ROW;
+                               -1, &st, nullptr) != SQLITE_OK) {
+            error = std::string("cannot check for table ") + name + ": " + sqlite3_errmsg(db_);
+            if (st) sqlite3_finalize(st);
+            return false;
         }
-        if (st) sqlite3_finalize(st);
-        return found;
+        sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+        const int rc = sqlite3_step(st);
+        if (rc == SQLITE_ROW) {
+            present = true;
+        } else if (rc != SQLITE_DONE) {
+            error = std::string("cannot check for table ") + name + ": " + sqlite3_errmsg(db_);
+            sqlite3_finalize(st);
+            return false;
+        }
+        sqlite3_finalize(st);
+        return true;
     }
 
 private:
@@ -494,7 +509,15 @@ bool deidentify_traffic(Conn& traffic, const std::string& traffic_faces_dir,
 bool purge_people_for_resident(Conn& people, std::int64_t resident_id, int batch,
                                StoreResult& out, std::string& error) {
     std::int64_t changed = 0;
-    if (people.table_exists("people")) {
+    // A table that is really absent is skipped; one that cannot be checked is an error, so the
+    // step is not journaled as done and the purge is retried (it never reports "clean" for a
+    // people_labels.db it could not read).
+    bool has_people = false, has_dismissed = false;
+    if (!people.has_table("people", has_people, error) ||
+        !people.has_table("dismissed_resident_matches", has_dismissed, error)) {
+        return false;
+    }
+    if (has_people) {
         if (!run_batched(people,
                          "DELETE FROM people WHERE id IN (SELECT id FROM people WHERE "
                          "linked_resident_id=?1 LIMIT " + std::to_string(batch) + ");",
@@ -502,7 +525,7 @@ bool purge_people_for_resident(Conn& people, std::int64_t resident_id, int batch
             return false;
         }
     }
-    if (people.table_exists("dismissed_resident_matches")) {
+    if (has_dismissed) {
         if (!run_batched(people,
                          "DELETE FROM dismissed_resident_matches WHERE rowid IN (SELECT rowid FROM "
                          "dismissed_resident_matches WHERE resident_id=?1 LIMIT " +
@@ -592,8 +615,10 @@ namespace {
 //              alone cannot say whose purge it was, so nothing resumes it automatically
 //   Conflict   the id now belongs to a resident with a DIFFERENT ext-id than the journal
 //   Error      the question could not be answered (SQLite error): treated like Conflict
-// Every automatic path (resume, inactive scan) acts only on None/Verified; an operator resumes the
-// others by hand with the exact id + ext-id.
+// Every automatic path (resume, inactive scan) acts only on None/Verified. A Conflict journal is
+// never finished by this tool and is not to be deleted by hand with SQL either: it waits for a
+// procedure with a backup and an audit trail (proposed to the owner, not built yet). Unverified is
+// finished only with the explicit confirmation described in purge_resident(). Error stops the pass.
 enum class JournalState { None, Verified, Unverified, Conflict, Error };
 
 JournalState journal_state(Conn& res, std::int64_t id, std::string* journal_ext = nullptr) {
@@ -995,13 +1020,22 @@ bool PrivacyPurger::resume_pending(std::int64_t now_ms, PurgeReport& report) {
         if (!st.prepare(res.get(), "SELECT resident_id, step, ext_id FROM pending_purges;")) {
             return fail(report, "journal", sqlite3_errmsg(res.get()));
         }
-        while (sqlite3_step(st.get()) == SQLITE_ROW) {
+        int rc = SQLITE_DONE;
+        while ((rc = sqlite3_step(st.get())) == SQLITE_ROW) {
             Pending p;
             p.id                 = sqlite3_column_int64(st.get(), 0);
             p.step               = sqlite3_column_int(st.get(), 1);
             const unsigned char* v = sqlite3_column_text(st.get(), 2);
             if (v) p.ext = reinterpret_cast<const char*>(v);
             pending.push_back(std::move(p));
+        }
+        // A list that was read only in part is not "the list of pending purges": resuming the part
+        // that was read would act on a journal set nobody has seen whole. Stop the whole pass; the
+        // journal stays and the next pass reads it again.
+        if (rc != SQLITE_DONE) {
+            return fail(report, "journal",
+                        std::string("the pending purge list could not be read completely (") +
+                            sqlite3_errmsg(res.get()) + "); no pending purge was resumed");
         }
     }
     bool all_ok = true;
@@ -1010,22 +1044,26 @@ bool PrivacyPurger::resume_pending(std::int64_t now_ms, PurgeReport& report) {
         // still that resident. A journal whose id now belongs to another resident (conflict), one
         // without an ext-id (unverified) or one the database cannot answer about (error) runs
         // nothing, because every step below is keyed by the numeric id alone and would erase
-        // whoever holds it now. The journal stays; an operator resumes it with the exact pair.
+        // whoever holds it now. The journal stays and is only counted; a Conflict one waits for the
+        // backup + audit-trail procedure, an Unverified one for the explicit operator confirmation.
         const JournalState js = journal_state(res, entry.id);
         if (js == JournalState::Error) {
-            fail(report, "journal identity", sqlite3_errmsg(res.get()));
-            all_ok = false;
-            continue;
+            // The database cannot say whose journal this is, so it can say nothing reliable about
+            // the other ones either: stop the pass instead of going on to the next entry.
+            return fail(report, "journal identity",
+                        std::string(sqlite3_errmsg(res.get())) + "; the pass was stopped");
         }
         if (js == JournalState::Conflict || js == JournalState::Unverified) {
             ++report.store(js == JournalState::Conflict ? "J.conflicted_journals"
                                                         : "J.unverified_journals").files;
             LOG_WARN("privacy",
-                     "pending purge id=%lld step=%d NOT resumed (%s); resume it by hand with the "
-                     "exact id + ext-id",
+                     "pending purge id=%lld step=%d NOT resumed (%s); the journal is kept, %s",
                      (long long)entry.id, entry.step,
                      js == JournalState::Conflict ? "another resident now has this id"
-                                                  : "the journal has no ext-id to verify");
+                                                  : "the journal has no ext-id to verify",
+                     js == JournalState::Conflict
+                         ? "do not delete it by hand: it waits for the backup + audit-trail procedure"
+                         : "finishing it needs the explicit --confirm-unverified");
             continue;
         }
         LOG_WARN("privacy", "resuming interrupted resident purge id=%lld step=%d",
@@ -1049,6 +1087,20 @@ bool PrivacyPurger::cleanup_orphans(std::int64_t now_ms, PurgeReport& report) {
     };
     Conn        res;
     if (!res.open(paths_.resident_db, error)) return fail(report, "residents.db", error);
+
+    // Every store this pass may delete from is opened BEFORE the first deletion. A database file
+    // that exists but cannot be opened is a failure of the whole pass, not a store to skip: the
+    // orphan rows it would have cleaned are still there, and a half-done pass would hide that.
+    const bool have_traffic = file_exists(paths_.traffic_db);
+    Conn       traffic;
+    if (have_traffic && !traffic.open(paths_.traffic_db, error)) {
+        return fail(report, "traffic open", error + "; nothing was cleaned");
+    }
+    const bool have_people = file_exists(paths_.people_labels_db);
+    Conn       people;
+    if (have_people && !people.open(paths_.people_labels_db, error)) {
+        return fail(report, "people_labels open", error + "; nothing was cleaned");
+    }
 
     // Every "does it still exist" set below is read completely or the cleanup stops: a failed read
     // must not look like "nothing exists", which would send every row and file to the bin.
@@ -1122,10 +1174,8 @@ bool PrivacyPurger::cleanup_orphans(std::int64_t now_ms, PurgeReport& report) {
     }
 
     // Trips and UI rows that still name a resident that no longer exists.
-    if (file_exists(paths_.traffic_db)) {
+    if (have_traffic) {
         Timer timer;
-        Conn  traffic;
-        if (!traffic.open(paths_.traffic_db, error)) return fail(report, "traffic open", error);
         std::set<std::int64_t> named;
         if (!id_set(traffic,
                     "SELECT DISTINCT resident_id FROM passenger_trips WHERE resident_id IS NOT NULL "
@@ -1148,9 +1198,8 @@ bool PrivacyPurger::cleanup_orphans(std::int64_t now_ms, PurgeReport& report) {
         report.store("S8.S9.trips").ms += timer.ms();
 
         // S15: UI rows that point at visitors, trips or residents that are gone.
-        if (file_exists(paths_.people_labels_db)) {
-            Conn people;
-            if (people.open(paths_.people_labels_db, error)) {
+        if (have_people) {
+            {   // `people` was opened (or the pass failed) at the top of this function
                 StoreResult&                 out         = report.store("S15.people_labels");
                 std::set<std::int64_t> visitor_ids;
                 std::set<std::string>  trip_keys;
@@ -1161,7 +1210,14 @@ bool PrivacyPurger::cleanup_orphans(std::int64_t now_ms, PurgeReport& report) {
                     note_failure("cannot read the visitors/trips of traffic.db; people labels left untouched");
                 }
                 const auto sweep = [&](const char* table, const char* key_col, auto exists) {
-                    if (!identities_ok || !people.table_exists(table)) return;
+                    if (!identities_ok) return;
+                    bool        present = false;
+                    std::string why;
+                    if (!people.has_table(table, present, why)) { // unreadable is not "absent"
+                        note_failure("cannot check a people_labels table; it was left untouched");
+                        return;
+                    }
+                    if (!present) return;
                     Stmt st;
                     if (!st.prepare(people.get(), std::string("SELECT rowid, ") + key_col +
                                                       " FROM " + table + ";")) {
@@ -1209,7 +1265,16 @@ bool PrivacyPurger::cleanup_orphans(std::int64_t now_ms, PurgeReport& report) {
                     return p && file_exists(reinterpret_cast<const char*>(p));
                 });
                 // people linked to a resident that is gone; clusters left without members.
-                if (identities_ok && people.table_exists("people")) {
+                bool        has_people_table = false, has_clusters = false, has_members = false;
+                std::string table_why;
+                const bool  tables_ok =
+                    people.has_table("people", has_people_table, table_why) &&
+                    people.has_table("clusters", has_clusters, table_why) &&
+                    people.has_table("cluster_members", has_members, table_why);
+                if (!tables_ok) {
+                    note_failure("cannot check the people_labels tables; people and clusters left untouched");
+                }
+                if (tables_ok && identities_ok && has_people_table) {
                     std::int64_t changed = 0;
                     std::string  err2;
                     Stmt         st;
@@ -1236,7 +1301,8 @@ bool PrivacyPurger::cleanup_orphans(std::int64_t now_ms, PurgeReport& report) {
                         }
                     }
                     out.deleted += changed;
-                }                if (people.table_exists("clusters") && people.table_exists("cluster_members")) {
+                }
+                if (tables_ok && has_clusters && has_members) {
                     std::int64_t changed = 0;
                     std::string  err2;
                     run_batched(people,
@@ -1305,17 +1371,29 @@ bool PrivacyPurger::run_retention(std::int64_t now_ms, PurgeReport& report) {
         if (scan_rc != SQLITE_DONE) {
             return fail(report, "inactive resident scan", "the residents table could not be read completely");
         }
+        // Phase 1 classifies EVERY candidate before any of them is purged. A journal that is
+        // conflicted or unverified is skipped (the pass that skipped it in resume_pending must not
+        // come back to the same id through this scan, QA round 6). A journal the database cannot
+        // answer about is NOT a skip: it is a read failure, and the whole scan is cancelled before
+        // a single resident is deleted.
+        std::vector<std::int64_t> purgeable;
         for (const std::int64_t rid : inactive) {
-            // The pass that just skipped a conflicted/unverified journal must not come back to the
-            // same id through this scan (QA round 6).
             const JournalState js = journal_state(res, rid);
-            if (js == JournalState::Conflict || js == JournalState::Unverified ||
-                js == JournalState::Error) {
+            if (js == JournalState::Error) {
+                return fail(report, "inactive resident scan",
+                            std::string("the pending purge journal of a candidate could not be "
+                                        "read (") + sqlite3_errmsg(res.get()) +
+                                "); the scan was cancelled and nothing was purged");
+            }
+            if (js == JournalState::Conflict || js == JournalState::Unverified) {
                 ++report.store("J.skipped_inactive").files;
                 LOG_WARN("privacy", "inactive resident id=%lld skipped: it has a pending purge "
                                     "journal that is not verified", (long long)rid);
                 continue;
             }
+            purgeable.push_back(rid);
+        }
+        for (const std::int64_t rid : purgeable) {
             ResidentRef ref;
             ref.id = rid;
             if (!purge_resident(ref, now_ms, report)) return false;
@@ -1544,7 +1622,15 @@ bool PrivacyPurger::audit(std::int64_t resident_id, std::int64_t now_ms, AuditRe
         }
         if (have_people) {
             std::int64_t refs = 0, value = 0;
-            if (people.table_exists("people")) {
+            // A table that cannot be checked is not an absent table: its count is unreliable.
+            bool        has_people = false, has_dismissed = false;
+            std::string table_why;
+            if (!people.has_table("people", has_people, table_why) ||
+                !people.has_table("dismissed_resident_matches", has_dismissed, table_why)) {
+                if (readable) unreadable = "S15.people_labels";
+                readable = false;
+            }
+            if (has_people) {
                 if (scalar_int(people, "SELECT COUNT(*) FROM people WHERE linked_resident_id=?1;", id, value)) {
                     refs += value;
                 } else {
@@ -1552,7 +1638,7 @@ bool PrivacyPurger::audit(std::int64_t resident_id, std::int64_t now_ms, AuditRe
                     unreadable = "S15.people_labels";
                 }
             }
-            if (people.table_exists("dismissed_resident_matches")) {
+            if (has_dismissed) {
                 if (scalar_int(people, "SELECT COUNT(*) FROM dismissed_resident_matches WHERE resident_id=?1;", id, value)) {
                     refs += value;
                 } else {
@@ -1562,10 +1648,16 @@ bool PrivacyPurger::audit(std::int64_t resident_id, std::int64_t now_ms, AuditRe
             }
             out.counts["S15.people_labels"] = refs;
         }
-        if (res.table_exists("pending_purges")) { // no journal table yet is a real 0, not an error
+        bool        journal_table = false;
+        std::string journal_why;
+        if (!res.has_table("pending_purges", journal_table, journal_why)) {
+            if (readable) unreadable = "pending_purges";
+            readable = false;
+            out.counts["pending_purges"] = 0;
+        } else if (journal_table) {
             count(res, "pending_purges", "SELECT COUNT(*) FROM pending_purges WHERE resident_id=?1;", id);
         } else {
-            out.counts["pending_purges"] = 0;
+            out.counts["pending_purges"] = 0; // no journal table yet is a real 0, not an error
         }
         return finish();
     }
@@ -1585,10 +1677,18 @@ bool PrivacyPurger::audit(std::int64_t resident_id, std::int64_t now_ms, AuditRe
     if (cfg_.stale_resident_days > 0) {
         count(res, "report.S1.stale_residents", "SELECT COUNT(*) FROM residents WHERE active=1 AND last_seen_at IS NOT NULL AND last_seen_at < ?1;", bind_text(days_cut(cfg_.stale_resident_days)));
     }
-    if (res.table_exists("pending_purges")) {
-        count(res, "pending_purges", "SELECT COUNT(*) FROM pending_purges;", nullptr);
-    } else {
-        out.counts["pending_purges"] = 0;
+    {
+        bool        journal_table = false;
+        std::string journal_why;
+        if (!res.has_table("pending_purges", journal_table, journal_why)) {
+            if (readable) unreadable = "pending_purges";
+            readable = false;
+            out.counts["pending_purges"] = 0;
+        } else if (journal_table) {
+            count(res, "pending_purges", "SELECT COUNT(*) FROM pending_purges;", nullptr);
+        } else {
+            out.counts["pending_purges"] = 0; // no journal table yet is a real 0, not an error
+        }
     }
     if (have_traffic) {
         if (cfg_.trip_embedding_days > 0) {

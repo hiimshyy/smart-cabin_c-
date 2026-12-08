@@ -1372,6 +1372,284 @@ static void test_unreadable_identities_fail_closed() {
     }
 }
 
+// ---- QA round 8: read errors fail closed (fault injection) -----------------------------------
+//
+// SQLite is made to fail the way a damaged or locked database does, with nothing but real SQLite:
+//   * a VIEW named pending_purges (the journal table is created with IF NOT EXISTS, so it is kept)
+//     over a real table, whose columns evaluate abs(-9223372036854775807-1). That raises
+//     "integer overflow" from sqlite3_step() on exactly the row, query and moment the test picks,
+//     while the other reads keep working. INSTEAD OF triggers forward the journal writes to the
+//     real table, so a purge that is (wrongly) allowed to go on can finish and the test sees it.
+//   * a file that is not a SQLite database: sqlite3_open_v2 succeeds, the first real read fails
+//     with "file is not a database".
+//   * a directory where people_labels.db should be: file_exists() is true, the open fails.
+static const char* const kBoom = "abs(-9223372036854775807-1)"; // "integer overflow" at step time
+
+// `step_expr` / `ext_expr` are SQL expressions over the journal columns `step` / `ext_id`.
+static void install_faulty_journal(sqlite3* res, const std::string& step_expr,
+                                   const std::string& ext_expr) {
+    exec(res,
+         "CREATE TABLE pending_base (resident_id INTEGER PRIMARY KEY, ext_id TEXT, "
+         "step INTEGER NOT NULL DEFAULT 0, requested_at_ms INTEGER NOT NULL);"
+         "CREATE VIEW pending_purges AS SELECT resident_id, " + ext_expr + " AS ext_id, " + step_expr +
+             " AS step, requested_at_ms FROM pending_base;"
+         "CREATE TRIGGER pending_ins INSTEAD OF INSERT ON pending_purges BEGIN "
+         "INSERT OR IGNORE INTO pending_base VALUES (NEW.resident_id, NEW.ext_id, NEW.step, NEW.requested_at_ms); END;"
+         "CREATE TRIGGER pending_upd INSTEAD OF UPDATE ON pending_purges BEGIN "
+         "UPDATE pending_base SET step=NEW.step WHERE resident_id=OLD.resident_id; END;"
+         "CREATE TRIGGER pending_del INSTEAD OF DELETE ON pending_purges BEGIN "
+         "DELETE FROM pending_base WHERE resident_id=OLD.resident_id; END;");
+}
+
+// Repairs the journal: the rows of the real table become the plain pending_purges table again.
+static void drop_faulty_journal(sqlite3* res) {
+    exec(res, "DROP TRIGGER pending_ins; DROP TRIGGER pending_upd; DROP TRIGGER pending_del; "
+              "DROP VIEW pending_purges; ALTER TABLE pending_base RENAME TO pending_purges;");
+}
+
+static void write_garbage(const std::string& path) { // not a SQLite file, but opens "fine"
+    std::ofstream out(path, std::ios::trunc | std::ios::binary);
+    for (int i = 0; i < 200; ++i) out << "this is not a sqlite database, only text\n";
+}
+
+static void make_people_db(const std::string& path, const std::string& extra_sql = "") {
+    fs::remove_all(path);
+    sqlite3* db = nullptr;
+    sqlite3_open(path.c_str(), &db);
+    exec(db, "CREATE TABLE unrelated (x INTEGER);" + extra_sql); // a real db without the people tables
+    sqlite3_close(db);
+}
+
+// 1. resume_pending: a pending list read only in part stops the whole pass.
+static void test_partial_journal_list_stops_the_resume() {
+    std::printf("test_partial_journal_list_stops_the_resume\n");
+    const char* kStepBoom[] = {kBoom, "step"}; // [0] = the journal list fails on row B, [1] = healthy
+    for (int healthy = 0; healthy <= 1; ++healthy) {
+        Env env(healthy ? "partial_list_ok" : "partial_list");
+        const std::int64_t a = env.add_resident("IDA", "TEST_NAME_A");
+        for (int i = 0; i < 3; ++i) env.add_event(std::to_string(a), "matched", 1, false);
+        env.add_embedding(a);
+        env.add_embedding(a);
+        const std::int64_t b = 9999;
+        // Row A is verified (same ext-id as its resident) and read fine; the step of row B cannot
+        // be read: the full-table scan of the journal dies after A.
+        install_faulty_journal(env.res, std::string("CASE WHEN resident_id=") + std::to_string(b) +
+                                            " THEN " + kStepBoom[healthy] + " ELSE step END", "ext_id");
+        exec(env.res, "INSERT INTO pending_base VALUES (" + std::to_string(a) + ", 'IDA', 0, 1), (" +
+                          std::to_string(b) + ", 'IDB', 0, 1);");
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        PurgeReport   report;
+        const bool    ok = purger.resume_pending(NOW, report);
+        if (healthy) { // control: the same data, readable journal -> resident A really is purged
+            CHECK(ok && report.ok && scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(a)) == 0,
+                  "control: with a readable journal the verified pending purge of A is resumed and done");
+            continue;
+        }
+        CHECK(!ok && !report.ok && report.error.find("completely") != std::string::npos,
+              "QA round 8 (1): a journal list read only in part fails the whole resume, with a clear error");
+        CHECK(scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(a)) == 1 &&
+                  scalar(env.res, "SELECT COUNT(*) FROM match_events WHERE resident_id=" + std::to_string(a)) == 3 &&
+                  scalar(env.res, "SELECT COUNT(*) FROM embeddings WHERE resident_id=" + std::to_string(a)) == 2,
+              "QA round 8 (1): nothing was deleted, not even for the entry that was read before the error");
+        CHECK(scalar(env.res, "SELECT COUNT(*) FROM pending_base") == 2 &&
+                  scalar(env.res, "SELECT step FROM pending_base WHERE resident_id=" + std::to_string(a)) == 0,
+              "and both journal rows are kept, untouched");
+        // The retention pass stops there too: no age rule runs after a resume that failed.
+        env.add_event("NULL", "unknown", 100, false);
+        PurgeReport pass;
+        CHECK(!purger.run_retention(NOW, pass) && !pass.ok &&
+                  scalar(env.res, "SELECT COUNT(*) FROM match_events WHERE resident_id IS NULL") == 1,
+              "QA round 8 (1): run_retention returns failure and deletes no overdue row either");
+    }
+}
+
+// 1b. resume_pending: a journal the database cannot answer about stops the pass (no next entry).
+static void test_unreadable_journal_entry_stops_the_resume() {
+    std::printf("test_unreadable_journal_entry_stops_the_resume\n");
+    Env env("journal_entry_error");
+    const std::int64_t a = env.add_resident("IDA", "TEST_NAME_A"); // 1st entry: verified, runs fine
+    const std::int64_t b = env.add_resident("IDB", "TEST_NAME_B"); // 2nd entry: its journal cannot be read
+    const std::int64_t c = env.add_resident("IDC", "TEST_NAME_C"); // 3rd entry: verified, must NOT run
+    env.add_embedding(a);
+    env.add_embedding(c);
+    env.add_event(std::to_string(c), "matched", 1, false);
+    // The list of journals is read in full (every row looks fine). Purging A deletes the resident
+    // row of A; from then on the lookup of the journal of B fails, like a database that went bad
+    // in the middle of the pass.
+    install_faulty_journal(env.res, "step",
+                           "CASE WHEN resident_id=" + std::to_string(b) +
+                               " AND (SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(a) +
+                               ")=0 THEN " + kBoom + " ELSE ext_id END");
+    exec(env.res, "INSERT INTO pending_base VALUES (" + std::to_string(a) + ", 'IDA', 0, 1), (" +
+                      std::to_string(b) + ", 'IDB', 0, 1), (" + std::to_string(c) + ", 'IDC', 0, 1);");
+    PrivacyPurger purger(env.paths, RetentionConfig{});
+    PurgeReport   report;
+    CHECK(!purger.resume_pending(NOW, report) && !report.ok &&
+              report.error.find("journal identity") != std::string::npos,
+          "QA round 8 (1b): an unreadable journal entry fails the resume");
+    CHECK(scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(a)) == 0,
+          "the scenario is real: the entry before the bad one was resumed and finished");
+    CHECK(scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(c)) == 1 &&
+              scalar(env.res, "SELECT COUNT(*) FROM embeddings WHERE resident_id=" + std::to_string(c)) == 1 &&
+              scalar(env.res, "SELECT COUNT(*) FROM match_events WHERE resident_id=" + std::to_string(c)) == 1 &&
+              scalar(env.res, "SELECT COUNT(*) FROM pending_base WHERE resident_id=" + std::to_string(c)) == 1,
+          "QA round 8 (1b): the pass stopped at the unreadable entry: the entry after it did not run");
+}
+
+// 2. run_retention: a candidate of the inactive-resident scan whose journal cannot be read cancels
+//    the whole scan, before any resident is purged.
+static void test_inactive_scan_read_error_cancels_the_scan() {
+    std::printf("test_inactive_scan_read_error_cancels_the_scan\n");
+    const char* kOld = "2020-01-01 00:00:00";
+    Env env("scan_error");
+    const std::int64_t w = env.add_resident("IDW", "TEST_NAME_W", /*active=*/0, kOld); // no journal
+    env.add_embedding(w);
+    const std::int64_t x = env.add_resident("IDX", "TEST_NAME_X", /*active=*/0, kOld); // has a journal
+    env.add_embedding(x);
+    // The marker event is older than the 30-day rule: the S3 step of the SAME pass deletes it, after
+    // resume_pending already read the journal fine. From then on the journal of X cannot be read.
+    exec(env.res, "INSERT INTO match_events (ts, cabin_id, resident_id, similarity, action) VALUES ('" +
+                      format_sqlite_utc(NOW - 100 * DAY_MS) + "', 1, NULL, 0.777, 'unknown');");
+    install_faulty_journal(env.res, "step",
+                           "CASE WHEN (SELECT COUNT(*) FROM match_events WHERE similarity=0.777)=0 THEN " +
+                               std::string(kBoom) + " ELSE ext_id END");
+    exec(env.res, "INSERT INTO pending_base VALUES (" + std::to_string(x) + ", NULL, 0, 1);"); // unverified
+    PrivacyPurger purger(env.paths, RetentionConfig{});
+    PurgeReport   report;
+    CHECK(!purger.run_retention(NOW, report) && !report.ok &&
+              report.error.find("inactive resident scan") != std::string::npos,
+          "QA round 8 (2): an unreadable journal in the inactive scan fails the pass (not a skip)");
+    CHECK(scalar(env.res, "SELECT COUNT(*) FROM match_events WHERE similarity=0.777") == 0,
+          "the scenario is real: the same pass had already got past the S3 age rule");
+    CHECK(scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id IN (" + std::to_string(w) + "," +
+                              std::to_string(x) + ")") == 2 &&
+              scalar(env.res, "SELECT COUNT(*) FROM embeddings WHERE resident_id IN (" + std::to_string(w) + "," +
+                                  std::to_string(x) + ")") == 2,
+          "QA round 8 (2): the scan was cancelled as a whole: not even the healthy candidate W was purged");
+    CHECK(report.store("J.skipped_inactive").files == 0, "and the error was not counted as a plain skip");
+
+    // Control: once the journal can be read again, the same pass purges W and still skips X.
+    drop_faulty_journal(env.res);
+    PurgeReport again;
+    CHECK(purger.run_retention(NOW + 1000, again) && again.ok,
+          "control: with a readable journal the retention pass completes");
+    CHECK(scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(w)) == 0 &&
+              scalar(env.res, "SELECT COUNT(*) FROM residents WHERE id=" + std::to_string(x)) == 1 &&
+              scalar(env.res, "SELECT COUNT(*) FROM pending_purges WHERE resident_id=" + std::to_string(x)) == 1,
+          "control: W (no journal) is purged by that pass; X (unverified journal) is still skipped");
+}
+
+// 3. cleanup_orphans: people_labels.db exists but cannot be opened -> failure, nothing deleted.
+static void test_unopenable_people_labels_db_stops_cleanup() {
+    std::printf("test_unopenable_people_labels_db_stops_cleanup\n");
+    for (int healthy = 0; healthy <= 1; ++healthy) {
+        Env env(healthy ? "people_open_ok" : "people_open");
+        const std::int64_t ghost = 4242; // a resident id nobody has any more
+        const fs::path     dir   = fs::path(env.paths.cabin_faces_dir) / std::to_string(ghost);
+        fs::create_directories(dir);
+        std::ofstream(dir / "emb_1.png") << "x";
+        env.add_event("NULL", "matched", 1, false); // an orphan event
+        exec(env.traf, "PRAGMA foreign_keys=OFF;");
+        env.add_trip("ghost_trip", 1, std::to_string(ghost), "NULL", true, false);
+        const std::string pdb = (env.root / "people_labels.db").string();
+        if (healthy) {
+            make_people_db(pdb); // opens fine, simply has no people tables
+        } else {
+            fs::create_directories(pdb); // exists for file_exists(), cannot be opened as a database
+        }
+        env.paths.people_labels_db = pdb;
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        PurgeReport   report;
+        const bool    ok = purger.cleanup_orphans(NOW, report);
+        if (healthy) {
+            CHECK(ok && report.ok && !fs::exists(dir) &&
+                      scalar(env.res, "SELECT COUNT(*) FROM match_events WHERE resident_id IS NULL") == 0 &&
+                      scalar(env.traf, "SELECT COUNT(*) FROM passenger_trips WHERE trip_key='ghost_trip' AND resident_id IS NULL "
+                                       "AND face_embedding IS NULL") == 1,
+                  "control: a people_labels.db without the people tables is skipped table by table and the cleanup is done");
+            continue;
+        }
+        CHECK(!ok && !report.ok && report.error.find("people_labels open") != std::string::npos,
+              "QA round 8 (3): a people_labels.db that exists but cannot be opened fails the cleanup");
+        CHECK(fs::exists(dir / "emb_1.png") &&
+                  scalar(env.res, "SELECT COUNT(*) FROM match_events WHERE resident_id IS NULL") == 1 &&
+                  scalar(env.traf, "SELECT COUNT(*) FROM passenger_trips WHERE trip_key='ghost_trip' AND "
+                                   "resident_id=4242 AND face_embedding IS NOT NULL") == 1,
+              "QA round 8 (3): nothing was deleted: portrait, orphan event and trip are untouched");
+    }
+}
+
+// 4. A SQLite error while asking "does this table exist" is an error, not "no such table".
+static void test_unreadable_table_check_is_not_an_absent_table() {
+    std::printf("test_unreadable_table_check_is_not_an_absent_table\n");
+    // (a) purge_resident, step 4: an unreadable people_labels.db must not be journaled as done.
+    {
+        Env env("table_check_purge");
+        const std::int64_t rid = env.add_resident("IDR", "TEST_NAME_R");
+        env.add_embedding(rid);
+        const std::string pdb = (env.root / "people_labels.db").string();
+        write_garbage(pdb);
+        env.paths.people_labels_db = pdb;
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        PurgeReport   report;
+        ResidentRef   ref;
+        ref.id     = rid;
+        ref.ext_id = "IDR";
+        CHECK(!purger.purge_resident(ref, NOW, report) && !report.ok &&
+                  report.error.find("people_labels") != std::string::npos,
+              "QA round 8 (4): an unreadable people_labels.db fails the purge instead of passing as 'no such table'");
+        CHECK(scalar(env.res, "SELECT COUNT(*) FROM pending_purges WHERE resident_id=" + std::to_string(rid)) == 1 &&
+                  scalar(env.res, "SELECT step FROM pending_purges WHERE resident_id=" + std::to_string(rid)) == 3,
+              "QA round 8 (4): the journal stays at step 3, so the people step is retried");
+        // The file is repaired (replaced by a real database that links a person to the resident):
+        // the retry finishes the purge and removes that person.
+        make_people_db(pdb, "CREATE TABLE people (id INTEGER PRIMARY KEY, linked_resident_id INTEGER);"
+                            "INSERT INTO people VALUES (1, " + std::to_string(rid) + "), (2, NULL);");
+        PurgeReport retry;
+        CHECK(purger.resume_pending(NOW, retry) && retry.ok &&
+                  scalar(env.res, "SELECT COUNT(*) FROM pending_purges") == 0,
+              "the retry on the repaired file finishes the purge");
+        sqlite3* db = nullptr;
+        sqlite3_open(pdb.c_str(), &db);
+        CHECK(scalar(db, "SELECT COUNT(*) FROM people") == 1 &&
+                  scalar(db, "SELECT COUNT(*) FROM people WHERE linked_resident_id IS NULL") == 1,
+              "and the person linked to the purged resident is gone, the other one stays");
+        sqlite3_close(db);
+    }
+    // (b) audit: an unreadable table check is an unreadable count, never a false 0.
+    {
+        Env env("table_check_audit");
+        const std::int64_t rid = env.add_resident("IDS", "TEST_NAME_S");
+        const std::string  pdb = (env.root / "people_labels.db").string();
+        write_garbage(pdb);
+        env.paths.people_labels_db = pdb;
+        PrivacyPurger purger(env.paths, RetentionConfig{});
+        AuditReport   audit;
+        std::string   error;
+        CHECK(!purger.audit(rid, NOW, audit, error) && error.find("S15.people_labels") != std::string::npos,
+              "QA round 8 (4): the audit fails and names S15.people_labels (it used to report 0)");
+        // control: a real database without the people tables is a real 0
+        make_people_db(pdb);
+        AuditReport ok_audit;
+        std::string ok_error;
+        CHECK(purger.audit(rid, NOW, ok_audit, ok_error) && ok_audit.counts["S15.people_labels"] == 0,
+              "control: absent people tables are a real 0 and the audit succeeds");
+    }
+    // (c) orphan cleanup: the people_labels sweeps report a table they could not check.
+    {
+        Env env("table_check_cleanup");
+        const std::string pdb = (env.root / "people_labels.db").string();
+        write_garbage(pdb);
+        env.paths.people_labels_db = pdb;
+        const std::string before = read_file(pdb);
+        PrivacyPurger     purger(env.paths, RetentionConfig{});
+        PurgeReport       report;
+        CHECK(!purger.cleanup_orphans(NOW, report) && !report.ok,
+              "QA round 8 (4): the cleanup reports that the people_labels tables could not be checked");
+        CHECK(read_file(pdb) == before, "and the unreadable file was not touched");
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: %s <traffic_schema.sql> <residents_schema.sql>\n", argv[0]);
@@ -1408,6 +1686,11 @@ int main(int argc, char** argv) {
     test_identity_check_error_fails_closed();
     test_batch_rechecks_identity_inside_the_transaction();
     test_unreadable_identities_fail_closed();
+    test_partial_journal_list_stops_the_resume();
+    test_unreadable_journal_entry_stops_the_resume();
+    test_inactive_scan_read_error_cancels_the_scan();
+    test_unopenable_people_labels_db_stops_cleanup();
+    test_unreadable_table_check_is_not_an_absent_table();
     std::printf("\n[test_privacy_purge] %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }
