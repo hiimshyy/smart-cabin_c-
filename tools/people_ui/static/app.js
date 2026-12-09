@@ -9,6 +9,8 @@
     galHighlightIdx: -1,
     total: 0,
     residents: [],
+    residentsDetailItems: [],
+    expandedResidentIds: new Set(),
     merges: [],
     mergeCursor: 0,
     residentSuggestions: [],
@@ -1202,24 +1204,66 @@
     });
   }
 
+  function getExpandableResidentIds() {
+    return (state.residentsDetailItems || [])
+      .filter((r) => (r.cabin_embeddings || []).length > 0)
+      .map((r) => Number(r.id));
+  }
+
+  function updateToggleAllResidentsBtn() {
+    const btn = $("#btn-toggle-all-residents");
+    if (!btn) return;
+    const expandable = getExpandableResidentIds();
+    if (!expandable.length) {
+      btn.disabled = true;
+      btn.textContent = "Mở tất cả";
+      return;
+    }
+    btn.disabled = false;
+    const allExpanded = expandable.every((rid) => state.expandedResidentIds.has(rid));
+    btn.textContent = allExpanded ? "Thu gọn tất cả" : "Mở tất cả";
+  }
+
+  function setResidentCardExpanded(card, expanded) {
+    if (!card) return;
+    const rid = Number(card.dataset.rid);
+    const head = card.querySelector("[data-toggle-rid]");
+    const wrap = card.querySelector(".resident-cabin-wrap");
+    if (!head || !wrap) return;
+    if (expanded) state.expandedResidentIds.add(rid);
+    else state.expandedResidentIds.delete(rid);
+    card.classList.toggle("is-expanded", expanded);
+    wrap.classList.toggle("hidden", !expanded);
+    head.setAttribute("aria-expanded", expanded ? "true" : "false");
+  }
+
   async function loadResidentsDetail() {
     const data = await api("/api/residents/detail");
     const items = data.items || [];
+    state.residentsDetailItems = items;
+    const validExpandable = new Set(getExpandableResidentIds());
+    for (const rid of Array.from(state.expandedResidentIds)) {
+      if (!validExpandable.has(rid)) state.expandedResidentIds.delete(rid);
+    }
     $("#badge-residents").textContent = items.length;
     const host = $("#residents-list");
     if (!items.length) {
       host.innerHTML = `<div class="muted">Không tìm thấy cư dân nào trong residents.db.</div>`;
+      updateToggleAllResidentsBtn();
       return;
     }
     host.innerHTML = items
       .map((r) => {
+        const rid = Number(r.id);
         const idUrl = (r.id_photo_urls || [])[0] || "";
         const idAvatarHtml = idUrl
           ? `<img class="resident-id-avatar" loading="lazy" src="${esc(idUrl)}" alt="id_photo" title="Ảnh gốc đăng ký (id_photo)" />`
           : "";
         const samples = r.cabin_embeddings || [];
-        const samplesHtml = samples.length
-          ? `<div class="cabin-samples">${samples
+        const hasSamples = samples.length > 0;
+        const isExpanded = hasSamples && state.expandedResidentIds.has(rid);
+        const samplesHtml = hasSamples
+          ? `<div class="resident-cabin-wrap${isExpanded ? "" : " hidden"}"><div class="cabin-samples">${samples
               .map(
                 (s) => `
                 <div class="cabin-sample">
@@ -1231,29 +1275,39 @@
                   <div class="cabin-sample-meta">
                     <span>#${s.id} · Q ${s.quality_score != null ? s.quality_score : "-"}</span>
                     <span title="${esc(s.created_at || "")}">${esc((s.created_at || "").slice(5, 16))}</span>
-                    <button class="btn btn-danger btn-xs" data-del-rid="${r.id}" data-del-eid="${s.id}">✕ Xóa</button>
+                    <button class="btn btn-danger btn-xs" data-del-rid="${rid}" data-del-eid="${s.id}">✕ Xóa</button>
                   </div>
                 </div>
               `
               )
-              .join("")}</div>`
-          : `<div class="muted" style="font-size:12px">Chưa có mẫu góc cabin (<code>source='cabin'</code>) — hệ thống sẽ tự học khi nhận diện cực chắc chắn hoặc bạn có thể thêm tay từ modal cụm.</div>`;
+              .join("")}</div></div>`
+          : "";
+
+        const headAttrs = hasSamples
+          ? `class="resident-card-head collapsible" role="button" tabindex="0" aria-expanded="${isExpanded ? "true" : "false"}" data-toggle-rid="${rid}" title="Bấm để mở rộng / thu gọn ${samples.length} mẫu ảnh cabin"`
+          : `class="resident-card-head"`;
+        const chevronHtml = hasSamples
+          ? `<span class="resident-chevron" aria-hidden="true">▸</span>`
+          : "";
 
         return `
-          <article class="resident-card">
-            <div class="resident-card-head">
+          <article class="resident-card${isExpanded ? " is-expanded" : ""}" data-rid="${rid}">
+            <div ${headAttrs}>
               <div class="resident-card-title">
                 ${idAvatarHtml}
                 <div>
-                  <h3>#${r.id} ${esc(r.name)}</h3>
+                  <h3>#${rid} ${esc(r.name)}</h3>
                   <div class="muted" style="font-size:12px">
                     Tầng ${esc(r.home_floor_label)}/${esc(r.secondary_floor_label)} · ${esc(r.role || "staff")} · Khớp: ${r.match_count || 0} lần
                   </div>
                 </div>
               </div>
-              <div class="person-tags" style="margin:0">
-                <span class="pill pill-blue">id_photo: ${r.id_photo_count}</span>
-                <span class="pill ${r.cabin_count > 0 ? "pill-ok" : ""}">cabin: ${r.cabin_count}</span>
+              <div class="resident-card-right">
+                <div class="person-tags" style="margin:0">
+                  <span class="pill pill-blue">id_photo: ${r.id_photo_count}</span>
+                  <span class="pill ${r.cabin_count > 0 ? "pill-ok" : ""}">cabin: ${r.cabin_count}</span>
+                </div>
+                ${chevronHtml}
               </div>
             </div>
             ${samplesHtml}
@@ -1261,6 +1315,22 @@
         `;
       })
       .join("");
+
+    $$("#residents-list [data-toggle-rid]").forEach((head) => {
+      const toggle = () => {
+        const card = head.closest(".resident-card");
+        const rid = Number(head.dataset.toggleRid);
+        setResidentCardExpanded(card, !state.expandedResidentIds.has(rid));
+        updateToggleAllResidentsBtn();
+      };
+      head.addEventListener("click", toggle);
+      head.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          toggle();
+        }
+      });
+    });
 
     $$("[data-del-eid]").forEach((btn) => {
       btn.onclick = async () => {
@@ -1281,6 +1351,8 @@
         }
       };
     });
+
+    updateToggleAllResidentsBtn();
   }
 
   async function loadBenchmark() {
@@ -2170,6 +2242,18 @@
   }
 
   $("#btn-sync-cabin-preview").onclick = () => runSyncLinkedCabin(true);
+  $("#btn-toggle-all-residents").onclick = () => {
+    const expandable = getExpandableResidentIds();
+    if (!expandable.length) return;
+    const allExpanded = expandable.every((rid) => state.expandedResidentIds.has(rid));
+    const nextExpanded = !allExpanded;
+    $$("#residents-list .resident-card").forEach((card) => {
+      if (card.querySelector("[data-toggle-rid]")) {
+        setResidentCardExpanded(card, nextExpanded);
+      }
+    });
+    updateToggleAllResidentsBtn();
+  };
   $("#btn-reload-residents").onclick = loadResidentsDetail;
   $("#btn-reload-suggestions").onclick = loadSuggestions;
   $("#review-include-verified").onchange = loadSuggestions;

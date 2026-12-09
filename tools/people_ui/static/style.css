@@ -416,6 +416,7 @@ tr.highlight { background: rgba(79, 140, 255, 0.12); }
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
   gap: 14px;
+  align-items: start;
 }
 .resident-card {
   background: var(--surface);
@@ -425,12 +426,64 @@ tr.highlight { background: rgba(79, 140, 255, 0.12); }
   display: flex;
   flex-direction: column;
   gap: 10px;
+  transition: border-color 0.15s ease;
+}
+.resident-card.is-expanded {
+  border-color: rgba(79, 140, 255, 0.45);
 }
 .resident-card-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 10px;
+}
+.resident-card-head.collapsible {
+  cursor: pointer;
+  user-select: none;
+  margin: -6px;
+  padding: 6px;
+  border-radius: 8px;
+  transition: background 0.15s ease;
+}
+.resident-card-head.collapsible:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+.resident-card-head.collapsible:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.resident-card-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.resident-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  transition: transform 0.16s ease, color 0.15s ease, background 0.15s ease;
+}
+.resident-card-head.collapsible:hover .resident-chevron {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.06);
+}
+.resident-card.is-expanded .resident-chevron {
+  transform: rotate(90deg);
+  color: var(--accent);
+}
+.resident-cabin-wrap {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+.resident-cabin-wrap.hidden {
+  display: none;
 }
 .resident-card-head h3 { margin: 0; font-size: 15px; }
 .cabin-samples {
@@ -730,6 +783,8 @@ tr.highlight { background: rgba(79, 140, 255, 0.12); }
   display: flex;
   align-items: center;
   gap: 10px;
+  min-height: 52px;
+  min-width: 0;
 }
 .resident-id-avatar {
   width: 52px;
