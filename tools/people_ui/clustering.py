@@ -484,6 +484,121 @@ def load_active_residents(
     return residents, mat, owners
 
 
+def _norm_person_name(name: Optional[str]) -> str:
+    return " ".join(str(name or "").strip().split()).casefold()
+
+
+def resolve_resident_for_cluster_label(
+    traffic_db_path: str | Path,
+    resident_db_path: str | Path,
+    store: PeopleStore,
+    cluster_members: Iterable[int],
+    display_name: Optional[str] = None,
+    ext_id: Optional[str] = None,
+    min_sim: float = 0.35,
+    recent_window_sec: int = 120,
+    dim: int = 512,
+) -> Optional[int]:
+    """Resolve an active resident_id for a cluster label call.
+
+    - When ``ext_id`` is provided, matches active resident by exact ``ext_id``.
+    - Otherwise (e.g. Embody Edge post-registration ``POST /api/clusters/<id>/label``
+      carrying only ``display_name``), finds active residents with matching normalized
+      name and confirms identity using cluster-to-resident cosine similarity (>= ``min_sim``)
+      to prevent false linking on duplicate names. Falls back to recency (<= ``recent_window_sec``)
+      only when the cluster has no visitor embeddings and a single unlinked resident matches.
+    """
+    p = Path(resident_db_path)
+    if not p.exists():
+        return None
+
+    ext_clean = str(ext_id or "").strip()
+    if ext_clean:
+        with open_readonly_sqlite(p) as conn:
+            cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(residents);").fetchall()
+            }
+            if "ext_id" not in cols:
+                return None
+            row = conn.execute(
+                "SELECT id FROM residents WHERE active = 1 AND ext_id = ? LIMIT 1;",
+                (ext_clean,),
+            ).fetchone()
+            return int(row["id"]) if row is not None else None
+
+    target_name = _norm_person_name(display_name)
+    if not target_name:
+        return None
+
+    residents, res_mat, res_owners = load_active_residents(p, dim=dim)
+    if not residents:
+        return None
+
+    name_matches = [
+        int(r["id"]) for r in residents if _norm_person_name(r.get("name")) == target_name
+    ]
+    if not name_matches:
+        return None
+    name_match_set = set(name_matches)
+
+    mids = [int(v) for v in cluster_members if int(v) > 0]
+    c_vecs: List[np.ndarray] = []
+    if mids and traffic_db_path and os.path.isfile(str(traffic_db_path)):
+        visitors = load_active_visitors(
+            traffic_db_path,
+            min_quality=0.0,
+            dim=dim,
+            trashed_trip_keys=store.get_trashed_trip_keys(),
+        )
+        c_vecs = [emb for vid in mids if vid in visitors for emb in visitors[vid]["embeddings"]]
+
+    if c_vecs and res_mat.shape[0] > 0:
+        cand_indices = [idx for idx, owner in enumerate(res_owners) if owner in name_match_set]
+        if cand_indices:
+            C = np.stack(c_vecs, axis=0)
+            R = res_mat[cand_indices]
+            sims = C @ R.T
+            max_per_col = np.max(sims, axis=0)
+            best_rid: Optional[int] = None
+            best_sim = -1.0
+            for col_i, sim_val in enumerate(max_per_col):
+                s = float(sim_val)
+                if s > best_sim:
+                    best_sim = s
+                    best_rid = int(res_owners[cand_indices[col_i]])
+            if best_rid is not None and best_sim >= min_sim:
+                return best_rid
+            return None
+
+    # Fallback only when cluster has no visitor embeddings at all: require a single
+    # recently created/updated unlinked resident with exact name match.
+    if not c_vecs and len(name_matches) == 1:
+        only_rid = name_matches[0]
+        if store.find_person_by_resident_id(only_rid) is not None:
+            return None
+        with open_readonly_sqlite(p) as conn:
+            cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(residents);").fetchall()
+            }
+            ts_expr = (
+                "COALESCE(updated_at, created_at)"
+                if ("updated_at" in cols and "created_at" in cols)
+                else ("updated_at" if "updated_at" in cols else ("created_at" if "created_at" in cols else None))
+            )
+            if ts_expr is not None:
+                row = conn.execute(
+                    f"SELECT (CAST(strftime('%s', 'now') AS INTEGER) - "
+                    f"CAST(strftime('%s', {ts_expr}) AS INTEGER)) AS age_sec "
+                    f"FROM residents WHERE id = ? AND active = 1;",
+                    (only_rid,),
+                ).fetchone()
+                if row is not None and row["age_sec"] is not None:
+                    age_sec = int(row["age_sec"])
+                    if -60 <= age_sec <= int(recent_window_sec):
+                        return only_rid
+    return None
+
+
 def _enforce_cannot_link(
     groups: List[List[int]],
     vid_to_idx: Dict[int, int],

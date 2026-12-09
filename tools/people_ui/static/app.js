@@ -768,8 +768,13 @@
         } else if (p.cluster_id) {
           const cLbl = p.cluster_name ? ` · ${esc(p.cluster_name)}` : "";
           const vMark = p.cluster_verified ? " ✓" : "";
+          const resPill =
+            p.linked_resident_id != null
+              ? `<span class="pill pill-ok">Cư dân #${p.linked_resident_id}</span>`
+              : "";
           kindTag =
             `<button type="button" class="pill pill-blue pill-link" data-gal-open-cid="${p.cluster_id}" title="Mở chi tiết cụm #${p.cluster_id}">C#${p.cluster_id}${cLbl}${vMark}</button>` +
+            resPill +
             `<span class="pill">V#${p.visitor_id ?? "?"}</span>`;
         } else {
           const srcPill =
@@ -1827,11 +1832,20 @@
           max_add: selectedVids.length > 0 ? Math.min(10, selectedVids.length) : 3,
         }),
       });
+      const linkedSuffix = res.linked ? " · đã chuyển cụm sang Cư dân" : "";
       toast(
         `Đã lưu ${res.added} mẫu góc cabin vào residents.db ` +
-          `(bỏ qua trùng: ${res.skipped_duplicate}, tổng cabin: ${res.total_cabin})`
+          `(bỏ qua trùng: ${res.skipped_duplicate}, tổng cabin: ${res.total_cabin})${linkedSuffix}`
       );
+      const nextCid = res.cluster_id || state.currentCluster.cluster_id;
+      await Promise.all([
+        loadSummary(),
+        loadClusters(),
+        loadAllClusterOptions(),
+        openDetail(nextCid),
+      ]);
       if (state.tab === "residents") await loadResidentsDetail();
+      if (state.tab === "photos") await loadPhotos(true);
     } catch (err) {
       toast(`Lỗi lưu mẫu: ${err.message}`);
     } finally {

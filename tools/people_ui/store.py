@@ -753,6 +753,8 @@ class PeopleStore:
 
         if filter_mode == "visible":
             where.append("COALESCE(p.hidden, 0) = 0")
+        elif filter_mode == "resident":
+            where.append("COALESCE(p.hidden, 0) = 0 AND p.linked_resident_id IS NOT NULL")
         elif filter_mode == "named":
             where.append(
                 "COALESCE(p.hidden, 0) = 0 AND "

@@ -1963,6 +1963,119 @@ class TestPeopleHttpApi(unittest.TestCase):
         }
         self.assertNotIn(frozenset((cid_12, cid_7)), merge_pairs_2)
 
+    def test_embody_edge_autolink_promote_link_and_resident_filters(self) -> None:
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        self.assertEqual(code, 200)
+        clusters = json.loads(raw)["items"]
+        cid_12 = next(c["cluster_id"] for c in clusters if c["trip_count"] == 5)  # {1,2} ~ e0
+        cid_34 = next(c["cluster_id"] for c in clusters if c["trip_count"] == 3)  # {3,4} ~ e1
+
+        # 1. Duplicate-name safety: cluster {3,4} (e1) labeled with Resident Alpha's name (e0)
+        #    MUST NOT auto-link because embedding similarity is orthogonal (< 0.35).
+        code, raw, _ = self._req(
+            f"/api/clusters/{cid_34}/label",
+            method="POST",
+            body={"display_name": "Resident Alpha"},
+        )
+        self.assertEqual(code, 200)
+        detail_34 = json.loads(raw)
+        self.assertIsNone(detail_34["linked_resident_id"])
+        self.assertEqual(int(detail_34["verified"] or 0), 0)
+
+        # 2. Embody Edge post-registration flow: cluster {1,2} (e0) receives ONLY {"display_name"}
+        #    (case/whitespace insensitive) -> auto-links Resident 10 and sets verified=1.
+        code, raw, _ = self._req(
+            f"/api/clusters/{cid_12}/label",
+            method="POST",
+            body={"display_name": "  resident   alpha "},
+        )
+        self.assertEqual(code, 200)
+        detail_12 = json.loads(raw)
+        self.assertEqual(detail_12["linked_resident_id"], 10)
+        self.assertEqual(int(detail_12["verified"] or 0), 1)
+
+        # 3. People filter `resident` returns only linked resident clusters.
+        code, raw, _ = self._req("/api/clusters?min_trips=1&filter=resident")
+        self.assertEqual(code, 200)
+        res_clusters = json.loads(raw)["items"]
+        self.assertEqual([c["cluster_id"] for c in res_clusters], [cid_12])
+
+        # 4. Gallery `kind=resident` includes linked cluster's visitor photos without mutating traffic.db;
+        #    `kind=visitor` excludes them.
+        code, raw, _ = self._req("/api/photos?kind=resident&limit=50")
+        self.assertEqual(code, 200)
+        res_gal = json.loads(raw)
+        self.assertEqual(res_gal["total"], 5)
+        self.assertTrue(all(p["linked_resident_id"] == 10 for p in res_gal["items"]))
+        self.assertTrue(all(p["identity_kind"] == "visitor" for p in res_gal["items"]))
+
+        code, raw, _ = self._req("/api/photos?kind=visitor&limit=50")
+        self.assertEqual(code, 200)
+        vis_gal = json.loads(raw)
+        self.assertEqual(vis_gal["total"], 7)  # 12 total visitors - 5 linked to Resident 10
+        self.assertTrue(all(p["linked_resident_id"] is None for p in vis_gal["items"]))
+
+        # 5. Explicit unlink (linked_resident_id: None in body) MUST clear link and NOT re-auto-link.
+        code, raw, _ = self._req(
+            f"/api/clusters/{cid_12}/label",
+            method="POST",
+            body={"display_name": "Resident Alpha", "linked_resident_id": None, "verified": False},
+        )
+        self.assertEqual(code, 200)
+        unlinked_12 = json.loads(raw)
+        self.assertIsNone(unlinked_12["linked_resident_id"])
+        self.assertEqual(int(unlinked_12["verified"] or 0), 0)
+
+        # 6. Explicit linked_resident_ext_id links cleanly and sets verified=1.
+        code, raw, _ = self._req(
+            f"/api/clusters/{cid_12}/label",
+            method="POST",
+            body={"display_name": "Resident Alpha", "linked_resident_ext_id": "EXT-10"},
+        )
+        self.assertEqual(code, 200)
+        relinked_12 = json.loads(raw)
+        self.assertEqual(relinked_12["linked_resident_id"], 10)
+        self.assertEqual(int(relinked_12["verified"] or 0), 1)
+
+        # 7. Promote-to-resident dry_run does NOT link; actual promote DOES link + verify cluster.
+        with sqlite3.connect(self.paths["resident_db"]) as conn:
+            conn.execute(
+                "INSERT INTO residents (id, name, home_floor, secondary_floor, role, ext_id, active) "
+                "VALUES (11, 'Resident Beta', 7, 1, 'staff', 'EXT-11', 1);"
+            )
+        code, raw, _ = self._req(
+            f"/api/clusters/{cid_34}/promote-to-resident",
+            method="POST",
+            body={"resident_id": 11, "max_add": 3, "dry_run": True},
+        )
+        self.assertEqual(code, 200)
+        code, raw, _ = self._req(f"/api/clusters/{cid_34}")
+        self.assertIsNone(json.loads(raw)["linked_resident_id"])
+
+        code, raw, _ = self._req(
+            f"/api/clusters/{cid_34}/promote-to-resident",
+            method="POST",
+            body={"resident_id": 11, "max_add": 3},
+        )
+        self.assertEqual(code, 200)
+        promo = json.loads(raw)
+        self.assertTrue(promo["linked"])
+        self.assertEqual(promo["added"], 2)
+
+        code, raw, _ = self._req("/api/clusters?min_trips=1&filter=resident")
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            {c["cluster_id"] for c in json.loads(raw)["items"]},
+            {cid_12, cid_34},
+        )
+        code, raw, _ = self._req(f"/api/clusters/{cid_34}")
+        d34_after = json.loads(raw)
+        self.assertEqual(d34_after["linked_resident_id"], 11)
+        self.assertEqual(int(d34_after["verified"] or 0), 1)
+
+        # traffic.db remained untouched; residents.db was intentionally updated in step 7.
+        self.resident_sha = _sha256(self.paths["resident_db"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

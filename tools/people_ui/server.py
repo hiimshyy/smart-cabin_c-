@@ -43,6 +43,7 @@ if __package__ in (None, ""):
         load_active_residents,
         load_active_visitors,
         refresh_cluster_in_place,
+        resolve_resident_for_cluster_label,
         run_clustering,
     )
     from tools.people_ui.photo_ops import (
@@ -80,6 +81,7 @@ else:
         load_active_residents,
         load_active_visitors,
         refresh_cluster_in_place,
+        resolve_resident_for_cluster_label,
         run_clustering,
     )
     from .photo_ops import (
@@ -184,6 +186,83 @@ class PeopleAppContext:
 
     def sync_resident_clusters(self) -> Dict[int, List[Dict[str, Any]]]:
         return ensure_resident_clusters(self.traffic_db, self.resident_db, self.store)
+
+    def link_cluster_to_resident(
+        self,
+        cid: int,
+        resident_id: int,
+        display_name_fallback: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Link a cluster to an active resident, mark verified=1, and merge duplicate clusters."""
+        c = self.store.get_cluster(cid)
+        if not c:
+            raise KeyError(f"cluster_not_found:{cid}")
+        rid = int(resident_id)
+        existing_res_person = self.store.find_person_by_resident_id(rid)
+        target_pid = (
+            int(existing_res_person["id"])
+            if existing_res_person is not None
+            else c["person_id"]
+        )
+        existing_vids = (
+            self.store.get_visitors_for_person(target_pid)
+            if existing_res_person is not None
+            else []
+        )
+        disp_name = (
+            (existing_res_person["display_name"] if existing_res_person else "")
+            or c["display_name"]
+            or str(display_name_fallback or "")
+        )
+        pid = self.store.create_or_update_person(
+            person_id=target_pid,
+            display_name=disp_name,
+            linked_resident_id=rid,
+            verified=True,
+        )
+        member_vids = [int(m["visitor_id"]) for m in c["members"]]
+        self.store.assign_visitors_to_person(member_vids, pid)
+        self.store.set_cluster_person(cid, pid)
+        for opt in self.store.list_cluster_options():
+            if (
+                opt.get("person_id") == pid
+                and int(opt["cluster_id"]) != cid
+                and int(opt.get("member_count") or 0) == 0
+            ):
+                self.store.delete_cluster(int(opt["cluster_id"]))
+        merged = False
+        if existing_vids and set(member_vids) - set(existing_vids):
+            self.store.clear_cannot_links_between(existing_vids, member_vids)
+            anchor = existing_vids[0]
+            pin_pairs = [(anchor, u) for u in existing_vids if u != anchor]
+            pin_pairs.extend((anchor, v) for v in member_vids if v != anchor)
+            self.store.add_constraints(pin_pairs, "must_link")
+            merged = True
+        if self.store.consolidate_duplicate_resident_people():
+            merged = True
+        keep_cid = cid
+        if merged:
+            all_person_vids = set(member_vids) | set(existing_vids)
+            cid_map = self.store.find_clusters_for_visitors(all_person_vids)
+            affected_cids = sorted(set(cid_map.values()) | {cid})
+            keep_cid = affected_cids[0]
+            merged_vids: set[int] = set(all_person_vids)
+            for ac in affected_cids:
+                ac_obj = self.store.get_cluster(ac)
+                if ac_obj:
+                    merged_vids.update(int(m["visitor_id"]) for m in ac_obj["members"])
+            for ac in affected_cids:
+                if ac != keep_cid:
+                    self.store.delete_cluster(ac)
+            refresh_cluster_in_place(
+                self.traffic_db,
+                self.store,
+                keep_cid,
+                merged_vids,
+                person_id_override=int(pid),
+                force_person_id=True,
+            )
+        return {"person_id": pid, "cluster_id": keep_cid, "merged": merged}
 
     def decorate_cluster(
         self,
@@ -850,13 +929,49 @@ def make_handler(ctx: PeopleAppContext):
                         if not c:
                             self._send_json(HTTPStatus.NOT_FOUND, {"error": "cluster_not_found"})
                             return
+                        has_res_key = "linked_resident_id" in body
                         raw_res = body.get("linked_resident_id")
-                        clear_res = raw_res in ("", None, -1) and "linked_resident_id" in body
+                        clear_res = raw_res in ("", None, -1) and has_res_key
                         linked_res = (
                             int(raw_res)
                             if (raw_res not in ("", None, -1))
                             else None
                         )
+                        verified_val = body.get("verified")
+                        member_vids = [int(m["visitor_id"]) for m in c["members"]]
+
+                        # Support explicit ext_id linking or Embody Edge's post-registration
+                        # label call ({"display_name": "..."} without linked_resident_id key).
+                        if not has_res_key:
+                            raw_ext_id = str(body.get("linked_resident_ext_id") or "").strip()
+                            if raw_ext_id:
+                                matched_rid = resolve_resident_for_cluster_label(
+                                    ctx.traffic_db,
+                                    ctx.resident_db,
+                                    ctx.store,
+                                    member_vids,
+                                    ext_id=raw_ext_id,
+                                )
+                                if matched_rid is not None:
+                                    linked_res = matched_rid
+                                    if "verified" not in body:
+                                        verified_val = True
+                            elif (
+                                c.get("linked_resident_id") is None
+                                and str(body.get("display_name") or "").strip()
+                            ):
+                                matched_rid = resolve_resident_for_cluster_label(
+                                    ctx.traffic_db,
+                                    ctx.resident_db,
+                                    ctx.store,
+                                    member_vids,
+                                    display_name=body.get("display_name"),
+                                )
+                                if matched_rid is not None:
+                                    linked_res = matched_rid
+                                    if "verified" not in body:
+                                        verified_val = True
+
                         existing_res_person = (
                             ctx.store.find_person_by_resident_id(linked_res)
                             if linked_res is not None
@@ -879,9 +994,8 @@ def make_handler(ctx: PeopleAppContext):
                             hidden=body.get("hidden"),
                             linked_resident_id=linked_res,
                             clear_resident_link=clear_res,
-                            verified=body.get("verified"),
+                            verified=verified_val,
                         )
-                        member_vids = [int(m["visitor_id"]) for m in c["members"]]
                         ctx.store.assign_visitors_to_person(member_vids, pid)
                         ctx.store.set_cluster_person(cid, pid)
                         # Drop any sibling 0-member resident-only cluster now subsumed by cid.
@@ -1287,6 +1401,32 @@ def make_handler(ctx: PeopleAppContext):
                         except ValueError as ve:
                             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(ve)})
                             return
+                        impostor_blocked = (
+                            int(res.get("skipped_impostor_resident") or 0)
+                            + int(res.get("skipped_impostor_stranger") or 0)
+                        )
+                        has_non_blocked_match = (
+                            int(res.get("added") or 0) > 0
+                            or (
+                                impostor_blocked == 0
+                                and (
+                                    int(res.get("skipped_duplicate") or 0) > 0
+                                    or int(res.get("skipped_cap") or 0) > 0
+                                )
+                            )
+                        )
+                        if not dry_run and has_non_blocked_match:
+                            link_info = ctx.link_cluster_to_resident(
+                                cid=cid,
+                                resident_id=rid,
+                                display_name_fallback=res.get("resident_name"),
+                            )
+                            res["linked"] = True
+                            res["person_id"] = link_info["person_id"]
+                            res["cluster_id"] = link_info["cluster_id"]
+                            res["merged"] = link_info["merged"]
+                        else:
+                            res["linked"] = False
                     self._send_json(HTTPStatus.OK, res)
                     return
 

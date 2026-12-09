@@ -137,14 +137,30 @@ def list_photos(
 
             ikind = str(row["identity_kind"] or "unidentified")
             vid_val = int(row["visitor_id"]) if row["visitor_id"] is not None else None
+            rid_val = int(row["resident_id"]) if row["resident_id"] is not None else None
+            cid_for_filter = vid_to_cid.get(vid_val) if vid_val is not None else None
+            if cid_for_filter is None and ikind == "resident" and rid_val is not None:
+                cid_for_filter = rid_to_cid.get(rid_val)
+            cinfo_filter = cluster_info_map.get(cid_for_filter) if cid_for_filter is not None else None
+            linked_rid_filter = (
+                int(cinfo_filter["linked_resident_id"])
+                if (cinfo_filter and cinfo_filter.get("linked_resident_id") is not None)
+                else None
+            )
             if not trashed_only:
                 if kind_clean == "unclustered":
                     if ikind == "resident":
                         continue
                     if vid_val is not None and vid_val in vid_to_cid:
                         continue
-                elif kind_clean in ("visitor", "resident", "unidentified"):
-                    if ikind != kind_clean:
+                elif kind_clean == "resident":
+                    if ikind != "resident" and linked_rid_filter is None:
+                        continue
+                elif kind_clean == "visitor":
+                    if ikind != "visitor" or linked_rid_filter is not None:
+                        continue
+                elif kind_clean == "unidentified":
+                    if ikind != "unidentified":
                         continue
 
             fp = str(row["face_image"])
@@ -180,6 +196,11 @@ def list_photos(
         if cid is None and ikind_val == "resident" and rid_val is not None:
             cid = rid_to_cid.get(rid_val)
         cinfo = cluster_info_map.get(cid) if cid is not None else None
+        linked_rid = (
+            int(cinfo["linked_resident_id"])
+            if (cinfo and cinfo.get("linked_resident_id") is not None)
+            else None
+        )
         items.append(
             {
                 "trip_key": str(r["trip_key"]),
@@ -187,6 +208,7 @@ def list_photos(
                 "resident_id": (
                     int(r["resident_id"]) if r.get("resident_id") is not None else None
                 ),
+                "linked_resident_id": linked_rid,
                 "visitor_id": vid,
                 "cluster_id": cid,
                 "cluster_name": (cinfo.get("display_name") or "") if cinfo else "",
