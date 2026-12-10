@@ -71,17 +71,18 @@ Số liệu vận hành thực tế 15 ngày của phần mềm hiện tại (`f
 
 ## 4. So sánh & Lựa chọn Edge AI Box trung tâm (Trần < 600 USD)
 
-### 4.1. Bảng so sánh tổng quan 7 nền tảng ứng viên
+### 4.1. Bảng so sánh tổng quan 8 nền tảng ứng viên
 
 | Nền tảng / Đại diện tiêu biểu | SoC & Năng lực AI | RAM & Giải mã 1080p | Sẵn bản công nghiệp fanless 24VDC? | Độ chín SDK (Vision + Voice + PdM) | Giá ước tính trọn box (USD) | Kết luận sơ loại |
 |---|---|---|---|---|---|---|
-| **1. NVIDIA Jetson Orin Nano 8GB Super** *(OEM carrier + vỏ fanless)* | Ampere GPU<br>**67 TOPS** (Super 25W) | **8 GB dùng chung**<br>NVDEC ~7 luồng *(không NVENC)* | **Tốt** (Seeed / carrier OEM + vỏ nhôm fanless) | **Xuất sắc** — 1 SDK duy nhất (`CUDA/TensorRT/DeepStream`) | **460 – 580** *(OEM)*<br>*(Seeed J3011 lẻ: 744–800)* | **Vào chung kết (Hướng 1)** — R&D nhanh nhất, nhưng phải tối ưu chặt 8 GB RAM |
-| **2. RK3588J (16GB) + M.2 Axera AX8850** *(Radxa Rock 5T / ODM Box + Radxa AX-M1)* | 6 TOPS (RKNN) + **24 TOPS** (AX8850) = **30 TOPS** | **16 GB host + 8 GB trên card**<br>Decode 16+ luồng + **có Encode** | **Rất tốt** — chip công nghiệp `RK3588J` (`-40~85°C`), nhiều box 24VDC sẵn | **Khá** — `AXCL/Pulsar2` chạy được cả Vision + Whisper/SenseVoice; tài liệu doanh nghiệp còn mới | **400 – 520** | **Vào chung kết (Hướng 2A)** — Hiệu năng/giá tốt nhất, dư RAM nhất |
-| **3. RK3588J (16GB) + M.2 Hailo-8** *(ODM Box / Rock 5T + Hailo-8 26T)* | 6 TOPS (RKNN) + **26 TOPS** (Hailo-8) = **32 TOPS** | **16 GB host**<br>Decode 16+ luồng + **có Encode** | **Rất tốt** — bản Hailo-8 Key A+E cắm khe Wi-Fi, không tranh khe NVMe | **Tốt** — `HailoRT` chuẩn quốc tế cho Vision; Voice/PdM/FP16 FaceRecog chạy trên RK3588J | **455 – 560** | **Vào chung kết (Hướng 2B)** — Cân bằng nhất về độ tin cậy thương mại & RAM |
-| **4. Orange Pi 6 / Radxa Orion O6** *(CIX P1 / CD8180)* | 12-core Armv9<br>**~30 TOPS NPU** | **16–32 GB LPDDR5**<br>Decode 8K | **Chưa sẵn** — chủ yếu SBC/Mini-ITX thương mại, thiếu vỏ MRL 24VDC | **Còn non** — CIX NOE SDK rất mới, rủi ro kẹt operator giống A733 VIPLite | 250 – 400 *(chưa vỏ CN)* | **Tạm hoãn** — Chỉ nên mua 1 board theo dõi R&D |
-| **5. Orange Pi AIpro (20T)** *(Huawei Ascend 310B)* | 4-core TaiShan<br>**20 TOPS INT8** | **12–24 GB**<br>DVPP decode rất khỏe | **Chưa sẵn** — board gốc có quạt, nguồn 20V Type-C | **Trung bình–Khá** — CANN SDK đóng, chủ yếu tiếng Trung; CPU 4 nhân yếu cho All-in-one | 250 – 350 *(chưa vỏ CN)* | **Không ưu tiên** — CPU yếu & rủi ro nhạy cảm thương hiệu Huawei ở dự án FDI |
-| **6. Radxa Fogwise AirBox** *(Sophgo SG2300X / BM1684X)* | 8× Cortex-A53<br>**24 TOPS** | **16 GB**<br>Decode 16–32 luồng | **Khá** — sẵn vỏ nhôm CNC (nguồn 12V) | **Trung bình** — TPU-MLIR chạy tốt AI nhưng **CPU 8×A53 quá yếu** cho DB + Node + PdM | 250 – 320 | **Loại** — Nghẽn CPU khi chạy All-in-one |
-| **7. D-Robotics RDK S100 / Radxa AIRbox Q900** | 80 TOPS (BPU) / 200 TOPS (IQ-9075) | 12 GB / 36 GB | **Chưa** — thiên về devkit / box có quạt | SDK đặc thù (OpenExplorer / Qualcomm QNN) | 599 – 850 | **Loại cho lô đầu** — Vượt ngân sách khi đóng gói công nghiệp fanless 24VDC |
+| **1. NVIDIA Jetson Orin Nano 8GB Super** *(OEM carrier + vỏ fanless)* | Ampere GPU<br>**67 TOPS** (Super 25W) | **8 GB dùng chung**<br>NVDEC ~7 luồng *(không NVENC)* | **Tốt** (Seeed J3011 / carrier OEM + vỏ nhôm fanless) | **Xuất sắc** — 1 SDK duy nhất (`CUDA/TensorRT/DeepStream`) | **460 – 580** *(OEM)*<br>*(Seeed J3011 lẻ: 744–800)* | **Vào chung kết (Hướng 1)** — R&D nhanh nhất, mua dễ nhất tại VN, nhưng cần tối ưu 8 GB RAM |
+| **2. Raspberry Pi CM5 (16GB) + Hailo-8** *(Seeed reComputer Industrial R2135 / R2145; PoC bằng Pi 5 + AI HAT+)* | 4× Cortex-A76 + **Hailo-8**<br>**26 TOPS INT8** | **16 GB RAM** + 64 GB eMMC + NVMe<br>**Chỉ H.265 cứng** *(không H.264/Encode)* | **Rất tốt** — box CN sẵn vỏ IP40 `-20~65°C`, 9–36 VDC, RS485 cách ly, vòng đời đến **2036** | **Rất tốt** — `apt install hailo-all` chính chủ, cực dễ triển khai | **430 – 585** *(sẵn box CN hoàn chỉnh!)* | **Vào chung kết (Hướng 2)** — Cân bằng xuất sắc giữa **16 GB RAM, giá < 600 USD sẵn vỏ CN & mua dễ tại VN** *(yêu cầu camera xuất H.265)* |
+| **3. RK3588J (16GB) + M.2 Hailo-8** *(ODM Box / Rock 5T + Hailo-8 26T)* | 6 TOPS (RKNN) + **26 TOPS** (Hailo-8) = **32 TOPS** | **16 GB host**<br>Decode 16+ luồng H.264/H.265 + **có Encode & RGA** | **Rất tốt** — chip công nghiệp `RK3588J` (`-40~85°C`); bản Hailo Key A+E không tranh khe NVMe | **Tốt** — `HailoRT` cho Vision; Voice/PdM/FP16 FaceRecog trên RK3588J | **455 – 560** | **Vào chung kết (Hướng 3B)** — Mạnh nhất về Video (H.264 + Encode + RGA) & CPU 8 nhân |
+| **4. RK3588J (16GB) + M.2 Axera AX8850** *(Radxa Rock 5T / ODM Box + Radxa AX-M1)* | 6 TOPS (RKNN) + **24 TOPS** (AX8850) = **30 TOPS** | **16 GB host + 8 GB trên card**<br>Decode 16+ luồng + **có Encode** | **Rất tốt** — cần 2 khe Key M hoặc SATA + Key M | **Khá** — `AXCL/Pulsar2` chạy cả Vision + Whisper/SenseVoice; chưa bán tại VN | **400 – 520** | **Dự phòng OEM lớn (Hướng 3A)** — Hiệu năng/giá tốt nhất nhưng thiếu kênh bán tại VN |
+| **5. Orange Pi 6 / Radxa Orion O6** *(CIX P1 / CD8180)* | 12-core Armv9<br>**~30 TOPS NPU** | **16–32 GB LPDDR5**<br>Decode 8K | **Chưa sẵn** — chủ yếu SBC/Mini-ITX thương mại, thiếu vỏ MRL 24VDC | **Còn non** — CIX NOE SDK rất mới, rủi ro kẹt operator giống A733 VIPLite | 250 – 400 *(chưa vỏ CN)* | **Tạm hoãn** — Chỉ nên mua 1 board theo dõi R&D |
+| **6. Orange Pi AIpro (20T)** *(Huawei Ascend 310B)* | 4-core TaiShan<br>**20 TOPS INT8** | **12–24 GB**<br>DVPP decode rất khỏe | **Chưa sẵn** — board gốc có quạt, nguồn 20V Type-C | **Trung bình–Khá** — CANN SDK đóng, chủ yếu tiếng Trung; CPU 4 nhân yếu cho All-in-one | 250 – 350 *(chưa vỏ CN)* | **Không ưu tiên** — CPU yếu & rủi ro nhạy cảm thương hiệu Huawei ở dự án FDI |
+| **7. Radxa Fogwise AirBox** *(Sophgo SG2300X / BM1684X)* | 8× Cortex-A53<br>**24 TOPS** | **16 GB**<br>Decode 16–32 luồng | **Khá** — sẵn vỏ nhôm CNC (nguồn 12V) | **Trung bình** — TPU-MLIR chạy tốt AI nhưng **CPU 8×A53 quá yếu** cho DB + Node + PdM | 250 – 320 | **Loại** — Nghẽn CPU khi chạy All-in-one |
+| **8. D-Robotics RDK S100 / Radxa AIRbox Q900** | 80 TOPS (BPU) / 200 TOPS (IQ-9075) | 12 GB / 36 GB | **Chưa** — thiên về devkit / box có quạt | SDK đặc thù (OpenExplorer / Qualcomm QNN) | 599 – 850 | **Loại cho lô đầu** — Vượt ngân sách khi đóng gói công nghiệp fanless 24VDC |
 
 ---
 
@@ -103,21 +104,43 @@ Số liệu vận hành thực tế 15 ngày của phần mềm hiện tại (`f
 
 ---
 
-### 4.3. Phân tích chuyên sâu Hướng 2: **Rockchip RK3588J (16 GB Industrial) + Card M.2 AI**
+### 4.3. Phân tích chuyên sâu Hướng 2: **Raspberry Pi CM5 (16 GB) + Hailo-8 (26 TOPS)** *(PoC bằng Pi 5 + AI HAT+)*
+
+**Điểm nổi bật:** Đây là phương án duy nhất đạt **box công nghiệp fanless 24 VDC hoàn chỉnh sẵn vỏ + 16 GB RAM + Hailo-8 26 TOPS ngay dưới trần 600 USD** mà không cần tự thiết kế carrier board.
+
+- **Bản PoC/Lab (mua nhanh tại VN):** `Raspberry Pi 5 16GB` + `Raspberry Pi AI HAT+ (26 TOPS, Hailo-8)`. Tích hợp Hailo-8 chính chủ trên Raspberry Pi OS cực nhàn (`apt install hailo-all`, không phải tự biên dịch kernel module), **tương thích nhị phân 100%** với bản công nghiệp CM5.
+  - **Lý do KHÔNG lắp trực tiếp Pi 5 + AI HAT+ vào tủ MRL thương mại:** (1) Chỉ có **1 cổng PCIe x1 FFC** → cắm `AI HAT+` là mất khe NVMe SSD (không dùng microSD 24/7); (2) Nguồn 5V/5A USB-C, dải nhiệt thương mại `0~50°C`, `AI HAT+` che kín mặt trên khiến không thể làm fanless ở 55°C (quạt Active Cooler dễ kẹt bụi); (3) Cáp dẹt FFC dễ lỏng khi rung, không có RS485 cách ly.
+- **Bản thương mại công nghiệp (< 600 USD):** **Seeed reComputer Industrial R2135 / R2145** *(dùng Compute Module 5 — cùng chip BCM2712 4× Cortex-A76 @ 2,4 GHz)*:
+  - **RAM & Lưu trữ:** **16 GB LPDDR4X + 64 GB eMMC onboard + khe M.2 NVMe** (giải quyết triệt để nút thắt lưu trữ của Pi 5).
+  - **Chuẩn tủ MRL:** Vỏ nhôm **fanless IP40 (-20°C ~ +65°C)**, nguồn **9–36 VDC (24 VDC)**, **RS485 cách ly**, Dual Ethernet, **Hardware Watchdog**, RTC, DIN-rail, cam kết nguồn cung đến **2036**.
+  - **Giá tham khảo:** **430 – 585 USD** (bản AI Box `R2135/R2145` tùy cấu hình RAM/eMMC; bản nhiều I/O `R2045` giá cao hơn ~750–950 USD).
+
+**2 Ràng buộc kỹ thuật bắt buộc lưu ý trên BCM2712 (Pi 5 / CM5):**
+1. **Chỉ có giải mã phần cứng H.265 (HEVC 4K60) — KHÔNG có giải mã cứng H.264 và KHÔNG có Encode cứng:**
+   - **Bắt buộc cấu hình cả 4 camera IP trong cabin xuất chuẩn H.265 (HEVC)** để giải mã bằng phần cứng (nếu để H.264 sẽ phải decode bằng CPU, ngốn mạnh 4 nhân A76).
+   - `EventVideoRecorder` dùng remux copy trực tiếp từ RTSP (0% CPU/GPU), giống Jetson Orin Nano.
+2. **CPU 4 nhân (`4× A76`) & không có RGA phần cứng:**
+   - Vision (YOLO + SCRFD + FaceRecog + Liveness) chạy hoàn toàn trên **Hailo-8 (26 TOPS)**; bước letterbox `640×640` chạy CPU NEON (~12–20% tổng 4 nhân cho 4 luồng). Cần kiểm chứng độ tải CPU ở PoC khi chạy đồng thời 4 luồng Vision + Sherpa-ONNX Voice + PdM FFT + PostgreSQL/MongoDB.
+
+---
+
+### 4.4. Phân tích chuyên sâu Hướng 3: **Rockchip RK3588J (16 GB Industrial) + Card M.2 AI**
+
+*(Lưu ý sự khác biệt giữa `RK3588` thương mại trên Orange Pi 5 Plus/Max và `RK3588J` công nghiệp: tương thích chân FCBGA-1088 và SDK 100%, nhưng `RK3588J` đạt dải nhiệt `-40~85°C` với xung an toàn `1,6 GHz Normal / 2,0 GHz Overdrive` cho độ bền 24/7 5–10 năm, đi kèm linh kiện bo mạch công nghiệp 9–36 VDC thay vì 5V USB-C.)*
 
 **Cấu hình phần cứng đề xuất (< 600 USD):**
-- **Lựa chọn 2-ODM (Box công nghiệp bán sẵn):** Box fanless `RK3588J` (`-40~85°C`, 16 GB RAM, 64 GB eMMC, 9–36 VDC, 2× GbE, 2× RS485 cách ly, DIN-rail, có sẵn **2 khe M.2** hoặc **1 khe M.2 Key M + 1 cổng SATA 3.0**) từ nhà cung cấp công nghiệp/Forlinx OEM (~250–340 USD) + Card M.2 AI + SSD công nghiệp 256 GB (~40–50 USD). *(Tham chiếu thương hiệu TQ bán lẻ: Firefly EC-A3588JQ / EC-I3588J giá lẻ ~499–679 USD, phù hợp làm mốc đối chứng.)*
-- **Lựa chọn 2-OEM (Tự đóng gói thương hiệu DAT Group):** **Radxa Rock 5T (bản RK3588J 16 GB, có sẵn 2× M.2 Key M + 2× 2.5GbE)** (~270–310 USD) + **Card M.2 AI** + **NVMe 256 GB công nghiệp** (~40 USD) + **vỏ nhôm fanless CNC** (áp nhiệt cả SoC lẫn M.2) + mạch nguồn 24V→12V cách ly + Eth-RS485 cách ly (~90–120 USD) → **Tổng ~510–580 USD**.
+- **Lựa chọn 3-ODM (Box công nghiệp bán sẵn):** Box fanless `RK3588J` (`-40~85°C`, 16 GB RAM, 64 GB eMMC, 9–36 VDC, 2× GbE, 2× RS485 cách ly, DIN-rail, có sẵn **2 khe M.2** hoặc **1 khe M.2 Key M + 1 cổng SATA 3.0**) từ nhà cung cấp công nghiệp/Forlinx OEM (~250–340 USD) + Card M.2 AI + SSD công nghiệp 256 GB (~40–50 USD). *(Tham chiếu thương hiệu TQ bán lẻ: Firefly EC-A3588JQ / EC-I3588J giá lẻ ~499–679 USD, phù hợp làm mốc đối chứng.)*
+- **Lựa chọn 3-OEM (Tự đóng gói thương hiệu DAT Group):** **Radxa Rock 5T (bản RK3588J 16 GB, có sẵn 2× M.2 Key M + 2× 2.5GbE)** (~270–310 USD) + **Card M.2 AI** + **NVMe 256 GB công nghiệp** (~40 USD) + **vỏ nhôm fanless CNC** (áp nhiệt cả SoC lẫn M.2) + mạch nguồn 24V→12V cách ly + Eth-RS485 cách ly (~90–120 USD) → **Tổng ~510–580 USD**.
 
 **Lựa chọn thanh M.2 AI & Cạm bẫy khe cắm:**
-- **Radxa AICore AX-M1 (Axera AX8850 — 24 TOPS INT8, 8 GB RAM riêng, VPU 16 kênh, ≤ 8 W, ~100–120 USD):**
-  - Chuẩn **M.2 2280 Key M** (trùng chuẩn khe NVMe!). Bắt buộc bo mạch phải có **2 khe M.2 Key M** (như Rock 5T) hoặc dùng **SATA SSD / eMMC 128 GB** cho OS+DB để nhường khe Key M cho AX-M1.
-  - Hỗ trợ Transformer native → chạy được cả **Vision** lẫn **Whisper / SenseVoice / MeloTTS** trực tiếp trên card mà không ăn vào 16 GB RAM host.
-- **Hailo-8 M.2 (26 TOPS INT8, ~2,5 W điển hình / đỉnh 8,6 W, ~150–180 USD):**
+- **Hailo-8 M.2 (Hướng 3B — 26 TOPS INT8, ~2,5 W điển hình / đỉnh 8,6 W, ~150–180 USD):**
   - Có bản **Key A+E (2230)** cắm được vào khe Wi-Fi (không tranh khe NVMe Key M!).
   - Tối ưu cực tốt cho Vision (`HailoRT`, Model Zoo chuẩn quốc tế, ít rào cản thương hiệu ở dự án FDI); Voice ASR & PdM chạy trên CPU/NPU của RK3588J.
+- **Radxa AICore AX-M1 (Hướng 3A — Axera AX8850, 24 TOPS INT8, 8 GB RAM riêng, VPU 16 kênh, ≤ 8 W, ~100–120 USD):**
+  - Chuẩn **M.2 2280 Key M** (trùng chuẩn khe NVMe!). Bắt buộc bo mạch phải có **2 khe M.2 Key M** (như Rock 5T) hoặc dùng **SATA SSD / eMMC 128 GB** cho OS+DB để nhường khe Key M cho AX-M1.
+  - Hỗ trợ Transformer native → chạy được cả **Vision** lẫn **Whisper / SenseVoice / MeloTTS** trực tiếp trên card mà không ăn vào 16 GB RAM host.
 
-**Phân bổ tải cho 4 thang đồng thời trên Hướng 2:**
+**Phân bổ tải cho 4 thang đồng thời trên Hướng 3:**
 
 | Khối tác vụ | Với **Axera AX8850 (AX-M1)** | Với **Hailo-8 (26 TOPS)** |
 |---|---|---|
@@ -144,7 +167,7 @@ Số liệu vận hành thực tế 15 ngày của phần mềm hiện tại (`f
 ### 5.2. Node Cabin (Camera IP + Voice Floor Calling + PdM cabin)
 Do cabin thang máy là hộp kim loại kín cộng hưởng vang mạnh kèm tiếng quạt/động cơ và loa thông báo tầng, **bắt buộc xử lý khử vọng (AEC) + lọc ồn (NS) + Beamforming bằng DSP cứng ngay tại cabin** trước khi truyền audio về Edge Box.
 
-- **Camera IP (1 chiếc/cabin):** Dome/pinhole IP PoE 2 MP (1080p@25fps), góc rộng 2,8 mm, WDR ≥ 120 dB chống ngược sáng từ sảnh, H.264 ổn định RTSP (~45–70 USD).
+- **Camera IP (1 chiếc/cabin):** Dome/pinhole IP PoE 2 MP (1080p@25fps), góc rộng 2,8 mm, WDR ≥ 120 dB chống ngược sáng từ sảnh, hỗ trợ cả **H.264 và H.265 (HEVC)** ổn định RTSP (~45–70 USD). *(Bắt buộc bật H.265 nếu dùng Hướng 2: CM5 + Hailo-8.)*
 - **Node Voice + IMU Cabin:**
   - **Giai đoạn 1 (COTS lắp nhanh):**
     - Micro array có DSP cứng: **Seeed ReSpeaker XVF3800 4-Mic Array** (chip XMOS XVF3800: full-duplex AEC, beamforming, de-reverberation, lọc ồn tĩnh, AGC 60 dB; ~45–60 USD) + loa 3–5 W.
@@ -163,9 +186,9 @@ Do cabin thang máy là hộp kim loại kín cộng hưởng vang mạnh kèm t
 ## 6. Yêu cầu cơ khí, nhiệt, lưu trữ & độ tin cậy 24/7 trong tủ MRL
 
 1. **Thiết kế tản nhiệt fanless ở môi trường 55°C (không khí tĩnh):**
-   - Tổng công suất tải đỉnh: **~25 W** (Jetson Orin Nano Super) hoặc **~20–22 W** (RK3588J + M.2 AI).
-   - Tận dụng cơ chế **`door_inference`** sẵn có trong codebase (chỉ chạy AI khi cửa mở/có người; cửa đóng giảm về mức nghỉ) giúp công suất trung bình thực tế chỉ quanh **~10–14 W**.
-   - **Bắt buộc đối với Hướng 2 (RK3588J + M.2):** Vỏ nhôm fanless phải có **2 mặt tiếp xúc nhiệt (thermal pad) riêng biệt** — 1 ép trực tiếp từ SoC RK3588J, 1 ép trực tiếp từ chip **M.2 AX8850 / Hailo-8** ra thân vỏ nhôm tản nhiệt (tránh treo PCIe/throttle khi thanh M.2 vượt 85°C trong hộp kín).
+   - Tổng công suất tải đỉnh: **~25 W** (Jetson Orin Nano Super), **~15–18 W** (CM5 + Hailo-8 — mát nhất!) hoặc **~20–22 W** (RK3588J + M.2 AI).
+   - Tận dụng cơ chế **`door_inference`** sẵn có trong codebase (chỉ chạy AI khi cửa mở/có người; cửa đóng giảm về mức nghỉ) giúp công suất trung bình thực tế chỉ quanh **~8–14 W**.
+   - **Bắt buộc đối với Hướng 3 (RK3588J + M.2):** Vỏ nhôm fanless phải có **2 mặt tiếp xúc nhiệt (thermal pad) riêng biệt** — 1 ép trực tiếp từ SoC RK3588J, 1 ép trực tiếp từ chip **M.2 AX8850 / Hailo-8** ra thân vỏ nhôm tản nhiệt (tránh treo PCIe/throttle khi thanh M.2 vượt 85°C trong hộp kín).
 2. **Lưu trữ công nghiệp chịu ghi 24/7:**
    - Tuyệt đối không dùng thẻ nhớ microSD cho vận hành thương mại. Dùng **SSD NVMe hoặc SATA công nghiệp 256–512 GB** (chuẩn pSLC hoặc 3D TLC high-TBW, dải nhiệt `-40~85°C`) để gánh đồng thời SQLite WAL, time-series PdM, log hệ thống và ảnh sự kiện.
 3. **Đóng băng OS/Kernel & Watchdog phần cứng:**
@@ -176,18 +199,18 @@ Do cabin thang máy là hộp kim loại kín cộng hưởng vang mạnh kèm t
 
 ## 7. Ước tính BOM tổng quan cho cụm 4 thang máy (Giai đoạn 1 — COTS)
 
-| Hạng mục | SL (4 thang) | Hướng 1: Jetson Orin Nano 8GB OEM (USD) | Hướng 2A: RK3588J + AX8850 (USD) | Hướng 2B: RK3588J + Hailo-8 (USD) |
+| Hạng mục | SL (4 thang) | Hướng 1: Jetson Orin Nano 8GB OEM (USD) | Hướng 2: CM5 16GB + Hailo-8 (`Seeed R2135`) (USD) | Hướng 3B: RK3588J + Hailo-8 (USD) |
 |---|---:|---:|---:|---:|
-| **Edge AI Box trung tâm** *(fanless 24VDC + 256 GB SSD CN)* | 1 | 460 – 580 | **400 – 520** | 455 – 560 |
+| **Edge AI Box trung tâm** *(fanless 24VDC + SSD/eMMC CN)* | 1 | 460 – 580 | **430 – 585** *(sẵn vỏ CN)* | 455 – 560 |
 | **Switch PoE CN + Nguồn DIN-rail 24V/48V + RS485 cách ly** | 1 bộ | 160 – 240 | 160 – 240 | 160 – 240 |
 | **Camera IP PoE 1080p WDR trong cabin** | 4 | 180 – 280 | 180 – 280 | 180 – 280 |
 | **Node Voice + IMU cabin (COTS: XVF3800 + PoE host + loa + IMU)** | 4 | 340 – 460 | 340 – 460 | 340 – 460 |
 | **Node PdM phòng máy (cảm biến rung 1–10 kHz + nhiệt/dòng)** | 4 | 400 – 720 | 400 – 720 | 400 – 720 |
-| **Tổng cộng cụm 4 thang** *(chưa gồm cầu nối cải tạo)* | | **1.540 – 2.280** | **1.480 – 2.220** | **1.535 – 2.260** |
-| **Bình quân mỗi thang máy** | | **~385 – 570 / thang** | **~370 – 555 / thang** | **~384 – 565 / thang** |
+| **Tổng cộng cụm 4 thang** *(chưa gồm cầu nối cải tạo)* | | **1.540 – 2.280** | **1.510 – 2.285** | **1.535 – 2.260** |
+| **Bình quân mỗi thang máy** | | **~385 – 570 / thang** | **~378 – 571 / thang** | **~384 – 565 / thang** |
 | *(Tùy chọn thang cải tạo)* Cầu nối không dây / 2-wire PoE | 4 cặp | *+180 – 260* | *+180 – 260* | *+180 – 260* |
 
-*(Ở Giai đoạn 2, khi chuyển Node Voice+IMU cabin và Node PdM phòng máy sang PCB OEM của DAT Group, dự kiến giảm thêm ~30–40% chi phí phần theo từng thang.)*
+*(Ghi chú: Hướng 3A `RK3588J + AX8850` có Edge Box rẻ hơn khoảng ~50–60 USD, tổng cụm ~1.480–2.220 USD, nhưng chỉ phù hợp khi tự nhập OEM số lượng lớn từ TQ. Ở Giai đoạn 2, khi chuyển Node Voice+IMU cabin và Node PdM phòng máy sang PCB OEM của DAT Group, dự kiến giảm thêm ~30–40% chi phí phần theo từng thang.)*
 
 ---
 
@@ -201,6 +224,8 @@ Một thực tế quan trọng khi chuyển từ thiết kế trên giấy sang 
 |---|---|---|---|---|
 | **NVIDIA Jetson Orin Nano 8GB** *(DevKit / Super Kit / SoM)* | **Rất cao (sẵn kệ)** | **Hshop.vn**, **MLAB (`mlab.com.vn`)**, **Điện tử ProE (`proe.vn`)** | Có hóa đơn VAT; B2B qua nhà phân phối có CO/CQ | **1–3 ngày** (sẵn hàng); dễ mua máy dự phòng & đổi mới |
 | **Seeed reComputer Industrial J3011** *(Jetson Orin Nano 8GB fanless 24VDC)* | **Cao (đặt dự án / phân phối chính hãng)** | **EMIN Việt Nam (`emin.vn`)**, **Điện tử ProE (`proe.vn`)** | **Đầy đủ VAT + CO/CQ** theo lô dự án | **1–3 tuần** (nếu đặt lô); có pháp nhân VN hỗ trợ bảo hành |
+| **Raspberry Pi 5 (16GB) + AI HAT+ (26T Hailo-8)** *(dùng cho PoC/Lab)* | **Cao** *(riêng Pi 5 16GB có đợt khan hàng theo thị trường)* | **Hshop.vn**, **MLAB (`mlab.com.vn`)**, **Điện tử ProE (`proe.vn`)** | Có hóa đơn VAT | **1–5 ngày** (`AI HAT+ 26T` ~2,4–3,8 triệu VNĐ); **chỉ dùng PoC**, không lắp tủ MRL |
+| **Seeed reComputer Industrial R2135 / R2145** *(CM5 16GB + Hailo-8 fanless 24VDC)* | **Cao (đặt dự án qua ĐL Seeed VN)** | **EMIN Việt Nam (`emin.vn`)**, **Điện tử ProE (`proe.vn`)**, Mouser VN | **Đầy đủ VAT + CO/CQ** theo lô dự án | **1–3 tuần**; vòng đời hãng cam kết đến **2036**, bảo hành qua ĐL VN |
 | **IPC Công nghiệp Fanless 24VDC** *(Advantech, AAEON, Cincoze, Nexcom — Jetson hoặc Intel)* | **Rất cao (phân phối B2B chính thức)** | **Advantech VN**, **IPC247**, **Icomteck**, **BrandPC VN**, **MC&TT** | **Đầy đủ VAT + CO/CQ** chuẩn hồ sơ thầu | **1–4 tuần**; bảo hành hãng 2–3 năm tại VN *(giá thường cao hơn trần 600 USD)* |
 | **RK3588 bản thương mại** *(Orange Pi 5 / 5 Plus / 5 Max / 5 Ultra — 16 GB)* | **Cao (đại lý chính hãng VN)** | **Orange Pi Việt Nam (`orangepi.vn`)**, **Hshop.vn**, **ProE** | Có hóa đơn VAT, bảo hành trong nước | **1–3 ngày**; **nhưng chỉ là bản thương mại (`0~70°C`, nguồn 5V)** — dùng tốt cho PoC, không phải box công nghiệp MRL |
 | **RK3588J bản công nghiệp** *(Radxa Rock 5T / Firefly EC-A3588JQ / Forlinx / Box ODM 24VDC)* | **Thấp (không sẵn bán lẻ tại VN)** | Phải **nhập khẩu B2B trực tiếp từ Trung Quốc** (Firefly, Forlinx, Allnet China, Arace Tech hoặc xưởng IPC Thâm Quyến) | Cần DAT Group đứng tên nhập khẩu chính ngạch (hoặc ủy thác XNK) để có tờ khai + CO | **2–4 tuần**; RMA phải gửi ngược sang TQ → bắt buộc dự phòng tồn kho (spare stock) 10–15% |
@@ -214,34 +239,36 @@ Một thực tế quan trọng khi chuyển từ thiết kế trên giấy sang 
 
 Khi đưa yếu tố **mua hàng tại Việt Nam** vào ma trận quyết định, thứ tự ưu tiên giữa các phương án thay đổi rất rõ:
 
-1. **Lợi thế vượt trội về mua hàng tại VN thuộc về Hướng 1 (`Jetson Orin Nano 8GB`):**
-   - Cả bộ kit PoC (`Hshop`, `MLAB`, `ProE`), module SoM, lẫn bản công nghiệp fanless 24VDC hoàn chỉnh (`Seeed reComputer Industrial J3011` qua `EMIN` / `ProE`) đều **mua được trực tiếp qua pháp nhân tại Việt Nam**, có VAT/CO-CQ và hỗ trợ kỹ thuật nhanh.
-   - Rất phù hợp cho **Pilot + các lô thương mại đầu tiên (1–20 bộ)** khi chưa muốn ôm quy trình nhập khẩu OEM phức tạp và tồn kho dự phòng lớn.
-2. **Cách triển khai thực tế nếu muốn theo Hướng 2B (`RK3588J + Hailo-8`) mà không bị kẹt nguồn hàng ở giai đoạn PoC:**
+1. **Lợi thế vượt trội về mua hàng tại VN thuộc về Hướng 1 (`Jetson Orin Nano 8GB`) và Hướng 2 (`CM5 16GB + Hailo-8`):**
+   - Cả 2 hướng đều mua được kit PoC ngay trong nước (`Hshop`, `MLAB`, `ProE`) và đặt box công nghiệp fanless 24 VDC hoàn chỉnh của **Seeed Studio (`J3011` / `R2135`)** qua pháp nhân Việt Nam (**EMIN / ProE**) với đầy đủ **VAT + CO/CQ** và RMA nhanh.
+   - Riêng **Hướng 2 (`Seeed R2135/R2145`)** có thêm lợi thế **giá box công nghiệp sẵn vỏ đã nằm ngay dưới trần 600 USD (~430–585 USD)** kèm **16 GB RAM** (không phải tự thiết kế carrier board ngay từ lô đầu!).
+2. **Cách triển khai thực tế nếu muốn theo Hướng 3B (`RK3588J + Hailo-8`) mà không bị kẹt nguồn hàng ở giai đoạn PoC:**
    - **Bước PoC ngay tại VN (giao hàng trong 2–5 ngày):** Mua **Orange Pi 5 Plus (16 GB + eMMC)** tại `orangepi.vn` / `proe.vn` *(có sẵn khe `M.2 Key M PCIe 3.0 x4` và khe `M.2 Key E PCIe 2.0 x1` + `eMMC socket` + `2× 2.5GbE`, dùng đúng SoC RK3588)* ghép với **Hailo-8 M.2** tại `proe.vn` hoặc `mouser.vn`. Toàn bộ code RKNN/MPP/RGA/HailoRT kiểm chứng trên Orange Pi 5 Plus sẽ chuyển thẳng sang box công nghiệp `RK3588J` sau này.
    - **Bước sản xuất thương mại (lô ≥ 20–50 bộ):** Khi đã chốt kiến trúc sau PoC, DAT Group nhập khẩu chính ngạch B2B lô **box công nghiệp `RK3588J` fanless 24VDC** từ nhà máy ODM TQ (Forlinx / Firefly / xưởng IPC) kèm **tồn kho dự phòng tối thiểu 10–15%**, đồng thời mua **Hailo-8 M.2** chính ngạch qua Mouser/đại lý để kiểm soát CO/CQ.
-3. **Hạ bậc ưu tiên với `Axera AX8850 (Radxa AX-M1)` cho giai đoạn đầu:**
+3. **Hạ bậc ưu tiên với `Axera AX8850 (Radxa AX-M1)` (Hướng 3A) cho giai đoạn đầu:**
    - Dù có hiệu năng/giá rất tốt, việc **không có bất kỳ đại lý chính thức nào tại Việt Nam** khiến `AX-M1` rủi ro cao về lead time, chứng từ thuế/hải quan và thay thế khẩn cấp khi thang máy gặp sự cố. Chỉ nên xem xét `AX-M1` ở giai đoạn quy mô lớn khi DAT Group ký hợp đồng cung ứng OEM trực tiếp với nhà sản xuất và tự quản lý kho linh kiện thay thế tại VN.
 
 ---
 
 ## 9. Kế hoạch PoC kiểm chứng 2 tuần & Tiêu chí Go/No-Go
 
-Để bắt đầu ngay trong tuần mà **không bị chờ nhập hàng quốc tế 3–4 tuần**, khuyến nghị mua trực tiếp tại Việt Nam 2 bộ lab đối chứng (tổng ~700–850 USD):
+Để bắt đầu ngay trong tuần mà **không bị chờ nhập hàng quốc tế 3–4 tuần**, khuyến nghị mua trực tiếp tại Việt Nam các bộ lab đối chứng (tổng ~650–950 USD tùy chọn 2 hay 3 bộ):
 - **Bộ A (Hướng 1 — mua ngay tại Hshop / MLAB / ProE):** 1× `Jetson Orin Nano Super DevKit 8GB` (~249–300 USD tại VN) + 1× `SSD NVMe 256 GB`.
-- **Bộ B (Hướng 2B — mua ngay tại OrangePi.vn + ProE / Mouser VN):** 1× `Orange Pi 5 Plus (16 GB + module eMMC 64–128 GB)` (~180–220 USD) + 1× `Hailo-8 M.2` (~165–200 USD). *(Cùng SoC RK3588 với bản công nghiệp `RK3588J`; nếu muốn test thêm `Radxa AX-M1` có thể đặt quốc tế song song về sau mà không chặn tiến độ PoC.)*
+- **Bộ B (Hướng 2 — mua ngay tại Hshop / MLAB / ProE):** 1× `Raspberry Pi 5 (16 GB)` (~130–160 USD) + 1× `Raspberry Pi AI HAT+ (26 TOPS, Hailo-8)` (~100–150 USD) + `SSD USB 3.0` tạm cho lab *(mô phỏng chính xác phần mềm cho box công nghiệp `Seeed R2135/R2145`; bắt buộc test camera ở chế độ H.265)*.
+- **Bộ C *(tùy chọn cho Hướng 3B)* — mua tại OrangePi.vn + ProE / Mouser VN:** 1× `Orange Pi 5 Plus (16 GB + eMMC)` + 1× `Hailo-8 M.2` *(nếu muốn đối chứng thêm trường hợp camera chỉ có H.264 hoặc cần VPU Encode/RGA)*.
 - **Phụ kiện Voice test (mua ngay tại ProE):** 1× `Seeed ReSpeaker XMOS XVF3800 4-Mic Array with Case` (~50–70 USD).
 
 ### 4 bài đo bắt buộc & ngưỡng đạt (Pass criteria)
 
 | # | Bài đo | Cách thực hiện | Ngưỡng đạt (Pass) |
 |---|---|---|---|
-| **1** | **Vision 4 luồng + Độ chính xác TAR/FAR** | Chạy 4 luồng RTSP 1080p@25fps đồng thời (`YOLOv5s/v8s` + `SCRFD 2.5G` + `FaceRecog FP16/INT8` + `Liveness`), chấm trên tập mẫu People UI hiện tại | ≥ 20 FPS/luồng ổn định; độ trễ P95 từ nhận mặt đến gửi lệnh < 250 ms; **TAR > 75–85%** (cải thiện rõ so với mốc `68,4%` trên A733 uint8), Stranger-FAR ≤ `0,25%` |
-| **2** | **Voice Offline + Vision đồng thời** | Phát 2–3 luồng thoại tiếng Việt có nhiễu nền phòng máy/quạt cabin (thu qua `XVF3800`) song song 4 luồng Vision đang hoạt động | Độ trễ nhận diện lệnh tầng (từ kết thúc câu nói đến phát lệnh) **< 600 ms**; không làm tụt FPS Vision quá 10% |
+| **1** | **Vision 4 luồng + Độ chính xác TAR/FAR** | Chạy 4 luồng RTSP 1080p@25fps đồng thời (`YOLOv5s/v8s` + `SCRFD 2.5G` + `FaceRecog` + `Liveness`), chấm trên tập mẫu People UI hiện tại *(bật H.265 cho Bộ B)* | ≥ 20 FPS/luồng ổn định; độ trễ P95 từ nhận mặt đến gửi lệnh < 250 ms; **TAR > 75–85%** (cải thiện rõ so với mốc `68,4%` trên A733 uint8), Stranger-FAR ≤ `0,25%` |
+| **2** | **Voice Offline + Vision đồng thời** | Phát 2–3 luồng thoại tiếng Việt có nhiễu nền phòng máy/quạt cabin (thu qua `XVF3800`) song song 4 luồng Vision đang hoạt động | Độ trễ nhận diện lệnh tầng (từ kết thúc câu nói đến phát lệnh) **< 600 ms**; không làm tụt FPS Vision quá 10%; CPU 4 nhân của Pi 5/CM5 không bão hòa 100% |
 | **3** | **Soak test 24 giờ (All-in-one + PdM)** | Chạy liên tục 24h: 4× Vision + 4× Voice + giả lập 4× PdM (FFT 10 kHz theo chu kỳ chuyến) + IoT Core + Embody Edge + DB; kèm kịch bản rút/cắm lại mạng camera & nguồn | RAM đỉnh **< 75%** tổng RAM (không OOM, không memory leak tăng dần); driver PCIe/NPU không treo; tự phục hồi 100% sau mất kết nối |
-| **4** | **Kiểm chứng nhiệt Fanless tại 55°C** | Đặt box mẫu công nghiệp (Seeed J3011 hoặc box RK3588J ODM) trong buồng nhiệt 50–55°C (không khí tĩnh), chạy tải mô phỏng giờ cao điểm liên tục 4 giờ | Nhiệt độ SoC **< 85°C**, chip M.2 AI **< 80°C**, SSD NVMe **< 70°C**, không bị thermal throttling giảm FPS dưới ngưỡng bài 1 |
+| **4** | **Kiểm chứng nhiệt Fanless tại 55°C** | Đặt box mẫu công nghiệp (`Seeed J3011`, `Seeed R2135` hoặc box `RK3588J`) trong buồng nhiệt 50–55°C (không khí tĩnh), chạy tải mô phỏng giờ cao điểm liên tục 4 giờ | Nhiệt độ SoC **< 85°C**, chip M.2 AI **< 80°C**, SSD NVMe **< 70°C**, không bị thermal throttling giảm FPS dưới ngưỡng bài 1 |
 
 ### Nguyên tắc ra quyết định sau PoC
-- **Chọn Hướng 1 (Jetson Orin Nano 8GB — Pilot bằng Seeed J3011 tại EMIN/ProE → OEM fanless < 600 USD khi nhân rộng)** nếu bài test #3 chứng minh tầng DB tinh gọn (bỏ MongoDB) chạy ổn định ở mức **< 5,8 GB / 8 GB RAM** — đây là hướng **dễ mua hàng, dễ bảo hành tại Việt Nam và tốc độ R&D nhanh nhất**.
-- **Chọn Hướng 2B (RK3588J 16GB ODM + Hailo-8 M.2)** nếu bài test #3 cho thấy 8 GB RAM trên Jetson quá chật cho All-in-one (cần giữ nguyên toàn bộ stack DB + ghi video VPU Encode), và DAT Group sẵn sàng nhập khẩu B2B lô box `RK3588J` từ TQ kèm 10–15% hàng dự phòng RMA.
-- **Chỉ xem xét Hướng 2A (RK3588J + Axera AX8850)** ở quy mô sản xuất lớn khi DAT Group làm việc OEM trực tiếp với nhà máy TQ và tự chủ hoàn toàn kho linh kiện thay thế tại Việt Nam.
+- **Chọn Hướng 2 (`Seeed reComputer Industrial R2135/R2145` — CM5 16GB + Hailo-8 26T)** nếu bài test #1 và #2 đạt ngưỡng với camera **H.265** và CPU 4×A76 còn dư tải — đây là phương án **cân bằng nhất: sẵn box công nghiệp 24 VDC dưới 600 USD ngay từ lô đầu, dư 16 GB RAM, cài Hailo-8 cực dễ và mua chính ngạch tại Việt Nam**.
+- **Chọn Hướng 1 (`Jetson Orin Nano 8GB` — Pilot `Seeed J3011` → OEM fanless < 600 USD)** nếu cần hỗ trợ cả camera **H.264 cũ**, cần chạy các model Transformer/ASR nặng trên CUDA và bài test #3 chứng minh tầng DB tinh gọn (bỏ MongoDB) chạy an toàn **< 5,8 GB / 8 GB RAM**.
+- **Chọn Hướng 3B (`RK3588J 16GB ODM + Hailo-8 M.2`)** nếu bắt buộc vừa cần **16 GB RAM**, vừa cần **giải mã H.264 + mã hóa video cứng (VPU Encode) + CPU 8 nhân**, và DAT Group sẵn sàng nhập khẩu B2B lô box `RK3588J` từ TQ kèm 10–15% tồn kho RMA.
+- **Chỉ xem xét Hướng 3A (`RK3588J + Axera AX8850`)** ở quy mô sản xuất lớn khi DAT Group làm việc OEM trực tiếp với nhà máy TQ và tự chủ hoàn toàn kho linh kiện thay thế tại Việt Nam.
