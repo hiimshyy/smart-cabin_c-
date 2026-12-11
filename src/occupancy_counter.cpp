@@ -127,14 +127,23 @@ bool crossing_point_within_segment(const PointF& a, float d_a, const PointF& b, 
 
 OccupancyCounter::OccupancyCounter(OccupancyConfig config, OccupancyState initial_state,
                                    OccupancyStateChangeCallback state_change,
-                                   OccupancyTrackTraceCallback  track_trace)
+                                   OccupancyTrackTraceCallback track_trace, OccupancyLimits limits)
     : cfg_(std::move(config)), count_(std::max(0, initial_state.count)),
       unassigned_occupants_(count_), confidence_(initial_state.confidence),
-      state_change_(std::move(state_change)), track_trace_(std::move(track_trace)) {
-    if (cfg_.max_occupancy > 0 && count_ > cfg_.max_occupancy) {
-        count_                = cfg_.max_occupancy;
-        unassigned_occupants_ = count_;
+      state_change_(std::move(state_change)), track_trace_(std::move(track_trace)), limits_(limits),
+      drift_suspect_(initial_state.drift_suspect) {
+    if (limits_.max_count <= 0 && cfg_.max_occupancy > 0) {
+        limits_.max_count = cfg_.max_occupancy;
+    }
+    limits_.max_count = std::max(0, limits_.max_count);
+    if (limits_.max_count > 0 && count_ > limits_.max_count) {
+        // Defensive: the state holder already sanitizes a loaded file (OCC-R7.3).
+        LOG_WARN("occupancy", "initial count implausible count=%d max=%d; reset", count_,
+                 limits_.max_count);
+        count_                = 0;
+        unassigned_occupants_ = 0;
         confidence_           = OccupancyConfidence::Uncertain;
+        drift_suspect_        = true;
     }
     if (cfg_.is_line_mode()) {
         for (const CountingLine& line : cfg_.lines) {
@@ -187,18 +196,47 @@ std::vector<std::pair<int, std::uint64_t>> OccupancyCounter::collect_track_occup
     return out;
 }
 
-void OccupancyCounter::set_uncertain(const char* /*reason*/) {
+void OccupancyCounter::set_uncertain(const char* reason) {
+    const char* key = reason ? reason : "unspecified";
+    ++uncertain_reasons_[key];
+    // Log the transition only: several reasons fire on every frame while a
+    // condition (RTSP outage, prediction-only tracks) lasts.
+    if (confidence_ == OccupancyConfidence::Certain) {
+        LOG_INFO("occupancy", "uncertain reason=\"%s\" count=%d", key, count_);
+    }
     confidence_ = OccupancyConfidence::Uncertain;
 }
 
-void OccupancyCounter::increment_count_clamped() {
-    if (cfg_.max_occupancy > 0 && count_ >= cfg_.max_occupancy) {
-        count_ = cfg_.max_occupancy;
-        set_uncertain("occupancy reached max_occupancy cap");
-    } else {
-        ++count_;
-        confidence_ = OccupancyConfidence::Certain;
+bool OccupancyCounter::admit_entry() {
+    if (limits_.max_count > 0 && count_ >= limits_.max_count) {
+        ++diagnostics_.over_capacity_entries;
+        drift_suspect_ = true;
+        set_uncertain("entry over capacity");
+        return false;
     }
+    return true;
+}
+
+bool OccupancyCounter::point_in_cabin(float nx, float ny) const {
+    if (cfg_.is_line_mode()) {
+        if (line_geom_.size() != 1 || line_geom_.front().length <= 1e-9f) return false;
+        const LineGeometry& line       = line_geom_.front();
+        const float         margin_eff = std::max(line.hysteresis_margin, SIDE_EPSILON_NORM);
+        const float         dist = dot(PointF{nx - line.p1.x, ny - line.p1.y}, line.inside_normal);
+        return dist >= -margin_eff;
+    }
+    if (zone_geom_.size() != 1) return false;
+    const ZoneGeometry& geometry = zone_geom_.front();
+    const PointF        point{nx, ny};
+    if (point_in_polygon(point, geometry.polygon)) return true;
+    const PointF relative{nx - geometry.centroid.x, ny - geometry.centroid.y};
+    return dot(relative, geometry.inside_dir) > geometry.max_proj + SIDE_EPSILON_NORM;
+}
+
+bool OccupancyCounter::box_foot_in_cabin(const BoxF& box, int frame_w, int frame_h) const {
+    if (frame_w <= 0 || frame_h <= 0) return false;
+    const PointF foot = foot_point_norm(box, frame_w, frame_h);
+    return point_in_cabin(foot.x, foot.y);
 }
 
 void OccupancyCounter::notify_if_changed(int                 previous_count,
@@ -607,18 +645,24 @@ OccupancySnapshot OccupancyCounter::update(const std::vector<TrackView>& tracks,
                     if (crossed_segment) {
                         if (old_side == -1 && raw_side == 1) {
                             if (!state.occupancy_assigned) {
-                                increment_count_clamped();
-                                state.occupancy_assigned = true;
-                                state.occupant_id        = next_occupant_id_++;
-                                state.last_cross_ms      = timestamp_ms;
-                                snapshot.events.push_back({OccupancyEventDirection::Entry, track.id,
-                                                           timestamp_ms, state.occupant_id});
+                                if (admit_entry()) {
+                                    ++count_;
+                                    ++diagnostics_.entries;
+                                    state.occupancy_assigned = true;
+                                    state.occupant_id        = next_occupant_id_++;
+                                    state.last_cross_ms      = timestamp_ms;
+                                    confidence_              = OccupancyConfidence::Certain;
+                                    snapshot.events.push_back({OccupancyEventDirection::Entry,
+                                                               track.id, timestamp_ms,
+                                                               state.occupant_id});
+                                }
                             } else {
                                 set_uncertain("entry observed for an already assigned track");
                             }
                         } else if (old_side == 1 && raw_side == -1) {
                             if (state.occupancy_assigned && count_ > 0) {
                                 --count_;
+                                ++diagnostics_.exits;
                                 const std::uint64_t exiting_occupant = state.occupant_id;
                                 state.occupancy_assigned             = false;
                                 state.occupant_id                    = 0;
@@ -627,6 +671,7 @@ OccupancySnapshot OccupancyCounter::update(const std::vector<TrackView>& tracks,
                                 snapshot.events.push_back({OccupancyEventDirection::Exit, track.id,
                                                            timestamp_ms, exiting_occupant});
                             } else {
+                                ++diagnostics_.unassigned_exits;
                                 state.occupancy_assigned = false;
                                 state.occupant_id        = 0;
                                 set_uncertain("exit observed for an unassigned track");
@@ -757,13 +802,18 @@ OccupancySnapshot OccupancyCounter::update(const std::vector<TrackView>& tracks,
                     movement_crosses_polygon(previous_foot, foot, geometry.polygon);
                 if (crosses_zone && displacement >= geometry.displacement_threshold) {
                     if (skipped_entry && !state.occupancy_assigned) {
-                        increment_count_clamped();
-                        state.occupancy_assigned = true;
-                        state.occupant_id        = next_occupant_id_++;
-                        snapshot.events.push_back({OccupancyEventDirection::Entry, track.id,
-                                                   timestamp_ms, state.occupant_id});
+                        if (admit_entry()) {
+                            ++count_;
+                            ++diagnostics_.entries;
+                            state.occupancy_assigned = true;
+                            state.occupant_id        = next_occupant_id_++;
+                            confidence_              = OccupancyConfidence::Certain;
+                            snapshot.events.push_back({OccupancyEventDirection::Entry, track.id,
+                                                       timestamp_ms, state.occupant_id});
+                        }
                     } else if (skipped_exit && state.occupancy_assigned && count_ > 0) {
                         --count_;
+                        ++diagnostics_.exits;
                         const std::uint64_t exiting_occupant = state.occupant_id;
                         state.occupancy_assigned             = false;
                         state.occupant_id                    = 0;
@@ -771,6 +821,7 @@ OccupancySnapshot OccupancyCounter::update(const std::vector<TrackView>& tracks,
                         snapshot.events.push_back({OccupancyEventDirection::Exit, track.id,
                                                    timestamp_ms, exiting_occupant});
                     } else {
+                        if (skipped_exit) ++diagnostics_.unassigned_exits;
                         set_uncertain("skipped crossing has no matching occupancy assignment");
                     }
                 } else {
@@ -808,11 +859,15 @@ OccupancySnapshot OccupancyCounter::update(const std::vector<TrackView>& tracks,
                         std::max(projection, state.extremum_proj) - state.start_proj;
                     if (displacement >= geometry.displacement_threshold) {
                         if (!state.occupancy_assigned) {
-                            increment_count_clamped();
-                            state.occupancy_assigned = true;
-                            state.occupant_id        = next_occupant_id_++;
-                            snapshot.events.push_back({OccupancyEventDirection::Entry, track.id,
-                                                       timestamp_ms, state.occupant_id});
+                            if (admit_entry()) {
+                                ++count_;
+                                ++diagnostics_.entries;
+                                state.occupancy_assigned = true;
+                                state.occupant_id        = next_occupant_id_++;
+                                confidence_              = OccupancyConfidence::Certain;
+                                snapshot.events.push_back({OccupancyEventDirection::Entry, track.id,
+                                                           timestamp_ms, state.occupant_id});
+                            }
                         } else {
                             set_uncertain("entry observed for an already assigned track");
                         }
@@ -833,6 +888,7 @@ OccupancySnapshot OccupancyCounter::update(const std::vector<TrackView>& tracks,
                     if (displacement >= geometry.displacement_threshold) {
                         if (state.occupancy_assigned && count_ > 0) {
                             --count_;
+                            ++diagnostics_.exits;
                             const std::uint64_t exiting_occupant = state.occupant_id;
                             state.occupancy_assigned             = false;
                             state.occupant_id                    = 0;
@@ -840,6 +896,7 @@ OccupancySnapshot OccupancyCounter::update(const std::vector<TrackView>& tracks,
                             snapshot.events.push_back({OccupancyEventDirection::Exit, track.id,
                                                        timestamp_ms, exiting_occupant});
                         } else {
+                            ++diagnostics_.unassigned_exits;
                             state.occupancy_assigned = false;
                             state.occupant_id        = 0;
                             set_uncertain("exit observed for an unassigned track");
@@ -872,13 +929,11 @@ OccupancySnapshot OccupancyCounter::update(const std::vector<TrackView>& tracks,
 }
 
 void OccupancyCounter::reconcile(int count) {
-    int clamped = std::max(0, count);
-    if (cfg_.max_occupancy > 0 && clamped > cfg_.max_occupancy) {
-        clamped = cfg_.max_occupancy;
-    }
-    count_                = clamped;
+    count_ = std::max(0, count);
+    if (limits_.max_count > 0) count_ = std::min(count_, limits_.max_count);
     unassigned_occupants_ = count_;
     confidence_           = OccupancyConfidence::Certain;
+    drift_suspect_        = false;
     tracks_.clear();
     ghosts_.clear();
     if (state_change_) state_change_(count_, confidence_);
@@ -886,4 +941,11 @@ void OccupancyCounter::reconcile(int count) {
 
 void OccupancyCounter::reconcile_empty() {
     reconcile(0);
+}
+
+void OccupancyCounter::reconcile_visual_empty(double /*timestamp_ms*/) {
+    LOG_INFO("occupancy", "reconcile reason=visual_empty before=%d certain=%d drift=%d", count_,
+             confidence_ == OccupancyConfidence::Certain ? 1 : 0, drift_suspect_ ? 1 : 0);
+    ++diagnostics_.reconcile_visual_empty;
+    reconcile_empty();
 }

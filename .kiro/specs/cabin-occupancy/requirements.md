@@ -55,7 +55,7 @@ Camera cabin có góc nhìn hạn chế và góc chết, không bao phủ toàn 
 
 #### Acceptance Criteria
 
-1. Không tự reset occupancy khi mất track, timeout, hay cửa đóng.
+1. Không tự reset occupancy khi mất track, timeout, hay cửa đóng. **(Sửa W6, 07/12/2026: ngoại lệ duy nhất là OCC-R8 bên dưới, tự về 0 khi cabin trống theo hình ảnh. Chờ anh Sỹ duyệt D1.)**
 2. Giữ occupancy cuối cùng; đánh dấu `Uncertain` khi RTSP outage, tracking chỉ còn prediction, track lost trong zone, track ID churn không rõ, hoặc crossing bị abort.
 3. `Certain` trở lại khi có entry/exit validated hoặc reconcile.
 4. Xử lý track-ID churn bằng ghost state ngắn hạn để tránh double count.
@@ -95,3 +95,36 @@ Camera cabin có góc nhìn hạn chế và góc chết, không bao phủ toàn 
 
 - Zone phải phủ hết cửa camera nhìn thấy; nếu camera không thấy một phần cửa thì count vẫn có thể drift và chuyển Uncertain.
 - Nhiều người chồng lấn thành một track sẽ bị đếm thiếu — cần reconcile ngoài.
+
+## Bổ sung W6 (07/12/2026): sửa drift và chuẩn bị cho SOS-1
+
+Nguồn: spec SC Analyst `02_spec_sua_bo_dem_nguoi_va_SOS1_pet_alone.md`. Mọi ngưỡng là **đề xuất chưa được anh Sỹ chốt**, đặt trong `config/sos1_pet_alone.json` (`--sos1-config`), không hard-code. Chưa có bằng chứng trên board về dòng log `occupancy=1492` gốc.
+
+### OCC-R7: Trần hợp lý
+1. `max_count` (mặc định = `--traffic-cabin-capacity`, 15). Count không vượt `max_count`.
+2. ENTRY khi `count == max_count` không tăng count; đặt `Uncertain` + `drift_suspect`, tăng `occ_over_cap`.
+3. Load state có `count > max_count`: dùng `0/Uncertain`, `drift_suspect`, log `occupancy state implausible count=<n> max=<m>; reset`.
+4. Load state `count > 0` luôn là `Uncertain` (lineage track mất sau restart). **Đổi hợp đồng cũ:** test `count and confidence round trip` nay mong `Uncertain`.
+
+### OCC-R8: Tự về 0 khi cabin trống theo hình ảnh
+1. Khi visual empty liên tục ≥ `empty_reconcile_s` (20 s) và count chưa đáng tin (`count > 0`, `Uncertain` hoặc `drift_suspect`): `reconcile_empty()`, log `reconcile reason=visual_empty before=<n>`, tăng `occ_reconcile`. *(Mở rộng so với spec Analyst, vốn chỉ nói `count > 0`: `0/Uncertain` sau restart/outage cũng được hồi phục, nếu không SOS-1 không bao giờ chạy lại.)*
+2. Visual empty hợp lệ khi: mọi khoảng giữa hai lần YOLO ≤ `empty_max_gap_ms` (1500 ms), không outage, cửa không `DoorOpen`, không person track `Tracked|Lost`, không detection người ≥ `person_thr`. Cửa mở chặn; cửa đóng **không** là bằng chứng.
+3. Cửa sổ tính từ lần thấy người/cửa mở gần nhất, hoặc từ run đầu tiên sau khoảng hở/outage.
+4. Sau reconcile: `Certain`, `drift_suspect=false`, `last_visual_empty_ms` cập nhật.
+
+### OCC-R9: YOLO khi `Idle`
+`Idle` chạy YOLO mỗi `idle_person_interval_ms` (1000 ms); SCRFD/recog không chạy. `0` = tắt (giữ hành vi cũ). Chỉ bật khi có occupancy counter.
+
+### OCC-R10: Chẩn đoán không PII
+Dòng health thêm `occ_in occ_out occ_unassigned_exit occ_over_cap occ_reconcile` (cộng dồn từ lúc khởi động). Mỗi lần `Certain → Uncertain` log `uncertain reason="..."`; mỗi 60 s log `uncertain_reasons <lý_do>=<số lần>,...` nếu có thay đổi.
+
+### OCC-R11: `PresenceView`
+`OccupancyGuard::view()`: `count, certain, drift_suspect, persons_visible, last_person_seen_ms, last_visual_empty_ms, last_yolo_ms`. Chỉ đọc, cập nhật tại ranh giới frame.
+
+## Cập nhật 07/12/2026 theo quyết định anh Sỹ và review QA
+
+- **Sức chứa tối đa 14 người (~1000 kg)** (quyết định anh Sỹ 07/12 10:32): `max_count` mặc định 14 (`config/sos1_pet_alone.json`, `OccupancyGuardConfig`), `--traffic-cabin-capacity` mặc định 14, `TripAssemblerConfig::cabin_capacity` 14. Thay mọi chỗ ghi "15" ở OCC-R7 phía trên.
+- **Khởi động lại luôn `Uncertain`** (QA P1): kể cả state lưu `0/Certain`. Chỉ cửa sổ visual-empty hợp lệ mới trả về `0/Certain`.
+- **Visual-empty hợp lệ cần biết chắc cửa đóng** (QA P0): `guard_door_state()` ánh xạ scheduler sang `GuardDoorState`. Adaptive tắt hoặc scheduler `Degraded` = `Unknown` và **không** reconcile (`require_known_door`, mặc định bật; tắt trong JSON nếu triển khai không có tín hiệu cửa). Trước đây `door_open=false` khi adaptive tắt nên cửa mở vẫn bị reset.
+- **Reconcile tiêu thụ cửa sổ** (QA P0): sau mỗi lần reconcile cửa sổ bắt đầu lại, nên khi pipeline liên tục đánh dấu `Uncertain` (prediction-only, Degraded) vẫn không reconcile ở mỗi lần YOLO.
+- **Hàng đợi SosEvent có người nhận** (QA P1): `SosEventQueue::drain()` và `stats()`; `main.cpp` drain mỗi vòng và log `event queue pushed/delivered/dropped/pending` mỗi 60 s khi có thay đổi. Gửi sang IoT Core vẫn ngoài phạm vi.

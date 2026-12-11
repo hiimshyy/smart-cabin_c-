@@ -607,39 +607,42 @@ static void test_max_occupancy_cap_clamps_state_entry_and_reconcile() {
     OccupancyConfig cfg = make_line_config(LineAnchor::Center, 0.025f, 500.0);
     cfg.max_occupancy   = 14;
 
-    // 1. Persisted stale state > max_occupancy is clamped on startup and marked Uncertain.
+    // 1. Persisted stale state > max_occupancy resets defensively to 0/Uncertain + drift_suspect
+    //    (OCC-R7.3), inheriting cfg.max_occupancy when OccupancyLimits is omitted.
     OccupancyState stale;
     stale.count      = 2322;
     stale.confidence = OccupancyConfidence::Certain;
     OccupancyCounter clamped_counter(cfg, stale);
-    CHECK(clamped_counter.count() == 14 &&
-              clamped_counter.confidence() == OccupancyConfidence::Uncertain,
-          "initial state above max_occupancy clamps to 14 and marks Uncertain");
+    CHECK(clamped_counter.max_count() == 14 && clamped_counter.count() == 0 &&
+              clamped_counter.confidence() == OccupancyConfidence::Uncertain &&
+              clamped_counter.drift_suspect(),
+          "initial state above max_occupancy resets to 0/Uncertain with drift_suspect");
 
-    // 2. Reconcile clamps to [0, max_occupancy] and restores Certain.
+    // 2. Reconcile clamps to [0, max_occupancy], restores Certain, and clears drift_suspect.
     clamped_counter.reconcile(20);
     CHECK(clamped_counter.count() == 14 &&
-              clamped_counter.confidence() == OccupancyConfidence::Certain,
-          "reconcile above max_occupancy clamps to 14");
+              clamped_counter.confidence() == OccupancyConfidence::Certain &&
+              !clamped_counter.drift_suspect(),
+          "reconcile above max_occupancy clamps to 14 and clears drift_suspect");
 
-    // 3. Entry at max_occupancy keeps count at 14, marks Uncertain, and still emits Entry event.
+    // 3. Entry at max_occupancy in line mode is blocked by admit_entry() (OCC-R7.2).
     double ts = 0.0;
     update(clamped_counter, {track_centered(1, 0.50f, 0.40f)}, ts);
     auto snap = update(clamped_counter, {track_centered(1, 0.50f, 0.60f)}, ts);
-    CHECK(snap.count == 14 && snap.confidence == OccupancyConfidence::Uncertain &&
-              snap.events.size() == 1 &&
-              snap.events.front().direction == OccupancyEventDirection::Entry,
-          "entry at max_occupancy clamps count=14 while still emitting Entry event");
+    CHECK(snap.count == 14 && snap.events.empty() &&
+              snap.confidence == OccupancyConfidence::Uncertain &&
+              clamped_counter.drift_suspect() &&
+              clamped_counter.diagnostics().over_capacity_entries == 1,
+          "line mode entry at max_occupancy is rejected by admit_entry()");
 
-    // 4. Subsequent Exit decrements from 14 -> 13 cleanly.
-    ts += 600.0;
-    snap = update(clamped_counter, {track_centered(1, 0.50f, 0.40f)}, ts);
-    CHECK(snap.count == 13 && snap.confidence == OccupancyConfidence::Certain &&
-              snap.events.size() == 1 &&
-              snap.events.front().direction == OccupancyEventDirection::Exit,
-          "exit after clamped entry decrements from 14 to 13");
+    // 4. Visual-empty reconcile resets to 0/Certain and clears drift_suspect.
+    clamped_counter.reconcile_visual_empty(ts);
+    CHECK(clamped_counter.count() == 0 &&
+              clamped_counter.confidence() == OccupancyConfidence::Certain &&
+              !clamped_counter.drift_suspect(),
+          "visual-empty reconcile resets line counter to 0/Certain");
 
-    // 5. Same cap works in v1 zone mode.
+    // 5. Same cfg.max_occupancy inheritance works in v1 zone mode.
     OccupancyConfig zone_cfg = make_config();
     zone_cfg.max_occupancy   = 2;
     OccupancyCounter zone_counter(zone_cfg, OccupancyState{});
@@ -647,11 +650,114 @@ static void test_max_occupancy_cap_clamps_state_entry_and_reconcile() {
     enter(zone_counter, 1, tz);
     enter(zone_counter, 2, tz);
     enter(zone_counter, 3, tz);
-    CHECK(zone_counter.count() == 2 && zone_counter.confidence() == OccupancyConfidence::Uncertain,
-          "zone mode respects max_occupancy cap");
+    CHECK(zone_counter.count() == 2 &&
+              zone_counter.confidence() == OccupancyConfidence::Uncertain &&
+              zone_counter.drift_suspect() && zone_counter.diagnostics().over_capacity_entries == 1,
+          "zone mode inherits cfg.max_occupancy and blocks 3rd entry");
+}
+
+// UT-OCC-4 (OCC-R7.1/R7.2): the 15th consecutive ENTRY stops at max_count 14.
+static void test_capacity_cap_and_drift_suspect() {
+    std::printf("test_capacity_cap_and_drift_suspect\n");
+    OccupancyCounter counter(make_config(), OccupancyState{}, {}, {}, OccupancyLimits{14});
+    double           timestamp = 0.0;
+    for (int id = 1; id <= 14; ++id)
+        enter(counter, id, timestamp);
+    CHECK(counter.count() == 14 && counter.diagnostics().entries == 14 &&
+              counter.diagnostics().over_capacity_entries == 0 && !counter.drift_suspect(),
+          "14 entries fill the cabin without tripping the cap");
+
+    OccupancySnapshot snap;
+    update(counter, {track(15, 0.5f, 0.35f)}, timestamp);
+    update(counter, {track(15, 0.5f, 0.50f)}, timestamp);
+    snap = update(counter, {track(15, 0.5f, 0.70f)}, timestamp);
+    CHECK(counter.count() == 14 && snap.events.empty(), "15th ENTRY does not raise the count");
+    CHECK(counter.diagnostics().over_capacity_entries == 1 && counter.drift_suspect() &&
+              counter.confidence() == OccupancyConfidence::Uncertain,
+          "UT-OCC-4: occ_over_cap=1, Uncertain, drift_suspect");
+    CHECK(counter.uncertain_reason_counts().count("entry over capacity") == 1,
+          "over-capacity is recorded as an Uncertain reason");
+
+    // A clean ENTRY/EXIT does not clear drift_suspect; only a reconcile does.
+    exit_track(counter, 1, timestamp);
+    CHECK(counter.drift_suspect(), "EXIT does not clear drift_suspect");
+    counter.reconcile_visual_empty(timestamp);
+    CHECK(counter.count() == 0 && counter.confidence() == OccupancyConfidence::Certain &&
+              !counter.drift_suspect() && counter.diagnostics().reconcile_visual_empty == 1,
+          "visual-empty reconcile resets to 0/Certain and clears drift_suspect");
+
+    OccupancyState restored;
+    restored.count      = 1492;
+    restored.confidence = OccupancyConfidence::Certain;
+    OccupancyCounter implausible(make_config(), restored, {}, {}, OccupancyLimits{14});
+    CHECK(implausible.count() == 0 && implausible.confidence() == OccupancyConfidence::Uncertain &&
+              implausible.drift_suspect(),
+          "an implausible initial count is reset defensively");
+    OccupancyCounter legacy(make_config(), restored);
+    CHECK(legacy.count() == 1492, "max_count 0 keeps the legacy uncapped behaviour");
+}
+
+// OCC-R10 diagnostics and the Uncertain-reason log.
+static void test_diagnostics_and_uncertain_reasons() {
+    std::printf("test_diagnostics_and_uncertain_reasons\n");
+    OccupancyCounter counter(make_config(), OccupancyState{});
+    double           timestamp = 0.0;
+    enter(counter, 1, timestamp);
+    enter(counter, 2, timestamp);
+    exit_track(counter, 1, timestamp);
+    CHECK(counter.diagnostics().entries == 2 && counter.diagnostics().exits == 1 &&
+              counter.diagnostics().unassigned_exits == 0,
+          "entries/exits are counted");
+
+    // A track born inside an empty (count 0) cabin owns no slot, so its exit
+    // cannot decrement anything: that is occ_unassigned_exit.
+    OccupancyState empty;
+    empty.confidence = OccupancyConfidence::Certain;
+    OccupancyCounter unassigned(make_config(), empty);
+    timestamp = 0.0;
+    update(unassigned, {track(11, 0.5f, 0.70f)}, timestamp);
+    const auto exit_snap = exit_track(unassigned, 11, timestamp);
+    CHECK(unassigned.diagnostics().unassigned_exits == 1 && unassigned.diagnostics().exits == 0 &&
+              unassigned.count() == 0 && exit_snap.events.empty(),
+          "exit of a slot-less track counts as unassigned and never goes below zero");
+
+    OccupancyCounter reasons(make_config(), OccupancyState{});
+    reasons.update({}, 0, 0, 100.0, false, false);
+    reasons.update({}, 0, 0, 200.0, false, false);
+    const auto found = reasons.uncertain_reason_counts().find("frame invalid / RTSP outage");
+    CHECK(found != reasons.uncertain_reason_counts().end() && found->second == 2,
+          "set_uncertain() reasons are counted instead of discarded");
+}
+
+// PET-R1: animal in cabin = foot point in the zone/line band or on the inside (+1) side.
+static void test_point_in_cabin() {
+    std::printf("test_point_in_cabin\n");
+    OccupancyCounter counter(make_config(), OccupancyState{});
+    CHECK(counter.point_in_cabin(0.5f, 0.5f), "zone interior counts as in cabin");
+    CHECK(counter.point_in_cabin(0.5f, 0.85f), "inside side counts as in cabin");
+    CHECK(!counter.point_in_cabin(0.5f, 0.20f), "corridor side is not in cabin");
+    BoxF corridor{0.45f * 640, 0.05f * 480, 0.55f * 640, 0.25f * 480};
+    BoxF inside{0.45f * 640, 0.70f * 480, 0.55f * 640, 0.90f * 480};
+    CHECK(!counter.box_foot_in_cabin(corridor, 640, 480) &&
+              counter.box_foot_in_cabin(inside, 640, 480),
+          "box foot point decides in zone mode");
+    CHECK(!counter.box_foot_in_cabin(inside, 0, 0), "invalid frame size is never in cabin");
+
+    // Line v2 mode (horizontal y=0.5, inside_side=right => +y is inside, margin=0.025).
+    OccupancyCounter line_counter(make_line_config(LineAnchor::BottomCenter, 0.025f, 500.0),
+                                  OccupancyState{});
+    CHECK(line_counter.point_in_cabin(0.5f, 0.50f), "line band center counts as in cabin");
+    CHECK(line_counter.point_in_cabin(0.5f, 0.80f), "line inside (+1) side counts as in cabin");
+    CHECK(!line_counter.point_in_cabin(0.5f, 0.40f), "line outside (-1) side is not in cabin");
+    CHECK(!line_counter.box_foot_in_cabin(corridor, 640, 480) &&
+              line_counter.box_foot_in_cabin(inside, 640, 480),
+          "box foot point decides in line v2 mode");
 }
 
 int main() {
+    test_capacity_cap_and_drift_suspect();
+    test_diagnostics_and_uncertain_reasons();
+    test_point_in_cabin();
     test_entry_exit_duplicate_and_abort();
     test_loss_prediction_outage_and_degraded();
     test_id_churn();

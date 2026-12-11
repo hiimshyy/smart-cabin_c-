@@ -62,6 +62,11 @@ OccupancyStateHolder::~OccupancyStateHolder() {
     close();
 }
 
+void OccupancyStateHolder::set_max_count(int max_count) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    max_count_ = std::max(0, max_count);
+}
+
 void OccupancyStateHolder::reset_state() {
     std::lock_guard<std::mutex> lock(mutex_);
     state_ = OccupancyState{};
@@ -131,6 +136,18 @@ bool OccupancyStateHolder::load(std::string& error, OccupancyLoadStatus* status)
         return false;
     }
 
+    if (max_count_ > 0 && loaded.count > max_count_) {
+        LOG_WARN("occupancy", "occupancy state implausible count=%d max=%d; reset", loaded.count,
+                 max_count_);
+        loaded.count         = 0;
+        loaded.confidence    = OccupancyConfidence::Uncertain;
+        loaded.drift_suspect = true;
+    } else {
+        // Every restart begins Uncertain, an empty cabin included: while the app was down
+        // somebody may have got in or out. Only a valid visual-empty window (OccupancyGuard)
+        // earns 0/Certain back.
+        loaded.confidence = OccupancyConfidence::Uncertain;
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         state_ = loaded;

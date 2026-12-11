@@ -75,7 +75,11 @@
 #include "floor_call_coordinator.h"
 #include "occupancy_config.h"
 #include "occupancy_counter.h"
+#include "occupancy_guard.h"
 #include "occupancy_state.h"
+#include "pet_alone_rule.h"
+#include "sos1_config.h"
+#include "sos_event.h"
 #include "overlay.h"
 #include "socketio_client.h"
 #include "system_metrics.h"
@@ -664,6 +668,29 @@ int main(int argc, char** argv) {
         LOG_INFO("track", "disabled (no --person-model). SCRFD-only pipeline.");
     }
 
+    // SOS-1 / occupancy-guard thresholds: struct defaults < --sos1-config JSON < CLI.
+    Sos1Config sos1_cfg;
+    if (cfg.sos1_config_path && cfg.sos1_config_path[0]) {
+        std::string sos1_error;
+        if (!load_sos1_config(cfg.sos1_config_path, sos1_cfg, sos1_error)) {
+            LOG_ERROR("sos1", "config load failed: %s; using built-in defaults",
+                      sos1_error.c_str());
+            sos1_cfg = Sos1Config{};
+        }
+    }
+    if (cfg.pet_alone_hold_s > 0.0) sos1_cfg.pet.alone_hold_s = cfg.pet_alone_hold_s;
+    if (cfg.pet_alone_enable >= 0) sos1_cfg.pet.enable = cfg.pet_alone_enable == 1;
+    {
+        std::string sos1_error;
+        if (!validate_sos1_config(sos1_cfg, sos1_error)) {
+            LOG_ERROR("sos1", "invalid config after CLI overrides: %s; using built-in defaults",
+                      sos1_error.c_str());
+            sos1_cfg = Sos1Config{};
+        }
+    }
+    const int occupancy_max_count =
+        resolve_max_count(sos1_cfg.occupancy, cfg.traffic_cabin_capacity);
+
     std::unique_ptr<OccupancyStateHolder> occupancy_holder;
     std::unique_ptr<OccupancyCounter>     occupancy_counter;
     if (tracker && cfg.occupancy_config_path && cfg.occupancy_config_path[0]) {
@@ -672,9 +699,13 @@ int main(int argc, char** argv) {
         if (!load_occupancy_config(cfg.occupancy_config_path, occupancy_config, occupancy_error)) {
             LOG_WARN("occupancy", "config load failed: %s", occupancy_error.c_str());
         } else {
+            const int effective_max_count = (occupancy_config.max_occupancy > 0)
+                                                ? occupancy_config.max_occupancy
+                                                : occupancy_max_count;
             occupancy_holder =
                 std::make_unique<OccupancyStateHolder>(resolve_occupancy_state_path(cfg));
             OccupancyLoadStatus load_status = OccupancyLoadStatus::Loaded;
+            occupancy_holder->set_max_count(effective_max_count);
             occupancy_holder->load(occupancy_error, &load_status);
             const OccupancyState  initial = occupancy_holder->get();
             OccupancyStateHolder* holder  = occupancy_holder.get();
@@ -686,13 +717,18 @@ int main(int argc, char** argv) {
                 [](int track_id, int old_side, int new_side, bool in_zone,
                    bool initialized_from_first) {
                     LOG_DEBUG("occupancy-track", "track=%d side=%d->%d zone=%d first=%d", track_id,
-                                          old_side, new_side, in_zone ? 1 : 0, initialized_from_first ? 1 : 0);
-                });
-            LOG_INFO("occupancy", "enabled mode=%s max=%d count=%d confidence=%s",
+                              old_side, new_side, in_zone ? 1 : 0, initialized_from_first ? 1 : 0);
+                },
+                OccupancyLimits{effective_max_count});
+            LOG_INFO("occupancy", "enabled mode=%s count=%d confidence=%s max_count=%d",
                      occupancy_counter->config().is_line_mode() ? "line" : "zone",
-                     occupancy_counter->config().max_occupancy, occupancy_counter->count(),
+                     occupancy_counter->count(),
                      occupancy_counter->confidence() == OccupancyConfidence::Certain ? "certain"
-                                                                                     : "uncertain");
+                                                                                     : "uncertain",
+                     occupancy_counter->max_count());
+            // Persist the sanitized restore (R7.3/R7.4) right away.
+            occupancy_holder->request_save(occupancy_counter->count(),
+                                           occupancy_counter->confidence());
         }
     }
 
@@ -741,8 +777,8 @@ int main(int argc, char** argv) {
             tc.visitor_reid       = cfg.traffic_visitor_reid;
             tc.save_faces         = cfg.traffic_save_faces;
             tc.floor_tolerance_ms = static_cast<double>(cfg.traffic_floor_tolerance_ms);
-            tc.cabin_capacity = (occupancy_counter->config().max_occupancy > 0)
-                                    ? occupancy_counter->config().max_occupancy
+            tc.cabin_capacity = (occupancy_counter->max_count() > 0)
+                                    ? occupancy_counter->max_count()
                                     : cfg.traffic_cabin_capacity;
             tc.session_hex        = traffic_session_hex;
             trip_assembler        = std::make_unique<TripAssembler>(std::move(tc));
@@ -792,6 +828,40 @@ int main(int argc, char** argv) {
     }
     system_metrics.start();
 
+    // OCC-R8 visual-empty reconcile, OCC-R11 presence view and the SOS-1 rule.
+    // The rule needs the counting zone (animal "in cabin") and the counter.
+    std::unique_ptr<OccupancyGuard> occupancy_guard;
+    std::unique_ptr<PetAloneRule>   pet_alone_rule;
+    SosEventQueue                   sos_events(
+        static_cast<std::size_t>(std::max(1, sos1_cfg.pet.event_queue_capacity)));
+    if (occupancy_counter) {
+        occupancy_guard = std::make_unique<OccupancyGuard>(sos1_cfg.occupancy);
+        if (sos1_cfg.pet.enable) {
+            pet_alone_rule = std::make_unique<PetAloneRule>(
+                sos1_cfg.pet, sos1_cfg.occupancy.empty_max_gap_ms, cfg.cabin_id);
+        }
+        LOG_INFO("sos1",
+                 "occupancy guard max_count=%d empty_reconcile_s=%.1f empty_max_gap_ms=%.0f "
+                 "idle_person_interval_ms=%.0f; pet_alone=%s hold_s=%.1f animal_thr=%.2f",
+                 occupancy_max_count, sos1_cfg.occupancy.empty_reconcile_s,
+                 sos1_cfg.occupancy.empty_max_gap_ms, sos1_cfg.occupancy.idle_person_interval_ms,
+                 sos1_cfg.pet.enable ? "on" : "off", sos1_cfg.pet.alone_hold_s, cfg.animal_thr);
+    } else if (sos1_cfg.pet.enable && cfg.sos1_config_path) {
+        LOG_WARN("sos1", "pet_alone disabled: needs --occupancy-config and --person-model");
+    }
+    const auto publish_occupancy_diag = [&]() {
+        if (!occupancy_counter) return;
+        const OccupancyDiagnostics& d = occupancy_counter->diagnostics();
+        SystemOccupancyDiag         snapshot;
+        snapshot.in              = d.entries;
+        snapshot.out             = d.exits;
+        snapshot.unassigned_exit = d.unassigned_exits;
+        snapshot.over_cap        = d.over_capacity_entries;
+        snapshot.reconcile       = d.reconcile_visual_empty;
+        system_metrics.set_occupancy_diag(snapshot);
+    };
+    publish_occupancy_diag();
+
     // ---- 3) Buffers + display --------------------------------------------
     std::vector<uint8_t> npu_input(NPU_INPUT_W * NPU_INPUT_H * 3);
 
@@ -821,9 +891,20 @@ int main(int argc, char** argv) {
     double                     last_cat_alert_ms      = -1e12;
     double                     last_dog_alert_ms      = -1e12;
     AnimalSnapshotWriterConfig animal_cfg;
-    animal_cfg.output_dir = (use_tracker && cfg.animal_dir) ? cfg.animal_dir : "";
+    animal_cfg.output_dir  = (use_tracker && cfg.animal_dir) ? cfg.animal_dir : "";
+    animal_cfg.crop_margin        = sos1_cfg.pet.snapshot_crop_margin;
+    animal_cfg.max_crop_area_frac = sos1_cfg.pet.snapshot_max_area_frac;
+    animal_cfg.max_crops          = sos1_cfg.pet.snapshot_max_crops;
     AnimalSnapshotWriter animal_writer(std::move(animal_cfg));
     animal_writer.start();
+    // anh Sy 07/12: no image of people is stored. A snapshot is only taken when no person is in
+    // the frame: nothing detected this run (the Byte tracker decodes down to person_low_thr) and
+    // no live or recently lost track. The writer then keeps only the animal crop.
+    auto frame_has_people = [&]() {
+        return !animal_snapshot_allowed(persons.size(),
+                                        tracker ? tracker->active_tracks().size() : 0);
+    };
+    std::uint64_t snapshots_skipped_people = 0;
 
     cv::Mat frame, aligned;
     double  fps                 = 0.0;
@@ -847,7 +928,19 @@ int main(int argc, char** argv) {
     const bool                            adaptive =
         cfg.adaptive_inference && use_resident_db && use_tracker && cfg.iot_ws && cfg.iot_ws[0];
     DoorInferenceScheduler door_scheduler;
+    // OCC-R9: keep YOLO alive at a low rate in Idle only when SOS-1 is enabled
+    // or the counter still needs visual-empty reconcile; once 0/Certain with SOS-1
+    // off, Idle rests at 0 Hz to keep Orange Pi thermals low.
+    if (occupancy_counter) {
+        const bool need_idle_yolo =
+            (pet_alone_rule != nullptr) || occupancy_counter->needs_reconcile();
+        door_scheduler.set_idle_person_interval_ms(
+            need_idle_yolo ? sos1_cfg.occupancy.idle_person_interval_ms : 0.0);
+    }
     DoorInferenceState     previous_door_state      = DoorInferenceState::Degraded;
+    double                 next_reason_log_ms       = now_ms() + 60000.0;
+    std::uint64_t          last_reason_total        = 0;
+    std::uint64_t          last_sos_pushed          = 0;
     bool                   door_state_logged        = false;
     double                 next_occupancy_update_ms = occupancy_counter ? now_ms() + 1000.0 : -1.0;
     OccupancySnapshot      occ_update;
@@ -1091,12 +1184,60 @@ int main(int argc, char** argv) {
 
         drain_traffic_inputs(now_ms());
 
+        // SOS events: the delivery side (IoT Core) is out of scope for W6. Drain the bounded queue
+        // once per loop so nothing sits in it unseen, and log the counters below.
+        {
+            std::vector<SosEvent> handed_over;
+            if (sos_events.drain(handed_over) > 0) {
+                for (const SosEvent& event : handed_over) {
+                    LOG_DEBUG("sos1", "event type=%d phase=%d cabin=%d ts_ms=%.0f",
+                              static_cast<int>(event.type), static_cast<int>(event.phase),
+                              event.cabin_id, event.ts_ms);
+                }
+            }
+        }
+
+        // Why the count is Uncertain: cumulative reason counts, once a minute
+        // and only when something changed.
+        if (occupancy_counter && now_ms() >= next_reason_log_ms) {
+            next_reason_log_ms = now_ms() + 60000.0;
+            std::uint64_t total = 0;
+            std::string   summary;
+            for (const auto& entry : occupancy_counter->uncertain_reason_counts()) {
+                total += entry.second;
+                std::string key = entry.first;
+                std::replace(key.begin(), key.end(), ' ', '_');
+                if (!summary.empty()) summary += ',';
+                summary += key + "=" + std::to_string(entry.second);
+            }
+            if (total != last_reason_total) {
+                last_reason_total = total;
+                LOG_INFO("occupancy", "uncertain_reasons %s", summary.c_str());
+            }
+            const SosEventQueueStats queue_stats = sos_events.stats();
+            if (queue_stats.pushed != last_sos_pushed) {
+                last_sos_pushed = queue_stats.pushed;
+                LOG_INFO("sos1", "event queue pushed=%llu delivered=%llu dropped=%llu pending=%zu",
+                         (unsigned long long)queue_stats.pushed,
+                         (unsigned long long)queue_stats.popped,
+                         (unsigned long long)queue_stats.dropped, queue_stats.size);
+            }
+        }
+
         if (!have_frame || frame.empty()) {
             const double no_frame_now = now_ms();
             if (occupancy_counter) {
                 occ_update = occupancy_counter->update({}, 0, 0, no_frame_now, false, false);
                 system_metrics.set_occupancy(occ_update.count, occ_update.confidence ==
                                                                    OccupancyConfidence::Uncertain);
+                publish_occupancy_diag();
+                if (occupancy_guard) occupancy_guard->on_no_frame(no_frame_now);
+                if (pet_alone_rule) {
+                    PetObservation outage;
+                    outage.ts_ms       = no_frame_now;
+                    outage.frame_valid = false;
+                    pet_alone_rule->update(outage);
+                }
                 next_occupancy_update_ms = no_frame_now + 1000.0;
                 if (traffic_enabled) {
                     traffic_writer->enqueue_assembler_output(
@@ -1145,6 +1286,12 @@ int main(int argc, char** argv) {
             const DoorSignal signal = decode_door_register(door_register.load(), fresh);
             const auto before = summarize_door_tracks(tracker->active_tracks(), confirmed_track_ids,
                                                       use_resident_db);
+            if (occupancy_counter) {
+                const bool need_idle_yolo =
+                    (pet_alone_rule != nullptr) || occupancy_counter->needs_reconcile();
+                door_scheduler.set_idle_person_interval_ms(
+                    need_idle_yolo ? sos1_cfg.occupancy.idle_person_interval_ms : 0.0);
+            }
             const DoorRunPlan plan =
                 door_scheduler.plan(tracker_frame.timestamp_ms, signal, before);
             run_person = plan.run_person;
@@ -1220,7 +1367,14 @@ int main(int argc, char** argv) {
                     save_snapshot = true;
                 }
                 if (save_snapshot) {
-                    animal_writer.enqueue(frame, animals, cfg.cabin_id, snap_species, snap_score);
+                    if (frame_has_people()) {
+                        ++snapshots_skipped_people;
+                        LOG_INFO("animal", "snapshot not taken: people in frame (skipped=%llu)",
+                                 (unsigned long long)snapshots_skipped_people);
+                    } else {
+                        animal_writer.enqueue(frame, animals, cfg.cabin_id, snap_species,
+                                              snap_score);
+                    }
                 }
             }
         }
@@ -1267,8 +1421,78 @@ int main(int argc, char** argv) {
                 occ_update = occupancy_counter->update(track_views, frame.cols, frame.rows,
                                                        tracker_frame.timestamp_ms, true,
                                                        tracking_unreliable);
+
+                // Person evidence of this YOLO run, shared by the guard and SOS-1.
+                int confirmed_tracks = 0;
+                for (const TrackView& view : track_views) {
+                    if (view.state == ByteTrackState::Tracked ||
+                        view.state == ByteTrackState::Lost) {
+                        ++confirmed_tracks;
+                    }
+                }
+                int person_dets = 0;
+                for (const PersonDet& det : persons) {
+                    if (det.score >= cfg.person_thr) ++person_dets;
+                }
+
+                // OCC-R8: visually empty long enough => reset a drifting count.
+                if (occupancy_guard) {
+                    PersonObservation person_obs;
+                    person_obs.ts_ms            = tracker_frame.timestamp_ms;
+                    person_obs.confirmed_tracks = confirmed_tracks;
+                    person_obs.person_dets      = person_dets;
+                    person_obs.door = guard_door_state(adaptive, previous_door_state);
+                    person_obs.frame_valid      = true;
+                    if (occupancy_guard->on_yolo_run(*occupancy_counter, person_obs)) {
+                        occ_update.count      = occupancy_counter->count();
+                        occ_update.confidence = occupancy_counter->confidence();
+                    }
+                }
+
+                // SOS-1: pet alone in the cabin (animal boxes come from the same YOLO run).
+                if (pet_alone_rule) {
+                    PetObservation pet_obs;
+                    pet_obs.ts_ms           = tracker_frame.timestamp_ms;
+                    pet_obs.frame_valid     = true;
+                    pet_obs.persons_visible = confirmed_tracks;
+                    pet_obs.person_dets     = person_dets;
+                    pet_obs.count           = occupancy_counter->count();
+                    pet_obs.count_certain =
+                        occupancy_counter->confidence() == OccupancyConfidence::Certain;
+                    pet_obs.drift_suspect = occupancy_counter->drift_suspect();
+                    std::vector<AnimalDet> cabin_animals; // only these may be shown in a snapshot
+                    for (const AnimalDet& animal : animals) {
+                        const BoxF box{animal.x1, animal.y1, animal.x2, animal.y2};
+                        if (!occupancy_counter->box_foot_in_cabin(box, frame.cols, frame.rows)) {
+                            continue;
+                        }
+                        cabin_animals.push_back(animal);
+                        if (animal.class_id == YoloDecoder::kCocoDog) ++pet_obs.dogs_in_cabin;
+                        if (animal.class_id == YoloDecoder::kCocoCat) ++pet_obs.cats_in_cabin;
+                        pet_obs.best_score = std::max(pet_obs.best_score, animal.score);
+                    }
+                    for (SosEvent& event : pet_alone_rule->update(pet_obs)) {
+                        if (event.phase == SosEventPhase::Start) {
+                            // The rule already needs nobody confirmed; the snapshot additionally
+                            // needs nothing person-like at all in this frame.
+                            if (frame_has_people()) {
+                                ++snapshots_skipped_people;
+                                LOG_INFO("animal",
+                                         "pet-alone snapshot not taken: people in frame "
+                                         "(skipped=%llu)",
+                                         (unsigned long long)snapshots_skipped_people);
+                            } else {
+                                animal_writer.enqueue(frame, cabin_animals, cfg.cabin_id,
+                                                      event.species, pet_obs.best_score);
+                            }
+                        }
+                        sos_events.push(std::move(event));
+                    }
+                }
+
                 system_metrics.set_occupancy(occ_update.count, occ_update.confidence ==
                                                                    OccupancyConfidence::Uncertain);
+                publish_occupancy_diag();
                 for (const auto& ev : occ_update.events) {
                     LOG_INFO("occupancy", "%s track=%d count=%d confidence=%s",
                              ev.direction == OccupancyEventDirection::Entry ? "ENTRY" : "EXIT",

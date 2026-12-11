@@ -364,6 +364,18 @@ Chưa có test tự động cho phần "log không PII" của Property 12; phầ
 
 ---
 
+## Bổ sung W6 (07/12/2026): thiết kế OCC-R7 → R11
+
+- `OccupancyCounter` nhận thêm `OccupancyLimits{max_count}` (tham số cuối của constructor, mặc định 0 = không trần; tự kế thừa `OccupancyConfig::max_occupancy` nếu `limits.max_count == 0`). Thứ tự ưu tiên trần ở `main.cpp`: `occupancy_cam*.json::max_occupancy` > `sos1_pet_alone.json::occupancy.max_count` > `--traffic-cabin-capacity` (`14`). `admit_entry()` chặn ENTRY vượt trần và bật `drift_suspect`. `set_uncertain(reason)` đếm lý do vào `uncertain_reason_counts()` và log khi `Certain → Uncertain`. `diagnostics()` trả bộ đếm OCC-R10. `reconcile_visual_empty()` = log + `reconcile_empty()`; `reconcile()` xoá `drift_suspect`.
+- `OccupancyStateHolder::set_max_count()` + `load()`: áp OCC-R7.3/R7.4 ngay khi nạp file (state > `max_count` reset về `0/Uncertain + drift_suspect`). `OccupancyState::drift_suspect` là gợi ý runtime, không ghi xuống file (schema state v1 giữ nguyên).
+- `OccupancyGuard` (`src/occupancy_guard.*`) là máy trạng thái thuần: `on_yolo_run(counter, PersonObservation)` gọi sau mỗi lần YOLO, `on_no_frame()` khi RTSP outage. Không I/O, không khoá. `main.cpp` tính `PersonObservation` từ `track_views` (Tracked|Lost) và `persons` (score ≥ `--person-thr`).
+- `DoorInferenceScheduler::set_idle_person_interval_ms()`: `Idle` chạy YOLO theo chu kỳ này (`1000 ms`) chỉ khi bật SOS-1 hoặc `counter.needs_reconcile()`; khi SOS-1 tắt và cabin đã `0/Certain` thì nghỉ hẳn `0 Hz` để bảo vệ nhiệt độ Orange Pi.
+- Ngưỡng: `src/sos1_config.*` + `config/sos1_pet_alone.json` (mặc định `pet_alone.enable = 0` cho tới khi kiểm thử nhiệt/live). Thứ tự ưu tiên: mặc định trong struct < JSON (`--sos1-config`) < CLI (`--pet-alone-hold-s`, `--pet-alone-enable`). Test `test_sos1_config` giữ JSON và mặc định không lệch nhau.
+- Luồng frame: `counter.update()` → `guard.on_yolo_run()` (có thể reconcile) → `PetAloneRule.update()` → `set_occupancy`/`trip_assembler->on_occupancy()` dùng count sau reconcile.
+- Giới hạn đã biết: người đứng ở góc chết camera bị coi là "cabin trống" sau `empty_reconcile_s`. AC-OCC-3 chỉ ghi nhận, không chấm.
+
+---
+
 ## Cập nhật v2: Hỗ trợ song song thuật toán đếm theo đường kẻ (Counting Line)
 
 Để dễ so sánh A/B trên cùng camera/video mà không phá cấu hình polygon v1 đang chạy, `OccupancyConfig` và `OccupancyCounter` hỗ trợ song song hai phiên bản cấu hình:
@@ -375,7 +387,8 @@ Chưa có test tự động cho phần "log không PII" của Property 12; phầ
   - `anchor`: điểm tham chiếu trên bbox người (`"bottom_center"`, `"center"` mặc định, `"upper_body"` tại `y1 + 0.35*(y2 - y1)`).
   - `hysteresis_margin` (mặc định `0.025`, phạm vi `[0, 0.25]`): dải đệm vuông góc đối xứng quanh vạch; track chỉ chốt phía `outside (-1)` khi `d <= -margin` và `inside (+1)` khi `d >= +margin`.
   - `min_cross_interval_ms` (mặc định `500` ms, phạm vi `[0, 60000]`): thời gian nghỉ tối thiểu giữa 2 lần đếm trên cùng track; các dao động ngược chiều trong cửa sổ cooldown bị bỏ qua mà không đổi `committed_side`.
-  - `max_occupancy` (tùy chọn ở cả v1 & v2, mặc định `0` = không giới hạn, phạm vi `[0, 1000]`): chặn trần `count` ở mức tối đa (ví dụ `14` người cho cabin 2), tự kẹp state cũ/reconcile/entry và đồng bộ `cabin_capacity` sang `TripAssembler`.
+  - `max_occupancy` (tùy chọn ở cả v1 & v2, mặc định `0` = dùng `sos1_pet_alone.json`/`--traffic-cabin-capacity`, phạm vi `[0, 1000]`): ưu tiên cao nhất cho trần sức chứa (ví dụ `14` người cho cabin 2), dùng chung cơ chế OCC-R7 (`admit_entry()`, reset state cũ vượt trần về `0/Uncertain + drift_suspect`) và đồng bộ `cabin_capacity` sang `TripAssembler`.
 - **Giao cắt đoạn hữu hạn `[p1, p2]`**: Chỉ phát `Entry` (`-1 → +1`) hoặc `Exit` (`+1 → -1`) khi điểm giao của quỹ đạo với đường thẳng nằm trong `t ∈ [0, 1]`; đi vòng ngoài đầu mút không làm tăng/giảm `count` và đánh dấu `Uncertain`.
-- **Giữ nguyên hợp đồng đầu ra & bảo vệ**: `OccupancySnapshot`, `TripAssembler`, `OccupancyStateHolder`, `first_observation_box`, và `Ghost` transfer (500 ms, bán kính `0.05`) hoạt động đồng nhất cho cả hai chế độ.
+- **Tương thích SOS-1 (`point_in_cabin`)**: `point_in_cabin()` và `box_foot_in_cabin()` hỗ trợ cả hai chế độ (Line v2 kiểm tra `dot(pt - p1, inside_normal) >= -margin_eff`).
+- **Giữ nguyên hợp đồng đầu ra & bảo vệ**: `OccupancySnapshot`, `TripAssembler`, `OccupancyStateHolder`, `OccupancyGuard`, `first_observation_box`, và `Ghost` transfer (500 ms, bán kính `0.05`) hoạt động đồng nhất cho cả hai chế độ.
 - **Overlay `--preview` & Config mẫu cabin 2**: `draw_counting_zones` vẽ vạch chính cam, dải đệm `±hysteresis_margin`, mũi tên xanh `IN` và `draw_counting_anchors` chấm điểm anchor trên mỗi track. File mẫu cho cabin 2 đặt tại `config/elve_02_occupancy_line.json` (giữ nguyên `config/elve_02_occupancy.json` bản v1).

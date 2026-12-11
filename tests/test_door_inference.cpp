@@ -38,6 +38,38 @@ int main() {
     CHECK(plan.state == DoorInferenceState::Idle && !plan.run_person,
           "idle after grace skips YOLO");
 
+    // OCC-R9: opt-in low-rate YOLO while Idle; SCRFD never runs in Idle.
+    {
+        DoorInferenceScheduler idle;
+        idle.set_idle_person_interval_ms(1000.0);
+        auto idle_plan = idle.plan(0, decode_door_register(1u << 6, true), {});
+        CHECK(idle_plan.state == DoorInferenceState::Idle && idle_plan.run_person &&
+                  !idle_plan.run_face,
+              "Idle with an interval runs YOLO immediately on entry, without SCRFD");
+        idle_plan = idle.plan(10, closed, {});
+        CHECK(!idle_plan.run_person, "no second YOLO run before the interval elapses");
+        int person_runs = 0;
+        for (double t = 20.0; t < 10000.0; t += 66.0) {
+            idle_plan = idle.plan(t, closed, {});
+            if (idle_plan.run_person) ++person_runs;
+            CHECK(!idle_plan.run_face, "Idle never runs SCRFD");
+        }
+        CHECK(person_runs >= 9 && person_runs <= 10, "Idle YOLO runs once per interval (~1 Hz)");
+        // A tracked person ends Idle and the normal cadence resumes.
+        idle_plan = idle.plan(11000.0, closed, {1, 1, 1});
+        CHECK(idle_plan.state == DoorInferenceState::Occupied && idle_plan.run_person,
+              "a person leaves Idle for Occupied");
+        // Interval 0 keeps the legacy behaviour.
+        DoorInferenceScheduler legacy_idle;
+        legacy_idle.set_idle_person_interval_ms(0.0);
+        legacy_idle.plan(0, decode_door_register(1u << 6, true), {});
+        bool legacy_ran = false;
+        for (double t = 10.0; t < 10000.0; t += 66.0) {
+            legacy_ran = legacy_ran || legacy_idle.plan(t, closed, {}).run_person;
+        }
+        CHECK(!legacy_ran, "interval 0 keeps Idle YOLO off");
+    }
+
     plan = scheduler.plan(3500, decode_door_register(0, false), {});
     CHECK(plan.state == DoorInferenceState::Degraded && plan.run_person,
           "lost door data starts sparse fallback scan");

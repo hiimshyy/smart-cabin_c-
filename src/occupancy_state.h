@@ -19,6 +19,8 @@ struct OccupancyState {
     OccupancyConfidence confidence  = OccupancyConfidence::Uncertain;
     int64_t             generation  = 0;
     double              saved_at_ms = -1.0;
+    // Runtime hint, never persisted: the file held a count above max_count.
+    bool                drift_suspect = false;
 };
 
 // Owns occupancy state and persists requested snapshots on a bounded worker.
@@ -30,7 +32,13 @@ public:
     OccupancyStateHolder(const OccupancyStateHolder&)            = delete;
     OccupancyStateHolder& operator=(const OccupancyStateHolder&) = delete;
 
+    // OCC-R7: cap applied to a loaded count (0 = no cap). Call before load().
+    void set_max_count(int max_count);
+
     // Missing or invalid files reset to 0/Uncertain, return false, and warn.
+    // A loaded count above max_count resets to 0/Uncertain with drift_suspect;
+    // every loaded state comes back Uncertain, 0 included, because the cabin may have changed while
+    // the app was down and track lineage is lost (OCC-R7.3, R7.4, QA 07/12).
     bool load(std::string& error, OccupancyLoadStatus* status = nullptr);
 
     // Synchronous save for setup/tools/tests only. The frame loop uses request_save().
@@ -58,5 +66,6 @@ private:
     std::optional<OccupancyState> pending_;
     bool                          stopping_ = false;
     bool                          closed_   = false;
+    int                           max_count_ = 0;
     std::thread                   worker_;
 };

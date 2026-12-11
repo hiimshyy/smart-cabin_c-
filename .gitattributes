@@ -1,0 +1,4 @@
+# Unit-test build script and its stubs run under bash/g++ in WSL: keep LF even when the working
+# tree is checked out on Windows with core.autocrlf=true.
+tests/build_unit_wsl.sh text eol=lf
+tests/wsl_stubs/** text eol=lf

@@ -41,6 +41,12 @@ export FACE_PERSON_LOW_THR="${FACE_PERSON_LOW_THR:-0.1}"
 # Ngưỡng tin cậy riêng cho cảnh báo động vật (chó/mèo), độc lập với person.
 export FACE_ANIMAL_THR="${FACE_ANIMAL_THR:-0.8}"
 export FACE_TRACK_LOST_MS="${FACE_TRACK_LOST_MS:-1200}"
+# SOS-1 pet-alone rule + occupancy guard. Thresholds live in the JSON
+# (FACE_SOS1_CONFIG); FACE_PET_ALONE_HOLD_S / FACE_PET_ALONE_ENABLE override it
+# only when set (empty = use the JSON/default value).
+export FACE_SOS1_CONFIG="${FACE_SOS1_CONFIG:-$FACE_ROOT/config/sos1_pet_alone.json}"
+export FACE_PET_ALONE_HOLD_S="${FACE_PET_ALONE_HOLD_S-}"
+export FACE_PET_ALONE_ENABLE="${FACE_PET_ALONE_ENABLE-}"
 # This installation serves physical cabin/elevator 2.
 export FACE_CABIN_ID="${FACE_CABIN_ID:-2}"
 # Direct floor-call Socket.IO is opt-in for manual runs. The production
@@ -163,6 +169,15 @@ face_cabin() {
     local occ_state="$FACE_OCCUPANCY_STATE_DIR/occupancy_state_cam$FACE_CABIN_ID.json"
     if [ -f "$occ_config" ]; then
         occupancy_args=(--occupancy-config "$occ_config" --occupancy-state "$occ_state")
+        if [ -f "$FACE_SOS1_CONFIG" ]; then
+            occupancy_args+=(--sos1-config "$FACE_SOS1_CONFIG")
+        fi
+        if [ -n "${FACE_PET_ALONE_HOLD_S:-}" ]; then
+            occupancy_args+=(--pet-alone-hold-s "$FACE_PET_ALONE_HOLD_S")
+        fi
+        if [ -n "${FACE_PET_ALONE_ENABLE:-}" ]; then
+            occupancy_args+=(--pet-alone-enable "$FACE_PET_ALONE_ENABLE")
+        fi
     fi
     if [ -n "${FACE_TRAFFIC_DB:-}" ] && [ -f "$occ_config" ]; then
         traffic_args=(--traffic-db "$FACE_TRAFFIC_DB"

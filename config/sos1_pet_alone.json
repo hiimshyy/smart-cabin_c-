@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "occupancy": {
+    "max_count": 14,
+    "empty_reconcile_s": 20,
+    "empty_max_gap_ms": 1500,
+    "idle_person_interval_ms": 1000,
+    "require_known_door": 1
+  },
+  "pet_alone": {
+    "enable": 0,
+    "alone_hold_s": 10,
+    "end_clear_s": 5,
+    "cooldown_s": 30,
+    "animal_window_runs": 5,
+    "animal_window_min_hits": 3,
+    "animal_clear_s": 5,
+    "require_certain_count": 1,
+    "snapshot_crop_margin": 0.15,
+    "snapshot_max_area_frac": 0.25,
+    "snapshot_max_crops": 4,
+    "event_queue_capacity": 32
+  }
+}

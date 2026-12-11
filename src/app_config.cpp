@@ -93,6 +93,10 @@ void print_usage(const char* prog) {
         "    --iot-request-id ID   Client/command requestId (default ai-core)\n"
         "    --occupancy-config PATH  Counting-zone JSON config (disabled if not set)\n"
         "    --occupancy-state PATH   Persistent occupancy state JSON (default: <config>.state)\n"
+        "    --sos1-config PATH       Occupancy-guard + pet-alone thresholds JSON\n"
+        "                             (default values if not set; see config/sos1_pet_alone.json)\n"
+        "    --pet-alone-hold-s F     Seconds a pet must be alone before SOS-1 fires (default 10)\n"
+        "    --pet-alone-enable 0|1   Enable the SOS-1 pet-alone rule (default 1)\n"
         "    --floor-session-empty-ms N  End cabin visit after N ms empty (default 5000)\n"
         "    --floor-command-ttl-ms N    Drop unsent floor call after N ms (default 5000)\n"
         "    --floor-ack-timeout-ms N    Wait N ms for IoT command ACK (default 3000)\n"
@@ -110,7 +114,7 @@ void print_usage(const char* prog) {
         "    --traffic-floor-tolerance-ms N Stop-floor match tolerance ms (default 10000)\n"
         "    --traffic-run-timeout-ms N  Max silent Running duration before gap (default 60000)\n"
         "    --traffic-call-confirm-ms N Auto call confirmation window ms (default 15000)\n"
-        "    --traffic-cabin-capacity N  Plausible cabin occupancy limit (default 15)\n"
+        "    --traffic-cabin-capacity N  Plausible cabin occupancy limit (default 14)\n"
         "    --no-preview          Disable OpenCV preview window (headless mode)\n"
         "    --windowed / --fullscreen\n"
         "    --log-level L         trace|debug|info|warn|error (default info)\n"
@@ -303,6 +307,32 @@ ParseResult parse_args(int argc, char** argv, AppConfig& cfg) {
                 return res;
             }
             cfg.occupancy_state_path = argv[++i];
+        } else if (std::strcmp(a, "--sos1-config") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+                std::fprintf(stderr, "--sos1-config requires a non-empty path\n");
+                res.invalid_args = true;
+                return res;
+            }
+            cfg.sos1_config_path = argv[++i];
+        } else if (std::strcmp(a, "--pet-alone-hold-s") == 0) {
+            double parsed = 0.0;
+            if (i + 1 >= argc || !parse_double_in_range(argv[i + 1], 0.0, 3600.0, parsed) ||
+                parsed <= 0.0) {
+                std::fprintf(stderr, "invalid --pet-alone-hold-s: require 0 < value <= 3600\n");
+                res.invalid_args = true;
+                return res;
+            }
+            cfg.pet_alone_hold_s = parsed;
+            ++i;
+        } else if (std::strcmp(a, "--pet-alone-enable") == 0) {
+            int parsed = 0;
+            if (i + 1 >= argc || !parse_int_in_range(argv[i + 1], 0, 1, parsed)) {
+                std::fprintf(stderr, "--pet-alone-enable requires 0 or 1\n");
+                res.invalid_args = true;
+                return res;
+            }
+            cfg.pet_alone_enable = parsed;
+            ++i;
         } else if (std::strcmp(a, "--floor-session-empty-ms") == 0) {
             if (i + 1 >= argc ||
                 !parse_int_in_range(argv[i + 1], 1, INT_MAX, cfg.floor_session_empty_ms)) {

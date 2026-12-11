@@ -68,6 +68,12 @@ struct AppConfig {
     const char* occupancy_config_path = nullptr; // counting-zone JSON config (disabled if null)
     const char* occupancy_state_path  = nullptr; // persistent occupancy state JSON
 
+    // SOS-1 (cabin-occupancy OCC-R7..R9, sos1-pet-alone PET-R4). The JSON holds
+    // every threshold; the two CLI values below override it when passed.
+    const char* sos1_config_path   = nullptr; // config/sos1_pet_alone.json (defaults if null)
+    double      pet_alone_hold_s   = -1.0;    // <0 = not passed, use the JSON/default value
+    int         pet_alone_enable   = -1;      // -1 = not passed, 0 = off, 1 = on
+
     const char*      traffic_db_path            = nullptr; // traffic SQLite DB (disabled if null)
     int              elevator_slave             = 2;
     bool             traffic_visitor_reid       = false;
@@ -81,7 +87,7 @@ struct AppConfig {
     int              traffic_floor_tolerance_ms = 10000;
     int              traffic_run_timeout_ms     = 60000;
     int              traffic_call_confirm_ms    = 15000;
-    int              traffic_cabin_capacity     = 15;
+    int              traffic_cabin_capacity     = 14; // ~1000 kg (anh Sy, 07/12)
 
     // The greedy fallback consumes only high-confidence detections. ByteTrack
     // needs the low tier for its second association pass.

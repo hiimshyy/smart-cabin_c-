@@ -29,7 +29,13 @@ Task 1–11 đã xong. Task 12–15 còn mở.
 - [ ] 13. Stress test nhiều người: đi sát nhau, ngược chiều đồng thời, che khuất và nhập/tách bbox.
 - [ ] 14. Soak test service, restart persistence và nhiệt độ; live trước đó từng đạt 86.4°C.
 - [ ] 15. Quyết định/expose cơ chế operator gọi `reconcile(count)` hoặc `reconcile_empty()` khi state `Uncertain`.
-- [x] 16. Bổ sung thuật toán đếm người theo đường kẻ (`version: 2`, `lines`) song song với `version: 1` (`zones`): `CountingLine` + `anchor`/`hysteresis_margin`/`min_cross_interval_ms` + `inside_side` trong `occupancy_config`, line-crossing + finite-segment + hysteresis + cooldown trong `occupancy_counter`, overlay vạch + vùng đệm + anchor trong `overlay`/`main.cpp`, file mẫu `config/elve_02_occupancy_line.json`, và unit tests v2 trong `test_occupancy_config.cpp`/`test_occupancy_counter.cpp`.
+  - W6: không làm cơ chế operator. Thay bằng reconcile tự động theo hình ảnh (task 16–19), cần anh Sỹ duyệt D1 và soak trên board.
+- [x] 16. OCC-R7: trần `max_count`, restore state quá sức chứa về `0/Uncertain`, restore `count > 0` luôn `Uncertain`, cờ `drift_suspect` (`occupancy_counter`, `occupancy_state`; test UT-OCC-2/3/4).
+- [x] 17. OCC-R8: `OccupancyGuard` tự `reconcile_empty()` khi cabin trống theo hình ảnh ≥ `empty_reconcile_s`, khoảng YOLO ≤ `empty_max_gap_ms`, cửa không mở, không outage (`occupancy_guard`; test UT-OCC-1, 5, 6, 7).
+- [x] 18. OCC-R9: `DoorInferenceScheduler::set_idle_person_interval_ms()` cho YOLO chạy `idle_person_interval_ms` khi `Idle` (SCRFD/recog không chạy; tự nghỉ 0 Hz khi SOS-1 tắt và cabin đã `0/Certain`). Chưa đo fps/nhiệt trên board (AC-OCC-5): **chưa có bằng chứng trên board**.
+- [x] 19. OCC-R10/R11: log lý do `Uncertain`, trường `occ_in/occ_out/occ_unassigned_exit/occ_over_cap/occ_reconcile` trong dòng health, `PresenceView`.
+- [ ] 20. Trên board: soak ≥ 24 h (AC-OCC-1), 20 lượt dàn dựng (AC-OCC-2), đo chi phí YOLO khi Idle (AC-OCC-5). Việc của QA/anh Sỹ, board hiện chỉ đọc.
+- [x] 21. Bổ sung thuật toán đếm người theo đường kẻ (`version: 2`, `lines`) song song với `version: 1` (`zones`): `CountingLine` + `anchor`/`hysteresis_margin`/`min_cross_interval_ms` + `inside_side` + `max_occupancy` trong `occupancy_config`, line-crossing + finite-segment + hysteresis + cooldown + `point_in_cabin` cho Line v2 trong `occupancy_counter`, overlay vạch + vùng đệm + anchor trong `overlay`/`main.cpp`, file mẫu `config/elve_02_occupancy_line.json`, và unit tests v2 trong `test_occupancy_config.cpp`/`test_occupancy_counter.cpp`.
 
 ## Notes
 

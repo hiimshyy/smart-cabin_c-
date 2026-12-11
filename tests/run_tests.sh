@@ -57,9 +57,32 @@ g++ -std=c++17 -Isrc \
 echo ""
 echo "== Occupancy counter =="
 g++ -std=c++17 -Isrc $(pkg-config --cflags opencv4) \
-    tests/test_occupancy_counter.cpp src/occupancy_counter.cpp \
-    $(pkg-config --libs opencv4) -o "$OUT/test_occupancy_counter" \
+    tests/test_occupancy_counter.cpp src/occupancy_counter.cpp src/log/logger.cpp \
+    $(pkg-config --libs opencv4) -lpthread -o "$OUT/test_occupancy_counter" \
     && "$OUT/test_occupancy_counter" || fail=1
+
+echo ""
+echo "== SOS-1 config (occupancy guard + pet alone thresholds) =="
+g++ -std=c++17 -Isrc \
+    tests/test_sos1_config.cpp src/sos1_config.cpp \
+    -o "$OUT/test_sos1_config" \
+    && "$OUT/test_sos1_config" "$ROOT/config/sos1_pet_alone.json" || fail=1
+
+echo ""
+echo "== Occupancy guard (visual-empty reconcile, OCC-R8/R11) =="
+g++ -std=c++17 -Isrc $(pkg-config --cflags opencv4) \
+    tests/test_occupancy_guard.cpp src/occupancy_guard.cpp src/occupancy_counter.cpp \
+    src/log/logger.cpp \
+    $(pkg-config --libs opencv4) -lpthread -o "$OUT/test_occupancy_guard" \
+    && "$OUT/test_occupancy_guard" || fail=1
+
+echo ""
+echo "== SOS-1 pet alone rule (PET-R1..R3) =="
+g++ -std=c++17 -Isrc $(pkg-config --cflags opencv4) \
+    tests/test_pet_alone_rule.cpp src/pet_alone_rule.cpp src/occupancy_guard.cpp \
+    src/occupancy_counter.cpp src/log/logger.cpp \
+    $(pkg-config --libs opencv4) -lpthread -o "$OUT/test_pet_alone_rule" \
+    && "$OUT/test_pet_alone_rule" || fail=1
 
 echo ""
 echo "== Occupancy overlay and disabled HUD =="
