@@ -29,6 +29,7 @@ Task 1–11 đã xong. Task 12–15 còn mở.
 - [ ] 13. Stress test nhiều người: đi sát nhau, ngược chiều đồng thời, che khuất và nhập/tách bbox.
 - [ ] 14. Soak test service, restart persistence và nhiệt độ; live trước đó từng đạt 86.4°C.
 - [ ] 15. Quyết định/expose cơ chế operator gọi `reconcile(count)` hoặc `reconcile_empty()` khi state `Uncertain`.
+- [x] 16. Bổ sung thuật toán đếm người theo đường kẻ (`version: 2`, `lines`) song song với `version: 1` (`zones`): `CountingLine` + `anchor`/`hysteresis_margin`/`min_cross_interval_ms` + `inside_side` trong `occupancy_config`, line-crossing + finite-segment + hysteresis + cooldown trong `occupancy_counter`, overlay vạch + vùng đệm + anchor trong `overlay`/`main.cpp`, file mẫu `config/elve_02_occupancy_line.json`, và unit tests v2 trong `test_occupancy_config.cpp`/`test_occupancy_counter.cpp`.
 
 ## Notes
 

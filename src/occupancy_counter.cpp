@@ -14,10 +14,28 @@ constexpr double FIRST_OBSERVATION_MAX_AGE_MS  = 1000.0;
 constexpr float  GHOST_DISTANCE_THRESHOLD_NORM = 0.05f;
 constexpr float  SIDE_EPSILON_NORM             = 1e-5f;
 constexpr float  PI                            = 3.14159265358979323846f;
+constexpr float  UPPER_BODY_ANCHOR_RATIO       = 0.35f;
+constexpr float  SEGMENT_T_EPSILON             = 1e-5f;
+
+PointF track_anchor_norm(const BoxF& box, int frame_w, int frame_h, LineAnchor anchor) {
+    const float cx = (box.x1 + box.x2) * 0.5f / static_cast<float>(frame_w);
+    float       py = box.y2;
+    switch (anchor) {
+    case LineAnchor::BottomCenter:
+        py = box.y2;
+        break;
+    case LineAnchor::Center:
+        py = (box.y1 + box.y2) * 0.5f;
+        break;
+    case LineAnchor::UpperBody:
+        py = box.y1 + (box.y2 - box.y1) * UPPER_BODY_ANCHOR_RATIO;
+        break;
+    }
+    return PointF{cx, py / static_cast<float>(frame_h)};
+}
 
 PointF foot_point_norm(const BoxF& box, int frame_w, int frame_h) {
-    return PointF{(box.x1 + box.x2) * 0.5f / static_cast<float>(frame_w),
-                  box.y2 / static_cast<float>(frame_h)};
+    return track_anchor_norm(box, frame_w, frame_h, LineAnchor::BottomCenter);
 }
 
 PointF polygon_centroid(const std::vector<PointF>& polygon) {
@@ -91,6 +109,20 @@ bool movement_crosses_polygon(const PointF& start, const PointF& end,
     return false;
 }
 
+bool crossing_point_within_segment(const PointF& a, float d_a, const PointF& b, float d_b,
+                                   const PointF& p1, const PointF& tangent, float length) {
+    if (length <= 1e-9f) return false;
+    const bool crosses_zero = (d_a <= 0.0f && d_b > 0.0f) || (d_a >= 0.0f && d_b < 0.0f) ||
+                              (d_a < 0.0f && d_b >= 0.0f) || (d_a > 0.0f && d_b <= 0.0f);
+    if (!crosses_zero) return false;
+    const float  denom = d_a - d_b;
+    const float  alpha = (std::fabs(denom) <= 1e-9f) ? 0.5f : std::clamp(d_a / denom, 0.0f, 1.0f);
+    const PointF cross_pt{a.x + alpha * (b.x - a.x), a.y + alpha * (b.y - a.y)};
+    const PointF rel{cross_pt.x - p1.x, cross_pt.y - p1.y};
+    const float  t = dot(rel, tangent) / length;
+    return t >= -SEGMENT_T_EPSILON && t <= 1.0f + SEGMENT_T_EPSILON;
+}
+
 } // namespace
 
 OccupancyCounter::OccupancyCounter(OccupancyConfig config, OccupancyState initial_state,
@@ -99,22 +131,47 @@ OccupancyCounter::OccupancyCounter(OccupancyConfig config, OccupancyState initia
     : cfg_(std::move(config)), count_(std::max(0, initial_state.count)),
       unassigned_occupants_(count_), confidence_(initial_state.confidence),
       state_change_(std::move(state_change)), track_trace_(std::move(track_trace)) {
-    for (const CountingZone& zone : cfg_.zones) {
-        ZoneGeometry geometry;
-        geometry.polygon    = zone.polygon;
-        geometry.centroid   = polygon_centroid(geometry.polygon);
-        const float radians = zone.inside_direction_degrees * PI / 180.0f;
-        geometry.inside_dir = PointF{std::cos(radians), std::sin(radians)};
-        bool first          = true;
-        for (const PointF& vertex : geometry.polygon) {
-            const PointF relative{vertex.x - geometry.centroid.x, vertex.y - geometry.centroid.y};
-            const float  projection = dot(relative, geometry.inside_dir);
-            if (first || projection < geometry.min_proj) geometry.min_proj = projection;
-            if (first || projection > geometry.max_proj) geometry.max_proj = projection;
-            first = false;
+    if (cfg_.max_occupancy > 0 && count_ > cfg_.max_occupancy) {
+        count_                = cfg_.max_occupancy;
+        unassigned_occupants_ = count_;
+        confidence_           = OccupancyConfidence::Uncertain;
+    }
+    if (cfg_.is_line_mode()) {
+        for (const CountingLine& line : cfg_.lines) {
+            LineGeometry geometry;
+            geometry.p1     = line.p1;
+            geometry.p2     = line.p2;
+            const float dx  = line.p2.x - line.p1.x;
+            const float dy  = line.p2.y - line.p1.y;
+            geometry.length = std::hypot(dx, dy);
+            if (geometry.length > 1e-9f) {
+                geometry.tangent = PointF{dx / geometry.length, dy / geometry.length};
+            }
+            geometry.inside_normal         = line_inside_normal(line);
+            geometry.hysteresis_margin     = line.hysteresis_margin;
+            geometry.min_cross_interval_ms = line.min_cross_interval_ms;
+            geometry.anchor                = line.anchor;
+            line_geom_.push_back(geometry);
         }
-        geometry.displacement_threshold = zone.min_crossing_displacement;
-        zone_geom_.push_back(std::move(geometry));
+    } else {
+        for (const CountingZone& zone : cfg_.zones) {
+            ZoneGeometry geometry;
+            geometry.polygon    = zone.polygon;
+            geometry.centroid   = polygon_centroid(geometry.polygon);
+            const float radians = zone.inside_direction_degrees * PI / 180.0f;
+            geometry.inside_dir = PointF{std::cos(radians), std::sin(radians)};
+            bool first          = true;
+            for (const PointF& vertex : geometry.polygon) {
+                const PointF relative{vertex.x - geometry.centroid.x,
+                                      vertex.y - geometry.centroid.y};
+                const float  projection = dot(relative, geometry.inside_dir);
+                if (first || projection < geometry.min_proj) geometry.min_proj = projection;
+                if (first || projection > geometry.max_proj) geometry.max_proj = projection;
+                first = false;
+            }
+            geometry.displacement_threshold = zone.min_crossing_displacement;
+            zone_geom_.push_back(std::move(geometry));
+        }
     }
 }
 
@@ -132,6 +189,16 @@ std::vector<std::pair<int, std::uint64_t>> OccupancyCounter::collect_track_occup
 
 void OccupancyCounter::set_uncertain(const char* /*reason*/) {
     confidence_ = OccupancyConfidence::Uncertain;
+}
+
+void OccupancyCounter::increment_count_clamped() {
+    if (cfg_.max_occupancy > 0 && count_ >= cfg_.max_occupancy) {
+        count_ = cfg_.max_occupancy;
+        set_uncertain("occupancy reached max_occupancy cap");
+    } else {
+        ++count_;
+        confidence_ = OccupancyConfidence::Certain;
+    }
 }
 
 void OccupancyCounter::notify_if_changed(int                 previous_count,
@@ -170,18 +237,24 @@ bool OccupancyCounter::try_transfer_ghost(int track_id, float nx, float ny, doub
     const size_t index = candidates.front();
     const Ghost  ghost = ghosts_[index];
     TrackState   state;
-    state.track_id           = track_id;
-    state.side               = ghost.side;
-    state.in_zone            = ghost.in_zone;
-    state.entry_candidate    = ghost.entry_candidate;
-    state.exit_candidate     = ghost.exit_candidate;
-    state.occupancy_assigned = ghost.occupancy_assigned;
-    state.occupant_id        = ghost.occupant_id;
-    state.start_proj         = ghost.start_proj;
-    state.extremum_proj      = ghost.extremum_proj;
-    state.last_nx            = nx;
-    state.last_ny            = ny;
-    state.last_seen_ms       = now_ms;
+    state.track_id                = track_id;
+    state.side                    = ghost.side;
+    state.in_zone                 = ghost.in_zone;
+    state.entry_candidate         = ghost.entry_candidate;
+    state.exit_candidate          = ghost.exit_candidate;
+    state.occupancy_assigned      = ghost.occupancy_assigned;
+    state.occupant_id             = ghost.occupant_id;
+    state.start_proj              = ghost.start_proj;
+    state.extremum_proj           = ghost.extremum_proj;
+    state.last_nx                 = nx;
+    state.last_ny                 = ny;
+    state.last_dist               = ghost.last_dist;
+    state.last_committed_pt       = ghost.last_committed_pt;
+    state.last_committed_dist     = ghost.last_committed_dist;
+    state.has_committed_pt        = ghost.has_committed_pt;
+    state.band_crossed_in_segment = ghost.band_crossed_in_segment;
+    state.last_cross_ms           = ghost.last_cross_ms;
+    state.last_seen_ms            = now_ms;
     tracks_.emplace(track_id, state);
     ghosts_.erase(ghosts_.begin() + static_cast<std::ptrdiff_t>(index));
     return true;
@@ -196,18 +269,24 @@ void OccupancyCounter::handle_track_lost(const TrackState& state, double now_ms)
     if (state.crossing_suppressed) return;
 
     Ghost ghost;
-    ghost.track_id           = state.track_id;
-    ghost.side               = state.side;
-    ghost.in_zone            = state.in_zone;
-    ghost.entry_candidate    = state.entry_candidate;
-    ghost.exit_candidate     = state.exit_candidate;
-    ghost.occupancy_assigned = state.occupancy_assigned;
-    ghost.occupant_id        = state.occupant_id;
-    ghost.start_proj         = state.start_proj;
-    ghost.extremum_proj      = state.extremum_proj;
-    ghost.last_nx            = state.last_nx;
-    ghost.last_ny            = state.last_ny;
-    ghost.expired_at_ms      = now_ms + GHOST_TIMEOUT_MS;
+    ghost.track_id                = state.track_id;
+    ghost.side                    = state.side;
+    ghost.in_zone                 = state.in_zone;
+    ghost.entry_candidate         = state.entry_candidate;
+    ghost.exit_candidate          = state.exit_candidate;
+    ghost.occupancy_assigned      = state.occupancy_assigned;
+    ghost.occupant_id             = state.occupant_id;
+    ghost.start_proj              = state.start_proj;
+    ghost.extremum_proj           = state.extremum_proj;
+    ghost.last_nx                 = state.last_nx;
+    ghost.last_ny                 = state.last_ny;
+    ghost.last_dist               = state.last_dist;
+    ghost.last_committed_pt       = state.last_committed_pt;
+    ghost.last_committed_dist     = state.last_committed_dist;
+    ghost.has_committed_pt        = state.has_committed_pt;
+    ghost.band_crossed_in_segment = state.band_crossed_in_segment;
+    ghost.last_cross_ms           = state.last_cross_ms;
+    ghost.expired_at_ms           = now_ms + GHOST_TIMEOUT_MS;
     ghosts_.push_back(ghost);
 }
 
@@ -227,8 +306,11 @@ OccupancySnapshot OccupancyCounter::update(const std::vector<TrackView>& tracks,
         notify_if_changed(previous_count, previous_confidence);
         return snapshot;
     }
-    if (zone_geom_.size() != 1) {
-        set_uncertain("invalid counting-zone geometry");
+    const bool line_mode = cfg_.is_line_mode();
+    if ((!line_mode && zone_geom_.size() != 1) ||
+        (line_mode && (line_geom_.size() != 1 || line_geom_.front().length <= 1e-9f))) {
+        set_uncertain(line_mode ? "invalid counting-line geometry"
+                                : "invalid counting-zone geometry");
         snapshot.count               = count_;
         snapshot.confidence          = confidence_;
         snapshot.track_occupants     = collect_track_occupants();
@@ -236,6 +318,9 @@ OccupancySnapshot OccupancyCounter::update(const std::vector<TrackView>& tracks,
         notify_if_changed(previous_count, previous_confidence);
         return snapshot;
     }
+
+    const LineAnchor active_anchor =
+        line_mode ? line_geom_.front().anchor : LineAnchor::BottomCenter;
 
     remove_expired_ghosts(timestamp_ms);
     struct ReliableObservation {
@@ -253,7 +338,7 @@ OccupancySnapshot OccupancyCounter::update(const std::vector<TrackView>& tracks,
         if (track.state == ByteTrackState::Tracked && !track.predicted_only) {
             current_ids[track.id] = true;
             reliable_observations.push_back(
-                {track.id, foot_point_norm(track.box, frame_w, frame_h)});
+                {track.id, track_anchor_norm(track.box, frame_w, frame_h, active_anchor)});
         }
     }
 
@@ -267,18 +352,24 @@ OccupancySnapshot OccupancyCounter::update(const std::vector<TrackView>& tracks,
         if (git == ghosts_.end()) continue;
         const Ghost ghost = *git;
         TrackState  state;
-        state.track_id           = ghost.track_id;
-        state.side               = ghost.side;
-        state.in_zone            = ghost.in_zone;
-        state.entry_candidate    = ghost.entry_candidate;
-        state.exit_candidate     = ghost.exit_candidate;
-        state.occupancy_assigned = ghost.occupancy_assigned;
-        state.occupant_id        = ghost.occupant_id;
-        state.start_proj         = ghost.start_proj;
-        state.extremum_proj      = ghost.extremum_proj;
-        state.last_nx            = ghost.last_nx;
-        state.last_ny            = ghost.last_ny;
-        state.last_seen_ms       = ghost.expired_at_ms - GHOST_TIMEOUT_MS;
+        state.track_id                = ghost.track_id;
+        state.side                    = ghost.side;
+        state.in_zone                 = ghost.in_zone;
+        state.entry_candidate         = ghost.entry_candidate;
+        state.exit_candidate          = ghost.exit_candidate;
+        state.occupancy_assigned      = ghost.occupancy_assigned;
+        state.occupant_id             = ghost.occupant_id;
+        state.start_proj              = ghost.start_proj;
+        state.extremum_proj           = ghost.extremum_proj;
+        state.last_nx                 = ghost.last_nx;
+        state.last_ny                 = ghost.last_ny;
+        state.last_dist               = ghost.last_dist;
+        state.last_committed_pt       = ghost.last_committed_pt;
+        state.last_committed_dist     = ghost.last_committed_dist;
+        state.has_committed_pt        = ghost.has_committed_pt;
+        state.band_crossed_in_segment = ghost.band_crossed_in_segment;
+        state.last_cross_ms           = ghost.last_cross_ms;
+        state.last_seen_ms            = ghost.expired_at_ms - GHOST_TIMEOUT_MS;
         tracks_.emplace(state.track_id, state);
         ghosts_.erase(git);
     }
@@ -379,184 +470,299 @@ OccupancySnapshot OccupancyCounter::update(const std::vector<TrackView>& tracks,
         }
     }
 
-    const ZoneGeometry& geometry = zone_geom_.front();
-    for (const TrackView& track : tracks) {
-        if (track.state != ByteTrackState::Tracked || track.predicted_only) continue;
+    if (line_mode) {
+        const LineGeometry& line        = line_geom_.front();
+        const float         margin_eff  = std::max(line.hysteresis_margin, SIDE_EPSILON_NORM);
+        const auto          signed_dist = [&](const PointF& pt) {
+            return dot(PointF{pt.x - line.p1.x, pt.y - line.p1.y}, line.inside_normal);
+        };
+        const auto classify_line_side = [&](float dist) {
+            if (dist <= -margin_eff) return -1;
+            if (dist >= margin_eff) return 1;
+            return 0;
+        };
 
-        const PointF foot    = foot_point_norm(track.box, frame_w, frame_h);
-        const bool   in_zone = point_in_polygon(foot, geometry.polygon);
-        const PointF relative{foot.x - geometry.centroid.x, foot.y - geometry.centroid.y};
-        const float  projection = dot(relative, geometry.inside_dir);
-        int          new_side   = 0;
-        if (!in_zone && projection < geometry.min_proj - SIDE_EPSILON_NORM) {
-            new_side = -1;
-        } else if (!in_zone && projection > geometry.max_proj + SIDE_EPSILON_NORM) {
-            new_side = 1;
-        }
+        for (const TrackView& track : tracks) {
+            if (track.state != ByteTrackState::Tracked || track.predicted_only) continue;
 
-        auto it                                 = tracks_.find(track.id);
-        bool initialized_from_first_observation = false;
-        if (it == tracks_.end()) {
-            const bool ambiguous_successor = ambiguous_successor_ids.count(track.id) != 0;
-            if (ambiguous_successor ||
-                !try_transfer_ghost(track.id, foot.x, foot.y, timestamp_ms)) {
-                const bool use_first_observation =
-                    track.has_first_observation && track.first_observation_ms >= 0.0 &&
-                    timestamp_ms >= track.first_observation_ms &&
-                    timestamp_ms - track.first_observation_ms <= FIRST_OBSERVATION_MAX_AGE_MS;
-                initialized_from_first_observation = use_first_observation;
-                PointF initial_foot                = foot;
-                bool   initial_in_zone             = in_zone;
-                int    initial_side                = new_side;
-                if (use_first_observation) {
-                    initial_foot = foot_point_norm(track.first_observation_box, frame_w, frame_h);
-                    initial_in_zone = point_in_polygon(initial_foot, geometry.polygon);
-                    const PointF initial_relative{initial_foot.x - geometry.centroid.x,
-                                                  initial_foot.y - geometry.centroid.y};
-                    const float  initial_projection = dot(initial_relative, geometry.inside_dir);
-                    initial_side                    = 0;
-                    if (!initial_in_zone &&
-                        initial_projection < geometry.min_proj - SIDE_EPSILON_NORM) {
-                        initial_side = -1;
-                    } else if (!initial_in_zone &&
-                               initial_projection > geometry.max_proj + SIDE_EPSILON_NORM) {
-                        initial_side = 1;
+            const PointF pt       = track_anchor_norm(track.box, frame_w, frame_h, line.anchor);
+            const float  dist     = signed_dist(pt);
+            const int    raw_side = classify_line_side(dist);
+            const bool   in_band  = (raw_side == 0);
+
+            auto it                                 = tracks_.find(track.id);
+            bool initialized_from_first_observation = false;
+            if (it == tracks_.end()) {
+                const bool ambiguous_successor = ambiguous_successor_ids.count(track.id) != 0;
+                if (ambiguous_successor ||
+                    !try_transfer_ghost(track.id, pt.x, pt.y, timestamp_ms)) {
+                    const bool use_first_observation =
+                        track.has_first_observation && track.first_observation_ms >= 0.0 &&
+                        timestamp_ms >= track.first_observation_ms &&
+                        timestamp_ms - track.first_observation_ms <= FIRST_OBSERVATION_MAX_AGE_MS;
+                    initialized_from_first_observation = use_first_observation;
+                    PointF initial_pt                  = pt;
+                    float  initial_dist                = dist;
+                    int    initial_side                = raw_side;
+                    if (use_first_observation) {
+                        initial_pt   = track_anchor_norm(track.first_observation_box, frame_w,
+                                                         frame_h, line.anchor);
+                        initial_dist = signed_dist(initial_pt);
+                        initial_side = classify_line_side(initial_dist);
                     }
-                }
 
-                TrackState state;
-                state.track_id            = track.id;
-                state.side                = initial_side;
-                state.in_zone             = initial_in_zone;
-                state.crossing_suppressed = ambiguous_successor;
-                state.last_nx             = initial_foot.x;
-                state.last_ny             = initial_foot.y;
-                state.last_seen_ms =
-                    use_first_observation ? track.first_observation_ms : timestamp_ms;
-                if (!ambiguous_successor && state.side == 1 && unassigned_occupants_ > 0) {
+                    TrackState state;
+                    state.track_id            = track.id;
+                    state.side                = initial_side;
+                    state.in_zone             = (initial_side == 0);
+                    state.crossing_suppressed = ambiguous_successor;
+                    state.last_nx             = initial_pt.x;
+                    state.last_ny             = initial_pt.y;
+                    state.last_dist           = initial_dist;
+                    if (initial_side != 0) {
+                        state.last_committed_pt   = initial_pt;
+                        state.last_committed_dist = initial_dist;
+                        state.has_committed_pt    = true;
+                    }
+                    state.last_seen_ms =
+                        use_first_observation ? track.first_observation_ms : timestamp_ms;
+                    if (!ambiguous_successor && state.side == 1 && unassigned_occupants_ > 0) {
+                        state.occupancy_assigned = true;
+                        --unassigned_occupants_;
+                    }
+                    if (state.in_zone || state.side == 1) {
+                        set_uncertain("new track appeared on or inside counting line");
+                    }
+                    it = tracks_.emplace(track.id, state).first;
+                } else {
+                    it = tracks_.find(track.id);
+                }
+            }
+            if (it == tracks_.end()) continue;
+
+            TrackState&  state    = it->second;
+            const int    old_side = state.side;
+            const PointF prev_pt{state.last_nx, state.last_ny};
+            const float  prev_dist = state.last_dist;
+
+            if (track_trace_) {
+                track_trace_(track.id, old_side, raw_side, in_band,
+                             initialized_from_first_observation);
+            }
+
+            if (state.crossing_suppressed) {
+                set_uncertain("ambiguous track ID lineage");
+                if (raw_side != 0) {
+                    state.side                = raw_side;
+                    state.last_committed_pt   = pt;
+                    state.last_committed_dist = dist;
+                    state.has_committed_pt    = true;
+                }
+                state.in_zone      = in_band;
+                state.last_nx      = pt.x;
+                state.last_ny      = pt.y;
+                state.last_dist    = dist;
+                state.last_seen_ms = timestamp_ms;
+                continue;
+            }
+
+            if (crossing_point_within_segment(prev_pt, prev_dist, pt, dist, line.p1, line.tangent,
+                                              line.length)) {
+                state.band_crossed_in_segment = true;
+            }
+
+            if (in_band) {
+                state.in_zone = true;
+            } else if (old_side == 0) {
+                // First clear commitment after spawning inside hysteresis band.
+                state.side                    = raw_side;
+                state.in_zone                 = false;
+                state.last_committed_pt       = pt;
+                state.last_committed_dist     = dist;
+                state.has_committed_pt        = true;
+                state.band_crossed_in_segment = false;
+                if (raw_side == 1 && !state.occupancy_assigned && unassigned_occupants_ > 0) {
                     state.occupancy_assigned = true;
                     --unassigned_occupants_;
                 }
-                if (state.in_zone || state.side == 1) {
-                    set_uncertain("new track appeared after a partial crossing");
-                }
-                it = tracks_.emplace(track.id, state).first;
+            } else if (raw_side == old_side) {
+                // Returned to or stayed on same side (including aborted foray into deadband).
+                state.in_zone                 = false;
+                state.last_committed_pt       = pt;
+                state.last_committed_dist     = dist;
+                state.has_committed_pt        = true;
+                state.band_crossed_in_segment = false;
             } else {
-                it = tracks_.find(track.id);
-            }
-        }
-        if (it == tracks_.end()) continue;
-
-        TrackState& state    = it->second;
-        const int   old_side = state.side;
-        if (track_trace_) {
-            track_trace_(track.id, old_side, new_side, in_zone, initialized_from_first_observation);
-        }
-        if (old_side == 0 && !in_zone && new_side == 0 && !state.entry_candidate &&
-            !state.exit_candidate) {
-            new_side = -1;
-        }
-
-        if (state.crossing_suppressed) {
-            set_uncertain("ambiguous track ID lineage");
-            state.side         = new_side;
-            state.in_zone      = in_zone;
-            state.last_nx      = foot.x;
-            state.last_ny      = foot.y;
-            state.last_seen_ms = timestamp_ms;
-            continue;
-        }
-
-        const bool skipped_entry = old_side == -1 && new_side == 1;
-        const bool skipped_exit  = old_side == 1 && new_side == -1;
-        if (skipped_entry || skipped_exit) {
-            const PointF previous_foot{state.last_nx, state.last_ny};
-            const PointF previous_relative{previous_foot.x - geometry.centroid.x,
-                                           previous_foot.y - geometry.centroid.y};
-            const float  previous_projection = dot(previous_relative, geometry.inside_dir);
-            const float  displacement =
-                skipped_entry ? projection - previous_projection : previous_projection - projection;
-            const bool crosses_zone =
-                movement_crosses_polygon(previous_foot, foot, geometry.polygon);
-            if (crosses_zone && displacement >= geometry.displacement_threshold) {
-                if (skipped_entry && !state.occupancy_assigned) {
-                    ++count_;
-                    state.occupancy_assigned = true;
-                    state.occupant_id        = next_occupant_id_++;
-                    confidence_              = OccupancyConfidence::Certain;
-                    snapshot.events.push_back({OccupancyEventDirection::Entry, track.id,
-                                               timestamp_ms, state.occupant_id});
-                } else if (skipped_exit && state.occupancy_assigned && count_ > 0) {
-                    --count_;
-                    const std::uint64_t exiting_occupant = state.occupant_id;
-                    state.occupancy_assigned             = false;
-                    state.occupant_id                    = 0;
-                    confidence_                          = OccupancyConfidence::Certain;
-                    snapshot.events.push_back(
-                        {OccupancyEventDirection::Exit, track.id, timestamp_ms, exiting_occupant});
+                // Committed side flipped: -1 -> +1 (Entry) or +1 -> -1 (Exit).
+                const bool in_cooldown =
+                    state.last_cross_ms >= 0.0 &&
+                    (timestamp_ms - state.last_cross_ms) < line.min_cross_interval_ms;
+                if (!in_cooldown) {
+                    const bool crossed_segment =
+                        state.band_crossed_in_segment ||
+                        (state.has_committed_pt &&
+                         crossing_point_within_segment(state.last_committed_pt,
+                                                       state.last_committed_dist, pt, dist, line.p1,
+                                                       line.tangent, line.length));
+                    if (crossed_segment) {
+                        if (old_side == -1 && raw_side == 1) {
+                            if (!state.occupancy_assigned) {
+                                increment_count_clamped();
+                                state.occupancy_assigned = true;
+                                state.occupant_id        = next_occupant_id_++;
+                                state.last_cross_ms      = timestamp_ms;
+                                snapshot.events.push_back({OccupancyEventDirection::Entry, track.id,
+                                                           timestamp_ms, state.occupant_id});
+                            } else {
+                                set_uncertain("entry observed for an already assigned track");
+                            }
+                        } else if (old_side == 1 && raw_side == -1) {
+                            if (state.occupancy_assigned && count_ > 0) {
+                                --count_;
+                                const std::uint64_t exiting_occupant = state.occupant_id;
+                                state.occupancy_assigned             = false;
+                                state.occupant_id                    = 0;
+                                state.last_cross_ms                  = timestamp_ms;
+                                confidence_                          = OccupancyConfidence::Certain;
+                                snapshot.events.push_back({OccupancyEventDirection::Exit, track.id,
+                                                           timestamp_ms, exiting_occupant});
+                            } else {
+                                state.occupancy_assigned = false;
+                                state.occupant_id        = 0;
+                                set_uncertain("exit observed for an unassigned track");
+                            }
+                        }
+                    } else {
+                        set_uncertain("side changed outside counting line segment");
+                    }
+                    state.side                    = raw_side;
+                    state.in_zone                 = false;
+                    state.last_committed_pt       = pt;
+                    state.last_committed_dist     = dist;
+                    state.has_committed_pt        = true;
+                    state.band_crossed_in_segment = false;
                 } else {
-                    set_uncertain("skipped crossing has no matching occupancy assignment");
+                    // Within cooldown: keep committed side unchanged so transient glitches
+                    // back-and-forth never fabricate false crossings.
+                    state.in_zone = false;
                 }
-            } else {
-                set_uncertain("side changed without an observed zone crossing");
             }
-            state.entry_candidate = false;
-            state.exit_candidate  = false;
-            state.side            = new_side;
-            state.in_zone         = false;
-            state.last_nx         = foot.x;
-            state.last_ny         = foot.y;
-            state.last_seen_ms    = timestamp_ms;
-            continue;
-        }
 
-        if (in_zone) {
-            if (old_side == -1 && !state.entry_candidate && !state.exit_candidate) {
-                state.entry_candidate = true;
-                state.start_proj      = projection;
-                state.extremum_proj   = projection;
-            } else if (old_side == 1 && !state.entry_candidate && !state.exit_candidate) {
-                state.exit_candidate = true;
-                state.start_proj     = projection;
-                state.extremum_proj  = projection;
-            } else if (state.entry_candidate) {
-                state.extremum_proj = std::max(state.extremum_proj, projection);
-            } else if (state.exit_candidate) {
-                state.extremum_proj = std::min(state.extremum_proj, projection);
+            state.last_nx      = pt.x;
+            state.last_ny      = pt.y;
+            state.last_dist    = dist;
+            state.last_seen_ms = timestamp_ms;
+        }
+    } else {
+        const ZoneGeometry& geometry = zone_geom_.front();
+        for (const TrackView& track : tracks) {
+            if (track.state != ByteTrackState::Tracked || track.predicted_only) continue;
+
+            const PointF foot    = foot_point_norm(track.box, frame_w, frame_h);
+            const bool   in_zone = point_in_polygon(foot, geometry.polygon);
+            const PointF relative{foot.x - geometry.centroid.x, foot.y - geometry.centroid.y};
+            const float  projection = dot(relative, geometry.inside_dir);
+            int          new_side   = 0;
+            if (!in_zone && projection < geometry.min_proj - SIDE_EPSILON_NORM) {
+                new_side = -1;
+            } else if (!in_zone && projection > geometry.max_proj + SIDE_EPSILON_NORM) {
+                new_side = 1;
             }
-            state.side    = 0;
-            state.in_zone = true;
-        } else if (new_side == 1) {
-            if (state.entry_candidate) {
-                const float displacement =
-                    std::max(projection, state.extremum_proj) - state.start_proj;
-                if (displacement >= geometry.displacement_threshold) {
-                    if (!state.occupancy_assigned) {
-                        ++count_;
+
+            auto it                                 = tracks_.find(track.id);
+            bool initialized_from_first_observation = false;
+            if (it == tracks_.end()) {
+                const bool ambiguous_successor = ambiguous_successor_ids.count(track.id) != 0;
+                if (ambiguous_successor ||
+                    !try_transfer_ghost(track.id, foot.x, foot.y, timestamp_ms)) {
+                    const bool use_first_observation =
+                        track.has_first_observation && track.first_observation_ms >= 0.0 &&
+                        timestamp_ms >= track.first_observation_ms &&
+                        timestamp_ms - track.first_observation_ms <= FIRST_OBSERVATION_MAX_AGE_MS;
+                    initialized_from_first_observation = use_first_observation;
+                    PointF initial_foot                = foot;
+                    bool   initial_in_zone             = in_zone;
+                    int    initial_side                = new_side;
+                    if (use_first_observation) {
+                        initial_foot =
+                            foot_point_norm(track.first_observation_box, frame_w, frame_h);
+                        initial_in_zone = point_in_polygon(initial_foot, geometry.polygon);
+                        const PointF initial_relative{initial_foot.x - geometry.centroid.x,
+                                                      initial_foot.y - geometry.centroid.y};
+                        const float initial_projection = dot(initial_relative, geometry.inside_dir);
+                        initial_side                   = 0;
+                        if (!initial_in_zone &&
+                            initial_projection < geometry.min_proj - SIDE_EPSILON_NORM) {
+                            initial_side = -1;
+                        } else if (!initial_in_zone &&
+                                   initial_projection > geometry.max_proj + SIDE_EPSILON_NORM) {
+                            initial_side = 1;
+                        }
+                    }
+
+                    TrackState state;
+                    state.track_id            = track.id;
+                    state.side                = initial_side;
+                    state.in_zone             = initial_in_zone;
+                    state.crossing_suppressed = ambiguous_successor;
+                    state.last_nx             = initial_foot.x;
+                    state.last_ny             = initial_foot.y;
+                    state.last_seen_ms =
+                        use_first_observation ? track.first_observation_ms : timestamp_ms;
+                    if (!ambiguous_successor && state.side == 1 && unassigned_occupants_ > 0) {
+                        state.occupancy_assigned = true;
+                        --unassigned_occupants_;
+                    }
+                    if (state.in_zone || state.side == 1) {
+                        set_uncertain("new track appeared after a partial crossing");
+                    }
+                    it = tracks_.emplace(track.id, state).first;
+                } else {
+                    it = tracks_.find(track.id);
+                }
+            }
+            if (it == tracks_.end()) continue;
+
+            TrackState& state    = it->second;
+            const int   old_side = state.side;
+            if (track_trace_) {
+                track_trace_(track.id, old_side, new_side, in_zone,
+                             initialized_from_first_observation);
+            }
+            if (old_side == 0 && !in_zone && new_side == 0 && !state.entry_candidate &&
+                !state.exit_candidate) {
+                new_side = -1;
+            }
+
+            if (state.crossing_suppressed) {
+                set_uncertain("ambiguous track ID lineage");
+                state.side         = new_side;
+                state.in_zone      = in_zone;
+                state.last_nx      = foot.x;
+                state.last_ny      = foot.y;
+                state.last_seen_ms = timestamp_ms;
+                continue;
+            }
+
+            const bool skipped_entry = old_side == -1 && new_side == 1;
+            const bool skipped_exit  = old_side == 1 && new_side == -1;
+            if (skipped_entry || skipped_exit) {
+                const PointF previous_foot{state.last_nx, state.last_ny};
+                const PointF previous_relative{previous_foot.x - geometry.centroid.x,
+                                               previous_foot.y - geometry.centroid.y};
+                const float  previous_projection = dot(previous_relative, geometry.inside_dir);
+                const float  displacement        = skipped_entry ? projection - previous_projection
+                                                                 : previous_projection - projection;
+                const bool   crosses_zone =
+                    movement_crosses_polygon(previous_foot, foot, geometry.polygon);
+                if (crosses_zone && displacement >= geometry.displacement_threshold) {
+                    if (skipped_entry && !state.occupancy_assigned) {
+                        increment_count_clamped();
                         state.occupancy_assigned = true;
                         state.occupant_id        = next_occupant_id_++;
-                        confidence_              = OccupancyConfidence::Certain;
                         snapshot.events.push_back({OccupancyEventDirection::Entry, track.id,
                                                    timestamp_ms, state.occupant_id});
-                    } else {
-                        set_uncertain("entry observed for an already assigned track");
-                    }
-                } else {
-                    set_uncertain("aborted entry");
-                }
-                state.entry_candidate = false;
-            } else if (state.exit_candidate) {
-                set_uncertain("aborted exit");
-                state.exit_candidate = false;
-            }
-            state.side    = 1;
-            state.in_zone = false;
-        } else if (new_side == -1) {
-            if (state.exit_candidate) {
-                const float displacement =
-                    state.start_proj - std::min(projection, state.extremum_proj);
-                if (displacement >= geometry.displacement_threshold) {
-                    if (state.occupancy_assigned && count_ > 0) {
+                    } else if (skipped_exit && state.occupancy_assigned && count_ > 0) {
                         --count_;
                         const std::uint64_t exiting_occupant = state.occupant_id;
                         state.occupancy_assigned             = false;
@@ -565,25 +771,95 @@ OccupancySnapshot OccupancyCounter::update(const std::vector<TrackView>& tracks,
                         snapshot.events.push_back({OccupancyEventDirection::Exit, track.id,
                                                    timestamp_ms, exiting_occupant});
                     } else {
-                        state.occupancy_assigned = false;
-                        state.occupant_id        = 0;
-                        set_uncertain("exit observed for an unassigned track");
+                        set_uncertain("skipped crossing has no matching occupancy assignment");
                     }
                 } else {
-                    set_uncertain("aborted exit");
+                    set_uncertain("side changed without an observed zone crossing");
                 }
-                state.exit_candidate = false;
-            } else if (state.entry_candidate) {
-                set_uncertain("aborted entry");
                 state.entry_candidate = false;
+                state.exit_candidate  = false;
+                state.side            = new_side;
+                state.in_zone         = false;
+                state.last_nx         = foot.x;
+                state.last_ny         = foot.y;
+                state.last_seen_ms    = timestamp_ms;
+                continue;
             }
-            state.side    = -1;
-            state.in_zone = false;
-        }
 
-        state.last_nx      = foot.x;
-        state.last_ny      = foot.y;
-        state.last_seen_ms = timestamp_ms;
+            if (in_zone) {
+                if (old_side == -1 && !state.entry_candidate && !state.exit_candidate) {
+                    state.entry_candidate = true;
+                    state.start_proj      = projection;
+                    state.extremum_proj   = projection;
+                } else if (old_side == 1 && !state.entry_candidate && !state.exit_candidate) {
+                    state.exit_candidate = true;
+                    state.start_proj     = projection;
+                    state.extremum_proj  = projection;
+                } else if (state.entry_candidate) {
+                    state.extremum_proj = std::max(state.extremum_proj, projection);
+                } else if (state.exit_candidate) {
+                    state.extremum_proj = std::min(state.extremum_proj, projection);
+                }
+                state.side    = 0;
+                state.in_zone = true;
+            } else if (new_side == 1) {
+                if (state.entry_candidate) {
+                    const float displacement =
+                        std::max(projection, state.extremum_proj) - state.start_proj;
+                    if (displacement >= geometry.displacement_threshold) {
+                        if (!state.occupancy_assigned) {
+                            increment_count_clamped();
+                            state.occupancy_assigned = true;
+                            state.occupant_id        = next_occupant_id_++;
+                            snapshot.events.push_back({OccupancyEventDirection::Entry, track.id,
+                                                       timestamp_ms, state.occupant_id});
+                        } else {
+                            set_uncertain("entry observed for an already assigned track");
+                        }
+                    } else {
+                        set_uncertain("aborted entry");
+                    }
+                    state.entry_candidate = false;
+                } else if (state.exit_candidate) {
+                    set_uncertain("aborted exit");
+                    state.exit_candidate = false;
+                }
+                state.side    = 1;
+                state.in_zone = false;
+            } else if (new_side == -1) {
+                if (state.exit_candidate) {
+                    const float displacement =
+                        state.start_proj - std::min(projection, state.extremum_proj);
+                    if (displacement >= geometry.displacement_threshold) {
+                        if (state.occupancy_assigned && count_ > 0) {
+                            --count_;
+                            const std::uint64_t exiting_occupant = state.occupant_id;
+                            state.occupancy_assigned             = false;
+                            state.occupant_id                    = 0;
+                            confidence_                          = OccupancyConfidence::Certain;
+                            snapshot.events.push_back({OccupancyEventDirection::Exit, track.id,
+                                                       timestamp_ms, exiting_occupant});
+                        } else {
+                            state.occupancy_assigned = false;
+                            state.occupant_id        = 0;
+                            set_uncertain("exit observed for an unassigned track");
+                        }
+                    } else {
+                        set_uncertain("aborted exit");
+                    }
+                    state.exit_candidate = false;
+                } else if (state.entry_candidate) {
+                    set_uncertain("aborted entry");
+                    state.entry_candidate = false;
+                }
+                state.side    = -1;
+                state.in_zone = false;
+            }
+
+            state.last_nx      = foot.x;
+            state.last_ny      = foot.y;
+            state.last_seen_ms = timestamp_ms;
+        }
     }
 
     if (tracking_unreliable) set_uncertain("tracking unreliable / door degraded");
@@ -596,7 +872,11 @@ OccupancySnapshot OccupancyCounter::update(const std::vector<TrackView>& tracks,
 }
 
 void OccupancyCounter::reconcile(int count) {
-    count_                = std::max(0, count);
+    int clamped = std::max(0, count);
+    if (cfg_.max_occupancy > 0 && clamped > cfg_.max_occupancy) {
+        clamped = cfg_.max_occupancy;
+    }
+    count_                = clamped;
     unassigned_occupants_ = count_;
     confidence_           = OccupancyConfidence::Certain;
     tracks_.clear();

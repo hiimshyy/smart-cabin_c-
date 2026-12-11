@@ -53,6 +53,11 @@ void draw_hud(cv::Mat& frame, const char* hud_text, const UiScale& ui);
 // Appends occupancy only when the feature is enabled.
 void append_occupancy_hud(char* hud, std::size_t capacity, bool enabled, int count, bool uncertain);
 
-// Counting-zone overlay: polygon boundary, translucent fill, and direction arrow.
+// Counting overlay: v1 polygon zone OR v2 counting line with hysteresis band & arrow.
 void draw_counting_zones(cv::Mat& frame, const OccupancyConfig& config, int frame_w, int frame_h,
                          const UiScale& ui);
+
+// Draw the configured anchor point on each active track (used in preview mode).
+void draw_counting_anchors(cv::Mat& frame, const OccupancyConfig& config,
+                           const std::vector<TrackView>& tracks, int frame_w, int frame_h,
+                           const UiScale& ui);

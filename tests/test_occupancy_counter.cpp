@@ -433,6 +433,224 @@ static void test_occupant_lineage_and_same_id_ghost_recovery() {
           "restored slot without observed entry emits occupant_id=0");
 }
 
+static OccupancyConfig make_line_config(LineAnchor anchor = LineAnchor::Center,
+                                        float margin = 0.025f, double cooldown_ms = 500.0,
+                                        LineInsideSide side = LineInsideSide::Right) {
+    OccupancyConfig config;
+    config.version = OccupancyConfig::LINE_VERSION;
+    CountingLine line;
+    line.name                  = "door-line";
+    line.p1                    = {0.30f, 0.50f};
+    line.p2                    = {0.70f, 0.50f};
+    line.inside_side           = side;
+    line.anchor                = anchor;
+    line.hysteresis_margin     = margin;
+    line.min_cross_interval_ms = cooldown_ms;
+    config.lines.push_back(std::move(line));
+    return config;
+}
+
+static TrackView track_centered(int id, float center_x, float center_y, bool predicted = false) {
+    // Box height = 0.20 (half = 0.10): y1 = center_y - 0.10, y2 = center_y + 0.10.
+    // Center = center_y, BottomCenter = center_y + 0.10, UpperBody = center_y - 0.03.
+    TrackView view;
+    view.id             = id;
+    view.state          = ByteTrackState::Tracked;
+    view.predicted_only = predicted;
+    view.box            = {(center_x - 0.05f) * 640.0f, (center_y - 0.10f) * 480.0f,
+                           (center_x + 0.05f) * 640.0f, (center_y + 0.10f) * 480.0f};
+    return view;
+}
+
+static void test_line_mode_entry_exit_and_hysteresis() {
+    std::printf("test_line_mode_entry_exit_and_hysteresis\n");
+    OccupancyCounter counter(make_line_config(LineAnchor::Center, 0.025f, 500.0), OccupancyState{});
+    double           ts = 0.0;
+
+    // 1. Walk from outside (y=0.40) through hysteresis band into inside (y=0.56).
+    update(counter, {track_centered(1, 0.50f, 0.40f)}, ts);
+    update(counter, {track_centered(1, 0.50f, 0.49f)}, ts);
+    update(counter, {track_centered(1, 0.50f, 0.51f)}, ts);
+    auto snap = update(counter, {track_centered(1, 0.50f, 0.56f)}, ts);
+    CHECK(snap.count == 1 && snap.confidence == OccupancyConfidence::Certain &&
+              snap.events.size() == 1 &&
+              snap.events.front().direction == OccupancyEventDirection::Entry &&
+              snap.events.front().occupant_id == 1,
+          "line mode counts Entry across hysteresis band");
+
+    // 2. Jitter around the line inside (-0.025, +0.025) does NOT fire Exit or Entry.
+    ts += 1000.0;
+    for (float cy : {0.52f, 0.50f, 0.48f, 0.51f, 0.49f, 0.55f}) {
+        snap = update(counter, {track_centered(1, 0.50f, cy)}, ts);
+        CHECK(snap.count == 1 && snap.events.empty() &&
+                  snap.confidence == OccupancyConfidence::Certain,
+              "line hysteresis deadband prevents doorway jitter");
+    }
+
+    // 3. Genuine Exit past -margin after cooldown decrements count with same occupant_id.
+    ts += 600.0;
+    update(counter, {track_centered(1, 0.50f, 0.50f)}, ts);
+    snap = update(counter, {track_centered(1, 0.50f, 0.44f)}, ts);
+    CHECK(snap.count == 0 && snap.confidence == OccupancyConfidence::Certain &&
+              snap.events.size() == 1 &&
+              snap.events.front().direction == OccupancyEventDirection::Exit &&
+              snap.events.front().occupant_id == 1 && snap.track_occupants.empty(),
+          "line mode counts Exit and preserves occupant_id");
+
+    // 4. Left-side normal flips inside direction to upward (-y).
+    OccupancyCounter left_counter(
+        make_line_config(LineAnchor::Center, 0.025f, 500.0, LineInsideSide::Left),
+        OccupancyState{});
+    double ts_left = 0.0;
+    update(left_counter, {track_centered(2, 0.50f, 0.60f)}, ts_left);
+    snap = update(left_counter, {track_centered(2, 0.50f, 0.40f)}, ts_left);
+    CHECK(snap.count == 1 && snap.events.size() == 1 &&
+              snap.events.front().direction == OccupancyEventDirection::Entry,
+          "inside_side=left counts upward (-y) crossing as Entry");
+}
+
+static void test_line_mode_cooldown_and_segment_bounds() {
+    std::printf("test_line_mode_cooldown_and_segment_bounds\n");
+    OccupancyCounter counter(make_line_config(LineAnchor::Center, 0.025f, 500.0), OccupancyState{});
+    double           ts = 0.0;
+
+    // Entry at ts=32.
+    update(counter, {track_centered(1, 0.50f, 0.40f)}, ts);
+    auto snap = update(counter, {track_centered(1, 0.50f, 0.60f)}, ts);
+    CHECK(snap.count == 1 && snap.events.size() == 1, "initial line entry counted");
+
+    // Glitch across to outside within cooldown (ts=48, delta=16ms < 500ms) then back inside ->
+    // ignored, no false Exit or duplicate Entry.
+    snap = update(counter, {track_centered(1, 0.50f, 0.40f)}, ts);
+    CHECK(snap.count == 1 && snap.events.empty(), "crossing within cooldown is suppressed");
+    snap = update(counter, {track_centered(1, 0.50f, 0.60f)}, ts);
+    CHECK(snap.count == 1 && snap.events.empty(), "returning after suppressed glitch stays stable");
+
+    // Genuine exit after cooldown (>= 500ms) succeeds cleanly.
+    ts += 600.0;
+    snap = update(counter, {track_centered(1, 0.50f, 0.40f)}, ts);
+    CHECK(snap.count == 0 && snap.events.size() == 1 &&
+              snap.events.front().direction == OccupancyEventDirection::Exit,
+          "genuine exit after cooldown fires");
+
+    // Walking around outside segment endpoints [0.30, 0.70] at x=0.10 must NOT count Entry.
+    update(counter, {track_centered(2, 0.10f, 0.40f)}, ts);
+    snap = update(counter, {track_centered(2, 0.10f, 0.60f)}, ts);
+    CHECK(snap.count == 0 && snap.events.empty() &&
+              snap.confidence == OccupancyConfidence::Uncertain,
+          "crossing outside finite segment [p1, p2] does not count");
+}
+
+static void test_line_mode_anchors_first_observation_and_ghost() {
+    std::printf("test_line_mode_anchors_first_observation_and_ghost\n");
+    // Box with center_y = 0.45 has:
+    //   y1 = 0.35, y2 = 0.55 (bottom_center = 0.55 > 0.525 -> inside!)
+    //   center = 0.45 (< 0.475 -> outside!)
+    //   upper_body = 0.35 + 0.35*0.20 = 0.42 (< 0.475 -> outside!)
+    OccupancyCounter bottom_counter(make_line_config(LineAnchor::BottomCenter, 0.025f, 500.0),
+                                    OccupancyState{});
+    OccupancyCounter upper_counter(make_line_config(LineAnchor::UpperBody, 0.025f, 500.0),
+                                   OccupancyState{});
+    double           ts_b = 0.0, ts_u = 0.0;
+    update(bottom_counter, {track_centered(1, 0.50f, 0.35f)}, ts_b); // bottom = 0.45 (outside)
+    auto sb = update(bottom_counter, {track_centered(1, 0.50f, 0.45f)}, ts_b); // bottom = 0.55 (in)
+    CHECK(sb.count == 1 && sb.events.size() == 1,
+          "bottom_center anchor counts when foot crosses line");
+
+    update(upper_counter, {track_centered(1, 0.50f, 0.35f)}, ts_u); // upper = 0.32 (outside)
+    auto su = update(upper_counter, {track_centered(1, 0.50f, 0.45f)}, ts_u); // upper = 0.42 (out)
+    CHECK(su.count == 0 && su.events.empty(),
+          "upper_body anchor waits until upper body crosses line");
+    su = update(upper_counter, {track_centered(1, 0.50f, 0.60f)}, ts_u); // upper = 0.57 (in)
+    CHECK(su.count == 1 && su.events.size() == 1,
+          "upper_body anchor counts once upper body crosses line");
+
+    // Fast person caught via first_observation_box.
+    OccupancyCounter counter(make_line_config(LineAnchor::Center, 0.025f, 500.0), OccupancyState{});
+    double           ts        = 50.0;
+    TrackView        fast      = track_centered(5, 0.50f, 0.60f);
+    fast.first_observation_box = track_centered(5, 0.50f, 0.40f).box;
+    fast.first_observation_ms  = 10.0;
+    fast.has_first_observation = true;
+    auto snap                  = update(counter, {fast}, ts);
+    CHECK(snap.count == 1 && snap.events.size() == 1 &&
+              snap.events.front().direction == OccupancyEventDirection::Entry &&
+              snap.events.front().occupant_id == 1,
+          "line mode catches fast entry via first_observation_box");
+
+    // Ghost handoff across brief loss inside cabin preserves occupant_id on exit.
+    update(counter, {}, ts);
+    snap = update(counter, {track_centered(6, 0.51f, 0.60f)}, ts);
+    CHECK(snap.track_occupants.size() == 1 && snap.track_occupants[0].first == 6 &&
+              snap.track_occupants[0].second == 1,
+          "line mode ghost handoff preserves occupant_id");
+    ts += 600.0;
+    snap = update(counter, {track_centered(6, 0.51f, 0.40f)}, ts);
+    CHECK(snap.count == 0 && snap.events.size() == 1 &&
+              snap.events.front().direction == OccupancyEventDirection::Exit &&
+              snap.events.front().occupant_id == 1,
+          "line mode exit after ghost handoff emits original occupant_id");
+
+    // Spawning directly inside deadband marks Uncertain and does not fabricate Entry.
+    OccupancyCounter deadband_counter(make_line_config(LineAnchor::Center, 0.025f, 500.0),
+                                      OccupancyState{});
+    double           ts_d = 0.0;
+    update(deadband_counter, {track_centered(9, 0.50f, 0.50f)}, ts_d);
+    snap = update(deadband_counter, {track_centered(9, 0.50f, 0.60f)}, ts_d);
+    CHECK(snap.count == 0 && snap.events.empty() &&
+              snap.confidence == OccupancyConfidence::Uncertain,
+          "track spawning inside hysteresis deadband does not fabricate Entry");
+}
+
+static void test_max_occupancy_cap_clamps_state_entry_and_reconcile() {
+    std::printf("test_max_occupancy_cap_clamps_state_entry_and_reconcile\n");
+    OccupancyConfig cfg = make_line_config(LineAnchor::Center, 0.025f, 500.0);
+    cfg.max_occupancy   = 14;
+
+    // 1. Persisted stale state > max_occupancy is clamped on startup and marked Uncertain.
+    OccupancyState stale;
+    stale.count      = 2322;
+    stale.confidence = OccupancyConfidence::Certain;
+    OccupancyCounter clamped_counter(cfg, stale);
+    CHECK(clamped_counter.count() == 14 &&
+              clamped_counter.confidence() == OccupancyConfidence::Uncertain,
+          "initial state above max_occupancy clamps to 14 and marks Uncertain");
+
+    // 2. Reconcile clamps to [0, max_occupancy] and restores Certain.
+    clamped_counter.reconcile(20);
+    CHECK(clamped_counter.count() == 14 &&
+              clamped_counter.confidence() == OccupancyConfidence::Certain,
+          "reconcile above max_occupancy clamps to 14");
+
+    // 3. Entry at max_occupancy keeps count at 14, marks Uncertain, and still emits Entry event.
+    double ts = 0.0;
+    update(clamped_counter, {track_centered(1, 0.50f, 0.40f)}, ts);
+    auto snap = update(clamped_counter, {track_centered(1, 0.50f, 0.60f)}, ts);
+    CHECK(snap.count == 14 && snap.confidence == OccupancyConfidence::Uncertain &&
+              snap.events.size() == 1 &&
+              snap.events.front().direction == OccupancyEventDirection::Entry,
+          "entry at max_occupancy clamps count=14 while still emitting Entry event");
+
+    // 4. Subsequent Exit decrements from 14 -> 13 cleanly.
+    ts += 600.0;
+    snap = update(clamped_counter, {track_centered(1, 0.50f, 0.40f)}, ts);
+    CHECK(snap.count == 13 && snap.confidence == OccupancyConfidence::Certain &&
+              snap.events.size() == 1 &&
+              snap.events.front().direction == OccupancyEventDirection::Exit,
+          "exit after clamped entry decrements from 14 to 13");
+
+    // 5. Same cap works in v1 zone mode.
+    OccupancyConfig zone_cfg = make_config();
+    zone_cfg.max_occupancy   = 2;
+    OccupancyCounter zone_counter(zone_cfg, OccupancyState{});
+    double           tz = 0.0;
+    enter(zone_counter, 1, tz);
+    enter(zone_counter, 2, tz);
+    enter(zone_counter, 3, tz);
+    CHECK(zone_counter.count() == 2 && zone_counter.confidence() == OccupancyConfidence::Uncertain,
+          "zone mode respects max_occupancy cap");
+}
+
 int main() {
     test_entry_exit_duplicate_and_abort();
     test_loss_prediction_outage_and_degraded();
@@ -444,6 +662,10 @@ int main() {
     test_unassigned_tracks_cannot_decrement_occupancy();
     test_callback_and_reconcile_persistence_contract();
     test_occupant_lineage_and_same_id_ghost_recovery();
+    test_line_mode_entry_exit_and_hysteresis();
+    test_line_mode_cooldown_and_segment_bounds();
+    test_line_mode_anchors_first_observation_and_ghost();
+    test_max_occupancy_cap_clamps_state_entry_and_reconcile();
     std::printf("\n[test_occupancy_counter] %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

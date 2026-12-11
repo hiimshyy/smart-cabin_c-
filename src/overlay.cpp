@@ -164,6 +164,69 @@ void draw_counting_zones(cv::Mat& frame, const OccupancyConfig& config, int fram
     const cv::Scalar arrow_color(0, 255, 0);  // green
     const float      arrow_len_px = 60.0f * ui.scale;
 
+    if (config.is_line_mode()) {
+        const cv::Scalar inside_band_color(80, 220, 120);
+        const cv::Scalar outside_band_color(80, 140, 255);
+        for (const CountingLine& line : config.lines) {
+            const auto   pts    = line_to_pixels(line, frame_w, frame_h);
+            const PointF normal = line_inside_normal(line);
+            const float  margin = line.hysteresis_margin;
+
+            if (margin > 1e-5f) {
+                const auto to_px = [&](float nx, float ny) {
+                    return cv::Point(
+                        static_cast<int>(std::round(nx * static_cast<float>(frame_w))),
+                        static_cast<int>(std::round(ny * static_cast<float>(frame_h))));
+                };
+                const cv::Point in_p1 =
+                    to_px(line.p1.x + normal.x * margin, line.p1.y + normal.y * margin);
+                const cv::Point in_p2 =
+                    to_px(line.p2.x + normal.x * margin, line.p2.y + normal.y * margin);
+                const cv::Point out_p1 =
+                    to_px(line.p1.x - normal.x * margin, line.p1.y - normal.y * margin);
+                const cv::Point out_p2 =
+                    to_px(line.p2.x - normal.x * margin, line.p2.y - normal.y * margin);
+
+                cv::Mat                             overlay = frame.clone();
+                std::vector<std::vector<cv::Point>> band    = {{out_p1, out_p2, in_p2, in_p1}};
+                cv::fillPoly(overlay, band, zone_color, cv::LINE_AA);
+                cv::addWeighted(overlay, 0.14, frame, 0.86, 0, frame);
+
+                const int thin = std::max(1, ui.line_thin);
+                cv::line(frame, in_p1, in_p2, inside_band_color, thin, cv::LINE_AA);
+                cv::line(frame, out_p1, out_p2, outside_band_color, thin, cv::LINE_AA);
+            }
+
+            const int main_thick = std::max(2, ui.line_thick);
+            cv::line(frame, pts.first, pts.second, zone_color, main_thick, cv::LINE_AA);
+            const int end_r = std::max(3, ui.landmark_r + 1);
+            cv::circle(frame, pts.first, end_r, zone_color, -1, cv::LINE_AA);
+            cv::circle(frame, pts.second, end_r, zone_color, -1, cv::LINE_AA);
+
+            const cv::Point mid((pts.first.x + pts.second.x) / 2, (pts.first.y + pts.second.y) / 2);
+            // Scale arrow length in pixel space along the normalized inside normal.
+            const float n_px_x    = normal.x * static_cast<float>(frame_w);
+            const float n_px_y    = normal.y * static_cast<float>(frame_h);
+            const float n_len     = std::hypot(n_px_x, n_px_y);
+            cv::Point   arrow_end = mid;
+            if (n_len > 1e-6f) {
+                arrow_end.x += static_cast<int>(std::round((n_px_x / n_len) * arrow_len_px));
+                arrow_end.y += static_cast<int>(std::round((n_px_y / n_len) * arrow_len_px));
+            }
+            cv::arrowedLine(frame, mid, arrow_end, arrow_color, std::max(2, ui.line_thin),
+                            cv::LINE_AA, 0, 0.25);
+
+            char label[128];
+            std::snprintf(label, sizeof(label), "%s [%s]", line.name.c_str(),
+                          line_anchor_name(line.anchor));
+            cv::putText(frame, label, cv::Point(mid.x + 6, mid.y - 6), cv::FONT_HERSHEY_SIMPLEX,
+                        ui.font_label, zone_color, ui.text_thin);
+            cv::putText(frame, "IN", cv::Point(arrow_end.x + 4, arrow_end.y + 4),
+                        cv::FONT_HERSHEY_SIMPLEX, ui.font_hud, arrow_color, ui.text_thin);
+        }
+        return;
+    }
+
     for (const CountingZone& zone : config.zones) {
         std::vector<cv::Point> px = zone_to_pixels(zone, frame_w, frame_h);
         if (px.empty()) continue;
@@ -193,5 +256,26 @@ void draw_counting_zones(cv::Mat& frame, const OccupancyConfig& config, int fram
         // Zone name near centroid.
         cv::putText(frame, zone.name.c_str(), cv::Point(centroid.x + 5, centroid.y - 5),
                     cv::FONT_HERSHEY_SIMPLEX, ui.font_label, zone_color, ui.text_thin);
+    }
+}
+
+void draw_counting_anchors(cv::Mat& frame, const OccupancyConfig& config,
+                           const std::vector<TrackView>& tracks, int /*frame_w*/, int /*frame_h*/,
+                           const UiScale&                ui) {
+    if (!config.is_line_mode() || config.lines.empty()) return;
+    const LineAnchor anchor = config.lines.front().anchor;
+    const int        radius = std::max(4, ui.landmark_r + 2);
+    for (const TrackView& t : tracks) {
+        if (t.state != ByteTrackState::Tracked || t.predicted_only) continue;
+        const float cx = (t.box.x1 + t.box.x2) * 0.5f;
+        float       py = t.box.y2;
+        if (anchor == LineAnchor::Center) {
+            py = (t.box.y1 + t.box.y2) * 0.5f;
+        } else if (anchor == LineAnchor::UpperBody) {
+            py = t.box.y1 + (t.box.y2 - t.box.y1) * 0.35f;
+        }
+        const cv::Point pt(cvRound(cx), cvRound(py));
+        cv::circle(frame, pt, radius + 1, cv::Scalar(0, 0, 0), -1, cv::LINE_AA);
+        cv::circle(frame, pt, radius, cv::Scalar(255, 255, 0), -1, cv::LINE_AA);
     }
 }

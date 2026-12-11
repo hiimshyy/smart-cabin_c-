@@ -62,6 +62,17 @@ private:
         float               displacement_threshold = 0.0f;
     };
 
+    struct LineGeometry {
+        PointF     p1{0.0f, 0.0f};
+        PointF     p2{0.0f, 0.0f};
+        PointF     tangent{1.0f, 0.0f};
+        PointF     inside_normal{0.0f, 1.0f};
+        float      length                = 0.0f;
+        float      hysteresis_margin     = 0.025f;
+        double     min_cross_interval_ms = 500.0;
+        LineAnchor anchor                = LineAnchor::Center;
+    };
+
     struct TrackState {
         int           track_id            = -1;
         int           side                = 0;
@@ -75,7 +86,13 @@ private:
         float         extremum_proj       = 0.0f;
         float         last_nx             = 0.0f;
         float         last_ny             = 0.0f;
-        double        last_seen_ms        = -1.0;
+        float         last_dist           = 0.0f;
+        PointF        last_committed_pt{0.0f, 0.0f};
+        float         last_committed_dist     = 0.0f;
+        bool          has_committed_pt        = false;
+        bool          band_crossed_in_segment = false;
+        double        last_cross_ms           = -1.0;
+        double        last_seen_ms            = -1.0;
     };
 
     struct Ghost {
@@ -90,7 +107,13 @@ private:
         float         extremum_proj      = 0.0f;
         float         last_nx            = 0.0f;
         float         last_ny            = 0.0f;
-        double        expired_at_ms      = -1.0;
+        float         last_dist          = 0.0f;
+        PointF        last_committed_pt{0.0f, 0.0f};
+        float         last_committed_dist     = 0.0f;
+        bool          has_committed_pt        = false;
+        bool          band_crossed_in_segment = false;
+        double        last_cross_ms           = -1.0;
+        double        expired_at_ms           = -1.0;
     };
 
     OccupancyConfig                     cfg_;
@@ -101,12 +124,14 @@ private:
     OccupancyStateChangeCallback        state_change_;
     OccupancyTrackTraceCallback         track_trace_;
     std::vector<ZoneGeometry>           zone_geom_;
+    std::vector<LineGeometry>           line_geom_;
     std::unordered_map<int, TrackState> tracks_;
     std::vector<Ghost>                  ghosts_;
 
     std::vector<std::pair<int, std::uint64_t>> collect_track_occupants() const;
 
     void set_uncertain(const char* reason);
+    void increment_count_clamped();
     void notify_if_changed(int previous_count, OccupancyConfidence previous_confidence);
     void remove_expired_ghosts(double now_ms);
     bool try_transfer_ghost(int track_id, float nx, float ny, double now_ms);

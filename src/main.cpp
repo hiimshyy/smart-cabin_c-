@@ -688,7 +688,9 @@ int main(int argc, char** argv) {
                     LOG_DEBUG("occupancy-track", "track=%d side=%d->%d zone=%d first=%d", track_id,
                                           old_side, new_side, in_zone ? 1 : 0, initialized_from_first ? 1 : 0);
                 });
-            LOG_INFO("occupancy", "enabled count=%d confidence=%s", occupancy_counter->count(),
+            LOG_INFO("occupancy", "enabled mode=%s max=%d count=%d confidence=%s",
+                     occupancy_counter->config().is_line_mode() ? "line" : "zone",
+                     occupancy_counter->config().max_occupancy, occupancy_counter->count(),
                      occupancy_counter->confidence() == OccupancyConfidence::Certain ? "certain"
                                                                                      : "uncertain");
         }
@@ -739,7 +741,9 @@ int main(int argc, char** argv) {
             tc.visitor_reid       = cfg.traffic_visitor_reid;
             tc.save_faces         = cfg.traffic_save_faces;
             tc.floor_tolerance_ms = static_cast<double>(cfg.traffic_floor_tolerance_ms);
-            tc.cabin_capacity     = cfg.traffic_cabin_capacity;
+            tc.cabin_capacity = (occupancy_counter->config().max_occupancy > 0)
+                                    ? occupancy_counter->config().max_occupancy
+                                    : cfg.traffic_cabin_capacity;
             tc.session_hex        = traffic_session_hex;
             trip_assembler        = std::make_unique<TripAssembler>(std::move(tc));
 
@@ -1804,8 +1808,13 @@ int main(int argc, char** argv) {
             }
             // Prefer drawing tracks (if enabled) over raw face bboxes for stability.
             if (use_tracker) {
-                draw_tracker_overlay(frame, tracker->active_tracks(), faces, resident_by_id, ui,
+                const auto active_tracks = tracker->active_tracks();
+                draw_tracker_overlay(frame, active_tracks, faces, resident_by_id, ui,
                                      use_resident_db);
+                if (occupancy_counter) {
+                    draw_counting_anchors(frame, occupancy_counter->config(), active_tracks,
+                                          frame.cols, frame.rows, ui);
+                }
             } else {
                 draw_scrfd_overlay(frame, faces, face_labels, resident_by_id, ui, recog_enabled,
                                    use_resident_db);

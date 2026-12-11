@@ -361,3 +361,21 @@ Chưa có test tự động cho phần "log không PII" của Property 12; phầ
 ### Replay và live tests
 
 Đã replay qua NPU bằng hai recording camera thật. Video một chu kỳ đạt `0 → 1 → 0`; video fast-entry/lưỡng lự từng tái hiện lỗi và sau sửa sticky-band đạt `0 → 1 → 0 → 1 → 0` trên đủ 1.347 frame. Live camera trước bản sửa cuối đã giúp tái hiện lỗi, nhưng chưa live-retest sau bản sửa sticky-band cuối; stress test nhiều người và soak test service vẫn hoãn. Xem trạng thái bàn giao chi tiết tại `handoff.md`.
+
+---
+
+## Cập nhật v2: Hỗ trợ song song thuật toán đếm theo đường kẻ (Counting Line)
+
+Để dễ so sánh A/B trên cùng camera/video mà không phá cấu hình polygon v1 đang chạy, `OccupancyConfig` và `OccupancyCounter` hỗ trợ song song hai phiên bản cấu hình:
+
+- **`version: 1` (`zones`)**: Giữ nguyên thuật toán polygon counting zone cũ.
+- **`version: 2` (`lines`)**: Yêu cầu đúng 1 đường kẻ `CountingLine`:
+  - `p1`, `p2`: 2 đầu mút chuẩn hóa `[0, 1]`, độ dài > 0.
+  - `inside_side`: `"left"` | `"right"` theo hướng nhìn từ `p1 → p2` trong hệ tọa độ ảnh (`+x` sang phải, `+y` xuống dưới); tự suy ra pháp tuyến đơn vị vuông góc 90° (`line_inside_normal`).
+  - `anchor`: điểm tham chiếu trên bbox người (`"bottom_center"`, `"center"` mặc định, `"upper_body"` tại `y1 + 0.35*(y2 - y1)`).
+  - `hysteresis_margin` (mặc định `0.025`, phạm vi `[0, 0.25]`): dải đệm vuông góc đối xứng quanh vạch; track chỉ chốt phía `outside (-1)` khi `d <= -margin` và `inside (+1)` khi `d >= +margin`.
+  - `min_cross_interval_ms` (mặc định `500` ms, phạm vi `[0, 60000]`): thời gian nghỉ tối thiểu giữa 2 lần đếm trên cùng track; các dao động ngược chiều trong cửa sổ cooldown bị bỏ qua mà không đổi `committed_side`.
+  - `max_occupancy` (tùy chọn ở cả v1 & v2, mặc định `0` = không giới hạn, phạm vi `[0, 1000]`): chặn trần `count` ở mức tối đa (ví dụ `14` người cho cabin 2), tự kẹp state cũ/reconcile/entry và đồng bộ `cabin_capacity` sang `TripAssembler`.
+- **Giao cắt đoạn hữu hạn `[p1, p2]`**: Chỉ phát `Entry` (`-1 → +1`) hoặc `Exit` (`+1 → -1`) khi điểm giao của quỹ đạo với đường thẳng nằm trong `t ∈ [0, 1]`; đi vòng ngoài đầu mút không làm tăng/giảm `count` và đánh dấu `Uncertain`.
+- **Giữ nguyên hợp đồng đầu ra & bảo vệ**: `OccupancySnapshot`, `TripAssembler`, `OccupancyStateHolder`, `first_observation_box`, và `Ghost` transfer (500 ms, bán kính `0.05`) hoạt động đồng nhất cho cả hai chế độ.
+- **Overlay `--preview` & Config mẫu cabin 2**: `draw_counting_zones` vẽ vạch chính cam, dải đệm `±hysteresis_margin`, mũi tên xanh `IN` và `draw_counting_anchors` chấm điểm anchor trên mỗi track. File mẫu cho cabin 2 đặt tại `config/elve_02_occupancy_line.json` (giữ nguyên `config/elve_02_occupancy.json` bản v1).

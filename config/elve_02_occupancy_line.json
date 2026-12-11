@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "reference_width": 1920,
+  "reference_height": 1080,
+  "max_occupancy": 14,
+  "lines": [
+    {
+      "name": "cabin-door",
+      "p1": { "x": 0.310680, "y": 0.859059 },
+      "p2": { "x": 0.512320, "y": 0.707933 },
+      "inside_side": "right",
+      "anchor": "bottom_center",
+      "hysteresis_margin": 0.025,
+      "min_cross_interval_ms": 500
+    }
+  ]
+}
