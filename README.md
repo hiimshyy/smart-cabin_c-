@@ -102,9 +102,39 @@ make format-check
 make lint
 ```
 
-**Yêu cầu môi trường build:**
+**Yêu cầu môi trường build trực tiếp trên board:**
 - Orange Pi A733 với NPU driver VIPLite (`libVIPhal`, `libNBGlinker`) và `/home/orangepi/ai-sdk`.
 - OpenCV 4 (`pkg-config opencv4`), SQLite3 (`libsqlite3-dev`), GStreamer RTSP plugins.
+
+### Build ARM64 trên máy cá nhân bằng Docker (tránh gây tải cho Orange Pi)
+
+Có thể biên dịch toàn bộ 6 binary `aarch64` và chạy unit test ngay trên PC thông qua image Debian 12 Bookworm ARM64 ([`docker/Dockerfile.arm64`](docker/Dockerfile.arm64)), khớp `GLIBC 2.36` và `OpenCV 4.6.0` với Orange Pi 4 Pro. Thư mục `ai-sdk` (chứa `examples/libawnn_viplite` và `viplite-tina/lib/aarch64-none-linux-gnu/v2.0`) được mount read-only lúc chạy, không lưu vào repo hay Docker image.
+
+**Trên Windows (PowerShell):**
+```powershell
+# Mặc định đọc ai-sdk tại $HOME\Downloads\ai-sdk (hoặc truyền -AiSdkDir <path> / đặt $env:SMART_CABIN_AI_SDK)
+powershell -ExecutionPolicy Bypass -File .\scripts\docker_build.ps1                          # Build cả 6 binary (tự tạo image lần đầu)
+powershell -ExecutionPolicy Bypass -File .\scripts\docker_build.ps1 -Targets face_recog_app  # Chỉ build 1 binary
+powershell -ExecutionPolicy Bypass -File .\scripts\docker_build.ps1 -Action verify           # Kiểm tra ELF aarch64, max GLIBC, ldd
+powershell -ExecutionPolicy Bypass -File .\scripts\docker_build.ps1 -Action test             # Chạy toàn bộ tests/run_tests.sh
+powershell -ExecutionPolicy Bypass -File .\scripts\docker_build.ps1 -Action clean            # Dọn build/ và binary
+```
+
+**Trên Linux / macOS / WSL2:**
+```bash
+SMART_CABIN_AI_SDK=~/Downloads/ai-sdk ./scripts/docker_build.sh build
+SMART_CABIN_AI_SDK=~/Downloads/ai-sdk ./scripts/docker_build.sh build face_recog_app
+SMART_CABIN_AI_SDK=~/Downloads/ai-sdk ./scripts/docker_build.sh verify
+SMART_CABIN_AI_SDK=~/Downloads/ai-sdk ./scripts/docker_build.sh test
+```
+
+**Đưa binary lên Orange Pi 4 Pro:**
+```bash
+scp face_recog_app enroll_faces capture_person add_person probe_models traffic_admin orangepi@<IP_PI>:~/face_recog_app/
+ssh orangepi@<IP_PI> "sudo systemctl restart face-recog-app && sudo systemctl status face-recog-app --no-pager"
+```
+
+> **Lưu ý hiệu năng Docker:** Script tự tính số luồng biên dịch `-j` an toàn theo RAM của Docker (~700 MB/luồng QEMU `g++`; ví dụ Docker 2 GB RAM → `-j2`). Nếu cấp thêm RAM (4–8 GB) trong Docker Desktop (hoặc `.wslconfig`), build sạch sẽ nhanh hơn rõ rệt; các lần sửa vài file `.cpp` chỉ biên dịch incremental trong vài giây.
 
 ---
 

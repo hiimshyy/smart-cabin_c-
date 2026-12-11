@@ -1,0 +1,38 @@
+# ARM64 build environment matching Orange Pi 4 Pro (Allwinner A733):
+#   Debian 12 (bookworm), GLIBC 2.36, GCC 12, OpenCV 4.6.0, SQLite3.
+#
+# Proprietary Allwinner ai-sdk / VIPLite v2.0 files are NOT baked into this
+# image; mount your local ai-sdk directory read-only to /home/orangepi/ai-sdk
+# at `docker run` time (see scripts/docker_build.ps1 and scripts/docker_build.sh).
+
+# Build with: docker build --platform linux/arm64 -f docker/Dockerfile.arm64 ...
+FROM debian:bookworm
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG INSTALL_LINT_TOOLS=0
+ARG VIPLITE_DIR=/home/orangepi/ai-sdk/viplite-tina/lib/aarch64-none-linux-gnu/v2.0
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    pkg-config \
+    libopencv-dev \
+    libsqlite3-dev \
+    sqlite3 \
+    python3 \
+    git \
+    file \
+    ca-certificates \
+    && if [ "$INSTALL_LINT_TOOLS" = "1" ]; then \
+         apt-get install -y --no-install-recommends clang-format clang-tidy; \
+       fi \
+    && rm -rf /var/lib/apt/lists/*
+
+# Link VIPLite v2.0 headers and shared libraries from the mounted ai-sdk so the
+# repository Makefile works unchanged (identical paths to Orange Pi 4 Pro).
+RUN ln -sf "${VIPLITE_DIR}/inc/vip_lite.h"        /usr/include/vip_lite.h \
+ && ln -sf "${VIPLITE_DIR}/inc/vip_lite_common.h" /usr/include/vip_lite_common.h \
+ && ln -sf "${VIPLITE_DIR}/libVIPhal.so"          /usr/lib/libVIPhal.so \
+ && ln -sf "${VIPLITE_DIR}/libNBGlinker.so"       /usr/lib/libNBGlinker.so \
+ && git config --system --add safe.directory /workspace
+
+WORKDIR /workspace
