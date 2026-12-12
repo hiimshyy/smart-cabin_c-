@@ -270,6 +270,20 @@ int main() {
           "non-numeric pet-alone-hold-s rejected");
     CHECK(parse({"app", "--sos1-config"}).result.invalid_args, "sos1-config needs a path");
 
+    // SOS-2 (FALL-R6.1).
+    CHECK(d.cfg.fall_config_path == nullptr && d.cfg.fall_enable == -1 && d.cfg.fall_stop_hold_s < 0.0,
+          "SOS-2 CLI values default to not passed");
+    auto fall = parse({"app", "--fall-config", "config/fall_detection.json", "--fall-enable", "0",
+                       "--fall-stop-hold-s", "25"});
+    CHECK(!fall.result.invalid_args &&
+              std::string(fall.cfg.fall_config_path) == "config/fall_detection.json" &&
+              fall.cfg.fall_enable == 0 && std::fabs(fall.cfg.fall_stop_hold_s - 25.0) < 1e-9,
+          "SOS-2 flags parsed");
+    CHECK(parse({"app", "--fall-enable", "3"}).result.invalid_args, "fall-enable outside 0|1 rejected");
+    CHECK(parse({"app", "--fall-stop-hold-s", "0"}).result.invalid_args, "non-positive fall-stop-hold-s rejected");
+    CHECK(parse({"app", "--fall-stop-hold-s", "601"}).result.invalid_args, "fall-stop-hold-s above 600 rejected");
+    CHECK(parse({"app", "--fall-config"}).result.invalid_args, "fall-config needs a path");
+
     std::printf("\n[test_app_config] %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

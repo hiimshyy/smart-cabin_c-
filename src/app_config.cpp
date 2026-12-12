@@ -96,7 +96,11 @@ void print_usage(const char* prog) {
         "    --sos1-config PATH       Occupancy-guard + pet-alone thresholds JSON\n"
         "                             (default values if not set; see config/sos1_pet_alone.json)\n"
         "    --pet-alone-hold-s F     Seconds a pet must be alone before SOS-1 fires (default 10)\n"
-        "    --pet-alone-enable 0|1   Enable the SOS-1 pet-alone rule (default 1)\n"
+        "    --pet-alone-enable 0|1   Enable the SOS-1 pet-alone rule (default per config JSON, off)\n"
+        "    --fall-enable 0|1        SOS-2 fall detection (default per config JSON, off)\n"
+        "    --fall-config PATH       Fall thresholds JSON (see config/fall_detection.json)\n"
+        "    --fall-stop-hold-s F     Seconds the cabin must stay stopped after a trip before a fall is\n"
+        "                             reported (default 30, sweep 20..60; range 1..600)\n"
         "    --floor-session-empty-ms N  End cabin visit after N ms empty (default 5000)\n"
         "    --floor-command-ttl-ms N    Drop unsent floor call after N ms (default 5000)\n"
         "    --floor-ack-timeout-ms N    Wait N ms for IoT command ACK (default 3000)\n"
@@ -332,6 +336,32 @@ ParseResult parse_args(int argc, char** argv, AppConfig& cfg) {
                 return res;
             }
             cfg.pet_alone_enable = parsed;
+            ++i;
+        } else if (std::strcmp(a, "--fall-config") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+                std::fprintf(stderr, "--fall-config requires a non-empty path\n");
+                res.invalid_args = true;
+                return res;
+            }
+            cfg.fall_config_path = argv[++i];
+        } else if (std::strcmp(a, "--fall-enable") == 0) {
+            int parsed = 0;
+            if (i + 1 >= argc || !parse_int_in_range(argv[i + 1], 0, 1, parsed)) {
+                std::fprintf(stderr, "--fall-enable requires 0 or 1\n");
+                res.invalid_args = true;
+                return res;
+            }
+            cfg.fall_enable = parsed;
+            ++i;
+        } else if (std::strcmp(a, "--fall-stop-hold-s") == 0) {
+            double parsed = 0.0;
+            if (i + 1 >= argc || !parse_double_in_range(argv[i + 1], 0.0, 600.0, parsed) ||
+                parsed < 1.0) {
+                std::fprintf(stderr, "invalid --fall-stop-hold-s: require 1 <= value <= 600\n");
+                res.invalid_args = true;
+                return res;
+            }
+            cfg.fall_stop_hold_s = parsed;
             ++i;
         } else if (std::strcmp(a, "--floor-session-empty-ms") == 0) {
             if (i + 1 >= argc ||

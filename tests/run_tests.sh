@@ -105,6 +105,25 @@ g++ -std=c++17 -Isrc \
     -o "$OUT/test_door_inference" && "$OUT/test_door_inference" || fail=1
 
 echo ""
+echo "== SOS-2 fall config =="
+g++ -std=c++17 -Isrc \
+    tests/test_fall_config.cpp src/fall_config.cpp \
+    -o "$OUT/test_fall_config" \
+    && "$OUT/test_fall_config" "$ROOT/config/fall_detection.json" \
+        "$ROOT/config/fall_detection_replay.json" || fail=1
+
+echo ""
+echo "== SOS-2 fall detector =="
+g++ -std=c++17 -Isrc \
+    tests/test_fall_detector.cpp src/fall_detector.cpp src/fall_config.cpp src/log/logger.cpp \
+    -lpthread -o "$OUT/test_fall_detector" && "$OUT/test_fall_detector" || fail=1
+echo "== SOS-2 cabin signal (register 8480 freshness) =="
+g++ -std=c++17 -Isrc \
+    tests/test_cabin_signal.cpp src/cabin_signal.cpp src/fall_detector.cpp src/fall_config.cpp \
+    src/elevator_registers.cpp src/edge_json.cpp src/log/logger.cpp \
+    -lpthread -o "$OUT/test_cabin_signal" && "$OUT/test_cabin_signal" || fail=1
+
+echo ""
 echo "== Video frame/deadline wait =="
 g++ -std=c++17 -Isrc $(pkg-config --cflags opencv4) \
     tests/test_video_wait.cpp src/video_io.cpp src/event_video_recorder.cpp \

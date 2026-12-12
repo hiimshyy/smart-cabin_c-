@@ -74,6 +74,12 @@ struct AppConfig {
     double      pet_alone_hold_s   = -1.0;    // <0 = not passed, use the JSON/default value
     int         pet_alone_enable   = -1;      // -1 = not passed, 0 = off, 1 = on
 
+    // SOS-2 fall detection (sos2-fall-detection FALL-R6.1). Thresholds live in the
+    // JSON; the CLI values below override it when passed.
+    const char* fall_config_path = nullptr; // config/fall_detection.json (defaults if null)
+    int         fall_enable      = -1;      // -1 = not passed, 0 = off, 1 = on
+    double      fall_stop_hold_s = -1.0;    // <0 = not passed; stopped-cabin seconds before a report
+
     const char*      traffic_db_path            = nullptr; // traffic SQLite DB (disabled if null)
     int              elevator_slave             = 2;
     bool             traffic_visitor_reid       = false;

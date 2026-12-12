@@ -206,6 +206,15 @@ do_run() {
     build_run test_pet_alone_rule "" tests/test_pet_alone_rule.cpp src/pet_alone_rule.cpp src/occupancy_guard.cpp $OCC $LOGGER
     build_run test_system_metrics "" tests/test_system_metrics.cpp src/system_metrics.cpp $LOGGER
 
+    # ---- SOS-2 fall detection ------------------------------------------------------------------
+    build_run test_fall_config "config/fall_detection.json config/fall_detection_replay.json" \
+        tests/test_fall_config.cpp src/fall_config.cpp
+    build_run test_fall_detector "" tests/test_fall_detector.cpp src/fall_detector.cpp \
+        src/fall_config.cpp $LOGGER
+    build_run test_cabin_signal "" tests/test_cabin_signal.cpp src/cabin_signal.cpp \
+        src/fall_detector.cpp src/fall_config.cpp src/elevator_registers.cpp src/edge_json.cpp \
+        $LOGGER
+
     # ---- both ----------------------------------------------------------------------------------
     build_run test_app_config "" tests/test_app_config.cpp src/app_config.cpp
     build_run test_door_inference "" tests/test_door_inference.cpp src/door_inference.cpp

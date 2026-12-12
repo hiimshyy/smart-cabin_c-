@@ -47,6 +47,13 @@ export FACE_TRACK_LOST_MS="${FACE_TRACK_LOST_MS:-1200}"
 export FACE_SOS1_CONFIG="${FACE_SOS1_CONFIG:-$FACE_ROOT/config/sos1_pet_alone.json}"
 export FACE_PET_ALONE_HOLD_S="${FACE_PET_ALONE_HOLD_S-}"
 export FACE_PET_ALONE_ENABLE="${FACE_PET_ALONE_ENABLE-}"
+# SOS-2 fall detection. Thresholds live in the JSON (FACE_FALL_CONFIG);
+# FACE_FALL_ENABLE (0|1) and FACE_FALL_STOP_HOLD_S (seconds the cabin stays stopped after a trip, sweep 20..60)
+# override it only when set (empty = use the JSON/default value).
+# For a 15 fps file replay use config/fall_detection_replay.json (200 ms sampling).
+export FACE_FALL_CONFIG="${FACE_FALL_CONFIG:-$FACE_ROOT/config/fall_detection.json}"
+export FACE_FALL_ENABLE="${FACE_FALL_ENABLE-}"
+export FACE_FALL_STOP_HOLD_S="${FACE_FALL_STOP_HOLD_S-}"
 # This installation serves physical cabin/elevator 2.
 export FACE_CABIN_ID="${FACE_CABIN_ID:-2}"
 # Direct floor-call Socket.IO is opt-in for manual runs. The production
@@ -179,6 +186,16 @@ face_cabin() {
             occupancy_args+=(--pet-alone-enable "$FACE_PET_ALONE_ENABLE")
         fi
     fi
+    local fall_args=()
+    if [ -f "$FACE_FALL_CONFIG" ]; then
+        fall_args+=(--fall-config "$FACE_FALL_CONFIG")
+    fi
+    if [ -n "${FACE_FALL_ENABLE:-}" ]; then
+        fall_args+=(--fall-enable "$FACE_FALL_ENABLE")
+    fi
+    if [ -n "${FACE_FALL_STOP_HOLD_S:-}" ]; then
+        fall_args+=(--fall-stop-hold-s "$FACE_FALL_STOP_HOLD_S")
+    fi
     if [ -n "${FACE_TRAFFIC_DB:-}" ] && [ -f "$occ_config" ]; then
         traffic_args=(--traffic-db "$FACE_TRAFFIC_DB"
                       --elevator-slave "$FACE_ELEVATOR_SLAVE"
@@ -216,6 +233,7 @@ face_cabin() {
         "${socketio_args[@]}" \
         "${inference_args[@]}" \
         "${occupancy_args[@]}" \
+        "${fall_args[@]}" \
         "${traffic_args[@]}" \
         "${record_args[@]}")
 }
