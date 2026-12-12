@@ -987,8 +987,8 @@ int main(int argc, char** argv) {
     StageStat          s_cap, s_pre, s_yolo, s_scrfd, s_track, s_recog, s_draw, s_e2e;
     double             run_start = now_ms();
     uint64_t           last_seq  = 0;
-    UiScale            ui; // computed lazily on first frame
-    bool               ui_ready                 = false;
+    UiScale            ui; // computed lazily on first frame (preview only)
+    bool               first_frame_ready        = false;
     double             last_reload_error_log_ms = -1e12;
     double             last_reg_invalid_warn_ms = -1e12;
     CabinFloorTracker  cabin_floor_tracker;
@@ -1374,16 +1374,20 @@ int main(int argc, char** argv) {
         t0 += reload_overhead_ms;
         double t1 = now_ms();
 
-        // Initialize UI scale once we know the frame size.
-        if (!ui_ready) {
-            ui = UiScale::compute(frame.rows, cfg.ui_scale_override);
-            LOG_INFO("ui",
-                     "frame=%dx%d ui_scale=%.2f%s (font=%.2f/%.2f, "
-                     "line=%d/%d, hud_h=%d)",
-                     frame.cols, frame.rows, ui.scale,
-                     cfg.ui_scale_override > 0 ? " (manual)" : " (auto)", ui.font_label,
-                     ui.font_hud, ui.line_thick, ui.line_thin, ui.hud_h);
-            ui_ready = true;
+        // Log the first decoded frame; compute UI scale only when preview is enabled.
+        if (!first_frame_ready) {
+            if (cfg.preview) {
+                ui = UiScale::compute(frame.rows, cfg.ui_scale_override);
+                LOG_INFO("ui",
+                         "frame=%dx%d ui_scale=%.2f%s (font=%.2f/%.2f, "
+                         "line=%d/%d, hud_h=%d)",
+                         frame.cols, frame.rows, ui.scale,
+                         cfg.ui_scale_override > 0 ? " (manual)" : " (auto)", ui.font_label,
+                         ui.font_hud, ui.line_thick, ui.line_thin, ui.hud_h);
+            } else {
+                LOG_INFO("cam", "first frame=%dx%d", frame.cols, frame.rows);
+            }
+            first_frame_ready = true;
         }
 
         FrameContext tracker_frame{frame_id, now_ms(), frame.cols, frame.rows};
