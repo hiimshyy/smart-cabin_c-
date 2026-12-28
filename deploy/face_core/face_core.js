@@ -84,7 +84,7 @@ const toFace = (doc) => {
     id,
     name: doc.name || '',
     residentId: doc.resident_id || '',
-    role: doc.role || 'Staff',
+    role: doc.role || '',
     priorityFloor: doc.priority_floor !== undefined ? String(doc.priority_floor) : '1',
     secondaryFloor: doc.secondary_floor ? String(doc.secondary_floor) : '',
     faceLink: doc.face_link || '',
@@ -157,7 +157,9 @@ const enroll = async (id, doc) => {
 const readFaceBody = (body) => {
   const name = String(body.name ?? '').trim()
   const residentId = String(body.residentId ?? body.resident_id ?? '').trim()
-  const role = String(body.role ?? '').trim() || 'Staff'
+  const rawRole = String(body.role ?? '')
+  if (/[\x00-\x1f\x7f]/.test(rawRole)) throw new Error('Chuc danh khong hop le (chua ky tu dieu khien)')
+  const role = rawRole.replace(/ +/g, ' ').trim()
   const priorityFloor = String(body.priorityFloor ?? '').trim()
   // Tầng phụ: không bắt buộc, truyền xuống add_person --secondary-floor (-1 khi rỗng).
   // undefined = giữ nguyên khi sửa, '' = xoá.
@@ -167,6 +169,7 @@ const readFaceBody = (body) => {
     : (body.imageBase64 || body.image ? [body.imageBase64 || body.image] : [])
 
   if (!name) throw new Error('Thieu ten')
+  if (role.length > 100) throw new Error('Chuc danh khong hop le (toi da 100 ky tu)')
   if (!/^[a-zA-Z0-9_-]+$/.test(residentId)) throw new Error('Ma cu dan chi gom chu, so, - hoac _')
   if (!/^[a-zA-Z0-9-]{1,6}$/.test(priorityFloor)) throw new Error('Tang uu tien phai la ten tang 1-6 ky tu (chu, so hoac -)')
   if (secondaryFloor) {

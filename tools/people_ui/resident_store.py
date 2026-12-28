@@ -848,39 +848,47 @@ def delete_resident_cabin_embedding(
     return deleted
 
 
-FACE_CORE_ROLES: Tuple[str, ...] = (
-    "Chairman",
-    "Vice President",
-    "Deputy General Director",
-    "Head",
-    "Director",
-    "Manager",
-    "Specialist",
-    "Team Leader",
-    "Sales",
-    "Engineer",
-    "Staff",
-    "Intern",
-    "VIP",
-    "Guest Regular",
-)
-
-_ROLE_BY_KEY: Dict[str, str] = {
-    r.lower().replace(" ", "_"): r for r in FACE_CORE_ROLES
+# Legacy snake_case role display map (only prettifies old schema_version 3 rows
+# stored in snake_case; dynamic building/company titles pass through verbatim).
+_LEGACY_ROLE_DISPLAY: Dict[str, str] = {
+    "chairman": "Chairman",
+    "vice_president": "Vice President",
+    "deputy_general_director": "Deputy General Director",
+    "head": "Head",
+    "director": "Director",
+    "manager": "Manager",
+    "specialist": "Specialist",
+    "team_leader": "Team Leader",
+    "sales": "Sales",
+    "engineer": "Engineer",
+    "staff": "Staff",
+    "intern": "Intern",
+    "vip": "VIP",
+    "guest_regular": "Guest Regular",
 }
+MAX_ROLE_LEN = 100
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _RESIDENT_CODE_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 _FLOOR_LABEL_RE = re.compile(r"^[a-zA-Z0-9-]{1,6}$")
 
 
-def normalize_role_display(raw: Optional[str], *, default: str = "Staff") -> str:
-    """Normalize snake_case or Title Case role into canonical face_core display role."""
-    text = str(raw or "").strip()
+def normalize_role_display(raw: Optional[str], *, default: str = "") -> str:
+    """Validate and clean a dynamic building/company role (schema_version 5).
+
+    Preserves arbitrary job titles (e.g. 'Project Design Engineer', 'Delivery Driver',
+    'Receptionist') verbatim while prettifying legacy snake_case keys from older DBs.
+    """
+    raw_s = str(raw or "")
+    if _CTRL_CHAR_RE.search(raw_s):
+        raise ValueError("invalid_role")
+    text = re.sub(r" +", " ", raw_s.strip())
     if not text:
         return default
-    key = re.sub(r"\s+", "_", text.lower())
-    if key not in _ROLE_BY_KEY:
-        raise ValueError(f"invalid_role:{text}")
-    return _ROLE_BY_KEY[key]
+    if len(text) > MAX_ROLE_LEN:
+        raise ValueError("invalid_role")
+    if text in _LEGACY_ROLE_DISPLAY:
+        return _LEGACY_ROLE_DISPLAY[text]
+    return text
 
 
 def file_to_data_url(path: Path) -> str:
@@ -1013,7 +1021,7 @@ def sync_person_to_face_core(
     """
     clean_name = str(name or "").strip()
     clean_code = str(resident_id_code or "").strip()
-    clean_role = normalize_role_display(role, default="Staff")
+    clean_role = normalize_role_display(role, default="")
     clean_pf = str(priority_floor or "").strip()
     clean_sf = str(secondary_floor or "").strip()
 

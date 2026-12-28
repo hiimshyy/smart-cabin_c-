@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
     good.name                  = "Updated";
     good.home_floor            = 6;
     good.secondary_floor       = 0;
-    good.role                  = "engineer";
+    good.role                  = "Project Design Engineer";
     good.embeddings            = {vec(8, 3.0f), vec(8, 4.0f)};
     auto g                     = write_resident_enrollment(db, good);
     CHECK(g.ok && g.resident_id == s.resident_id && g.embeddings_written == 2,
@@ -97,8 +97,8 @@ int main(int argc, char** argv) {
     db.load_active(rs, es);
     r = find_ext(rs, "EXT-1");
     CHECK(r && r->name == "Updated" && r->home_floor == 6 && r->secondary_floor == 0 &&
-              r->role == "engineer",
-          "successful metadata committed (including secondary_floor=0 for Basement B)");
+              r->role == "Project Design Engineer",
+          "successful metadata committed (including dynamic role and secondary_floor=0 for Basement B)");
     CHECK(es.size() == 2, "successful batch has all embeddings");
 
     db.close();

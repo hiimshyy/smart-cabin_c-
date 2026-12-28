@@ -18,6 +18,8 @@ import re
 import signal
 import sys
 import threading
+import unicodedata
+import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -46,6 +48,15 @@ if __package__ in (None, ""):
         repair_missing_cluster_covers,
         resolve_resident_for_cluster_label,
         run_clustering,
+    )
+    from tools.people_ui.hr_import import (
+        VALID_FLOOR_RE,
+        VALID_RESIDENT_ID_RE,
+        build_hr_template_csv,
+        build_hr_template_xlsx,
+        normalize_floor_value,
+        normalize_resident_id_code,
+        parse_hr_spreadsheet,
     )
     from tools.people_ui.photo_ops import (
         attach_unidentified_trips_to_visitor,
@@ -88,6 +99,15 @@ else:
         repair_missing_cluster_covers,
         resolve_resident_for_cluster_label,
         run_clustering,
+    )
+    from .hr_import import (
+        VALID_FLOOR_RE,
+        VALID_RESIDENT_ID_RE,
+        build_hr_template_csv,
+        build_hr_template_xlsx,
+        normalize_floor_value,
+        normalize_resident_id_code,
+        parse_hr_spreadsheet,
     )
     from .photo_ops import (
         attach_unidentified_trips_to_visitor,
@@ -245,6 +265,7 @@ class PeopleAppContext:
         self.auth_password = auth_password
         self.store = PeopleStore(self.labels_db)
         self.lock = threading.Lock()
+        self.hr_previews: Dict[str, Dict[str, Any]] = {}
         consolidated = self.store.consolidate_duplicate_resident_people()
         meta = self.store.get_cluster_meta()
         if (meta is None or consolidated) and self.traffic_db.exists():
@@ -314,6 +335,216 @@ class PeopleAppContext:
     def _resident_lookup(self) -> Dict[int, Dict[str, Any]]:
         residents, _, _ = load_active_residents(self.resident_db)
         return {int(r["id"]): r for r in residents}
+
+    def list_known_roles(self) -> List[str]:
+        """Dynamic role catalog built from HR directory, cluster labels, and residents.db.
+
+        Starts empty on a fresh deployment with no HR import and no residents.
+        """
+        seen: Dict[str, str] = {}
+        for r in self.store.list_distinct_roles():
+            try:
+                disp = normalize_role_display(r, default="")
+            except ValueError:
+                disp = r.strip()
+            if disp and disp.lower() not in seen:
+                seen[disp.lower()] = disp
+        for res in self._resident_lookup().values():
+            raw = str(res.get("role") or "").strip()
+            if not raw:
+                continue
+            try:
+                disp = normalize_role_display(raw, default="")
+            except ValueError:
+                disp = raw
+            if disp and disp.lower() not in seen:
+                seen[disp.lower()] = disp
+        return sorted(seen.values(), key=lambda x: x.lower())
+
+    @staticmethod
+    def _norm_text(s: str) -> str:
+        t = unicodedata.normalize("NFD", str(s or ""))
+        t = "".join(ch for ch in t if unicodedata.category(ch) != "Mn")
+        return t.replace("đ", "d").replace("Đ", "D").lower().strip()
+
+    def list_hr_directory_enriched(
+        self,
+        *,
+        q: str = "",
+        site: str = "",
+        department: str = "",
+        role: str = "",
+        status: str = "all",
+        limit: int = 200,
+        offset: int = 0,
+    ) -> Dict[str, Any]:
+        """Join hr_directory rows with active residents.db and visible clusters."""
+        hr_rows = self.store.list_hr_directory_rows()
+        res_map = self._resident_lookup()
+        res_by_ext: Dict[str, Dict[str, Any]] = {}
+        for r in res_map.values():
+            ext_id = str(r.get("ext_id") or "").strip()
+            if ext_id:
+                res_by_ext[ext_id] = r
+
+        clusters = self.store.list_clusters_for_hr_matching()
+        cluster_by_rid: Dict[int, Dict[str, Any]] = {}
+        cluster_by_code: Dict[str, Dict[str, Any]] = {}
+        cluster_by_name: Dict[str, Dict[str, Any]] = {}
+        for c in clusters:
+            rid = c.get("linked_resident_id")
+            if rid is not None and int(rid) not in cluster_by_rid:
+                cluster_by_rid[int(rid)] = c
+            code_c = str(c.get("resident_id_code") or "").strip()
+            if code_c and code_c not in cluster_by_code:
+                cluster_by_code[code_c] = c
+            dname = self._norm_text(c.get("display_name") or "")
+            if dname and rid is None and dname not in cluster_by_name:
+                cluster_by_name[dname] = c
+
+        counts = {
+            "total": len(hr_rows),
+            "active": 0,
+            "enrolled": 0,
+            "has_cluster": 0,
+            "missing_face": 0,
+            "inactive": 0,
+            "inactive_still_enrolled": 0,
+        }
+        site_set: set[str] = set()
+        dept_set: set[str] = set()
+        role_set: set[str] = set()
+        enriched_all: List[Dict[str, Any]] = []
+
+        for row in hr_rows:
+            code = str(row["resident_id_code"])
+            is_active = int(row.get("active") or 0) == 1
+            if row.get("site"):
+                site_set.add(str(row["site"]))
+            if row.get("department"):
+                dept_set.add(str(row["department"]))
+            if row.get("role"):
+                role_set.add(str(row["role"]))
+
+            r_match = res_by_ext.get(code)
+            c_match = None
+            if r_match is not None:
+                c_match = cluster_by_rid.get(int(r_match["id"]))
+            if c_match is None:
+                c_match = cluster_by_code.get(code)
+            if c_match is None:
+                c_match = cluster_by_name.get(self._norm_text(row.get("full_name") or ""))
+
+            if not is_active:
+                st = "inactive"
+                counts["inactive"] += 1
+                if r_match is not None:
+                    counts["inactive_still_enrolled"] += 1
+            else:
+                counts["active"] += 1
+                if r_match is not None:
+                    st = "enrolled"
+                    counts["enrolled"] += 1
+                elif c_match is not None:
+                    st = "has_cluster"
+                    counts["has_cluster"] += 1
+                else:
+                    st = "missing_face"
+                    counts["missing_face"] += 1
+
+            item = dict(row)
+            item["status"] = st
+            item["still_in_residents"] = bool((not is_active) and (r_match is not None))
+            if r_match is not None:
+                item["resident_id"] = int(r_match["id"])
+                item["resident_name"] = r_match["name"]
+                item["resident_floors"] = (
+                    f"{r_match['home_floor_label']}/{r_match['secondary_floor_label']}"
+                )
+                try:
+                    item["resident_role"] = normalize_role_display(
+                        r_match.get("role"), default=""
+                    )
+                except ValueError:
+                    item["resident_role"] = str(r_match.get("role") or "")
+            else:
+                item["resident_id"] = None
+                item["resident_name"] = None
+                item["resident_floors"] = None
+                item["resident_role"] = None
+
+            if c_match is not None:
+                item["cluster_id"] = int(c_match["cluster_id"])
+                item["cluster_trip_count"] = int(c_match["trip_count"])
+                item["cluster_verified"] = int(c_match["verified"])
+                item["cluster_cover_url"] = to_face_url(
+                    c_match.get("cover_image"), self.faces_dir
+                ) or find_person_cover_url(self.covers_dir, c_match.get("person_id"))
+            else:
+                item["cluster_id"] = None
+                item["cluster_trip_count"] = 0
+                item["cluster_verified"] = 0
+                item["cluster_cover_url"] = None
+
+            enriched_all.append(item)
+
+        nq = self._norm_text(q)
+        site_f = str(site or "").strip()
+        dept_f = str(department or "").strip()
+        role_f = str(role or "").strip()
+        status_f = str(status or "all").strip().lower()
+
+        filtered: List[Dict[str, Any]] = []
+        for it in enriched_all:
+            if site_f and str(it.get("site") or "") != site_f:
+                continue
+            if dept_f and str(it.get("department") or "") != dept_f:
+                continue
+            if role_f and str(it.get("role") or "") != role_f:
+                continue
+            if status_f == "active":
+                if int(it.get("active") or 0) != 1:
+                    continue
+            elif status_f in ("enrolled", "has_cluster", "missing_face", "inactive"):
+                if it["status"] != status_f:
+                    continue
+            if nq:
+                hay = self._norm_text(
+                    " ".join(
+                        [
+                            str(it.get("resident_id_code") or ""),
+                            str(it.get("full_name") or ""),
+                            str(it.get("site") or ""),
+                            str(it.get("department") or ""),
+                            str(it.get("raw_title") or ""),
+                            str(it.get("role") or ""),
+                        ]
+                    )
+                )
+                if nq not in hay:
+                    continue
+            filtered.append(it)
+
+        total_filtered = len(filtered)
+        page_items = filtered[offset : offset + limit]
+        return {
+            "items": page_items,
+            "total": total_filtered,
+            "limit": limit,
+            "offset": offset,
+            "counts": counts,
+            "sites": sorted(site_set),
+            "departments": sorted(dept_set),
+            "roles": sorted(role_set, key=lambda x: x.lower()),
+        }
+
+    def cache_hr_preview(self, preview: Dict[str, Any]) -> str:
+        pid = uuid.uuid4().hex[:16]
+        if len(self.hr_previews) >= 8:
+            oldest = next(iter(self.hr_previews))
+            self.hr_previews.pop(oldest, None)
+        self.hr_previews[pid] = preview
+        return pid
 
     def sync_resident_clusters(self) -> Dict[int, List[Dict[str, Any]]]:
         return ensure_resident_clusters(self.traffic_db, self.resident_db, self.store)
@@ -412,9 +643,9 @@ class PeopleAppContext:
             out["linked_resident_name"] = r["name"]
             out["linked_resident_ext_id"] = str(r.get("ext_id") or "")
             try:
-                out["linked_resident_role"] = normalize_role_display(r.get("role"), default="Staff")
+                out["linked_resident_role"] = normalize_role_display(r.get("role"), default="")
             except ValueError:
-                out["linked_resident_role"] = str(r.get("role") or "Staff")
+                out["linked_resident_role"] = str(r.get("role") or "")
             hf_lbl = str(r.get("home_floor_label") or "")
             sf_lbl = str(r.get("secondary_floor_label") or "")
             out["linked_resident_home_floor_label"] = "" if hf_lbl == "-" else hf_lbl
@@ -705,9 +936,9 @@ def make_handler(ctx: PeopleAppContext):
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self._send_bytes(status, raw, "application/json; charset=utf-8")
 
-        def _read_json(self) -> Dict[str, Any]:
+        def _read_json(self, max_bytes: int = 2 * 1024 * 1024) -> Dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0") or "0")
-            if length > 2 * 1024 * 1024:
+            if length > max_bytes:
                 raise ValueError("payload_too_large")
             raw = self.rfile.read(length) if length > 0 else b"{}"
             data = json.loads(raw.decode("utf-8") or "{}")
@@ -1050,6 +1281,61 @@ def make_handler(ctx: PeopleAppContext):
                     )
                     return
 
+                if path == "/api/hr/template":
+                    fmt = qs.get("format", ["xlsx"])[0].lower()
+                    if fmt == "csv":
+                        body = build_hr_template_csv()
+                        self._send_bytes(
+                            HTTPStatus.OK,
+                            body,
+                            "text/csv; charset=utf-8",
+                            {
+                                "Content-Disposition": (
+                                    'attachment; filename="hr_directory_template.csv"'
+                                )
+                            },
+                        )
+                    else:
+                        body = build_hr_template_xlsx()
+                        self._send_bytes(
+                            HTTPStatus.OK,
+                            body,
+                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            {
+                                "Content-Disposition": (
+                                    'attachment; filename="hr_directory_template.xlsx"'
+                                )
+                            },
+                        )
+                    return
+
+                if path == "/api/roles":
+                    with ctx.lock:
+                        roles = ctx.list_known_roles()
+                    self._send_json(HTTPStatus.OK, {"items": roles})
+                    return
+
+                if path == "/api/hr":
+                    q_hr = qs.get("q", [""])[0]
+                    site_hr = qs.get("site", [""])[0]
+                    dept_hr = qs.get("department", [""])[0]
+                    role_hr = qs.get("role", [""])[0]
+                    status_hr = qs.get("status", ["all"])[0]
+                    limit_hr = min(500, max(1, int(qs.get("limit", ["200"])[0])))
+                    offset_hr = max(0, int(qs.get("offset", ["0"])[0]))
+                    with ctx.lock:
+                        payload = ctx.list_hr_directory_enriched(
+                            q=q_hr,
+                            site=site_hr,
+                            department=dept_hr,
+                            role=role_hr,
+                            status=status_hr,
+                            limit=limit_hr,
+                            offset=offset_hr,
+                        )
+                    self._send_json(HTTPStatus.OK, payload)
+                    return
+
                 if path == "/api/benchmark/export":
                     fmt = qs.get("format", ["md"])[0].lower()
                     verified_only = qs.get("verified_only", ["0"])[0] in ("1", "true", "yes")
@@ -1083,13 +1369,201 @@ def make_handler(ctx: PeopleAppContext):
             if not self._require_auth():
                 return
             path = urlparse(self.path).path
+            max_body = (
+                16 * 1024 * 1024
+                if path in ("/api/hr/import/preview", "/api/hr/import/commit")
+                else 2 * 1024 * 1024
+            )
             try:
-                body = self._read_json()
+                body = self._read_json(max_bytes=max_body)
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
 
             try:
+                if path == "/api/hr/import/preview":
+                    filename = str(body.get("filename") or "hr_import.xlsx").strip()
+                    b64 = str(body.get("content_base64") or "").strip()
+                    if not b64:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "file_required"})
+                        return
+                    if "," in b64 and b64.startswith("data:"):
+                        b64 = b64.split(",", 1)[1]
+                    try:
+                        raw_bytes = base64.b64decode(b64)
+                    except Exception:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_base64"})
+                        return
+                    if not raw_bytes:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "empty_file"})
+                        return
+                    with ctx.lock:
+                        res_map = ctx._resident_lookup()
+                        res_by_ext = {
+                            str(r.get("ext_id") or "").strip(): r
+                            for r in res_map.values()
+                            if r.get("ext_id")
+                        }
+                        saved_df = ctx.store.get_hr_dept_floors()
+                        hr_map = ctx.store.get_hr_directory_map()
+                    try:
+                        preview = parse_hr_spreadsheet(
+                            raw_bytes,
+                            filename,
+                            existing_residents_by_ext=res_by_ext,
+                            saved_dept_floors=saved_df,
+                            existing_hr_by_code=hr_map,
+                        )
+                    except ValueError as ve:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(ve)})
+                        return
+                    with ctx.lock:
+                        preview_id = ctx.cache_hr_preview(preview)
+                    resp = dict(preview)
+                    resp["preview_id"] = preview_id
+                    self._send_json(HTTPStatus.OK, resp)
+                    return
+
+                if path == "/api/hr/import/commit":
+                    preview_id = str(body.get("preview_id") or "").strip()
+                    selected_sheets = body.get("selected_sheets")
+                    selected_sites = body.get("selected_sites")
+                    selected_pairs = body.get("selected_sheet_sites")
+                    dept_floors_in = body.get("dept_floors") or []
+                    role_overrides = body.get("role_overrides") or {}
+                    mark_missing = bool(body.get("mark_missing_inactive", False))
+
+                    dept_floor_map: Dict[Tuple[str, str], Tuple[str, str]] = {}
+                    dept_floors_to_save: List[Dict[str, str]] = []
+                    for df_item in dept_floors_in:
+                        if not isinstance(df_item, dict):
+                            continue
+                        st = str(df_item.get("site") or "").strip()
+                        dp = str(df_item.get("department") or "").strip()
+                        pf = normalize_floor_value(df_item.get("priority_floor", ""))
+                        sf = normalize_floor_value(df_item.get("secondary_floor", ""))
+                        if sf and pf and sf.lower() == pf.lower():
+                            sf = ""
+                        dept_floor_map[(st, dp)] = (pf, sf)
+                        if pf or sf:
+                            dept_floors_to_save.append(
+                                {
+                                    "site": st,
+                                    "department": dp,
+                                    "priority_floor": pf,
+                                    "secondary_floor": sf,
+                                }
+                            )
+
+                    raw_records: Optional[List[Dict[str, Any]]] = None
+                    if preview_id:
+                        with ctx.lock:
+                            cached = ctx.hr_previews.get(preview_id)
+                        if not cached:
+                            self._send_json(
+                                HTTPStatus.BAD_REQUEST, {"error": "preview_expired_or_invalid"}
+                            )
+                            return
+                        raw_records = list(cached.get("records") or [])
+                    elif isinstance(body.get("records"), list):
+                        raw_records = list(body["records"])
+                    else:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST, {"error": "preview_id_or_records_required"}
+                        )
+                        return
+
+                    sheet_filter = (
+                        {str(s) for s in selected_sheets}
+                        if isinstance(selected_sheets, list)
+                        else None
+                    )
+                    site_filter = (
+                        {str(s) for s in selected_sites}
+                        if isinstance(selected_sites, list)
+                        else None
+                    )
+                    pair_filter = (
+                        {
+                            (str(pair[0]), str(pair[1]))
+                            for pair in selected_pairs
+                            if isinstance(pair, (list, tuple)) and len(pair) == 2
+                        }
+                        if isinstance(selected_pairs, list)
+                        else None
+                    )
+
+                    final_records: List[Dict[str, Any]] = []
+                    for rec in raw_records:
+                        if not isinstance(rec, dict):
+                            continue
+                        if pair_filter is not None:
+                            if (str(rec.get("source_sheet") or ""), str(rec.get("site") or "")) not in pair_filter:
+                                continue
+                        else:
+                            if sheet_filter is not None and str(rec.get("source_sheet") or "") not in sheet_filter:
+                                continue
+                            if site_filter is not None and str(rec.get("site") or "") not in site_filter:
+                                continue
+                        code = normalize_resident_id_code(rec.get("resident_id_code", ""))
+                        name = str(rec.get("full_name") or "").strip()
+                        if not code or not name or not VALID_RESIDENT_ID_RE.fullmatch(code):
+                            continue
+                        site_v = str(rec.get("site") or "").strip()
+                        dept_v = str(rec.get("department") or "").strip()
+                        raw_role = role_overrides.get(code, rec.get("role", ""))
+                        try:
+                            role_v = normalize_role_display(raw_role, default="")
+                        except ValueError:
+                            role_v = ""
+
+                        pf = normalize_floor_value(rec.get("priority_floor", ""))
+                        sf = normalize_floor_value(rec.get("secondary_floor", ""))
+                        has_exp_floor = bool(rec.get("has_explicit_floor")) or bool(pf)
+                        if not pf and (site_v, dept_v) in dept_floor_map:
+                            df_pf, df_sf = dept_floor_map[(site_v, dept_v)]
+                            pf = df_pf
+                            if not sf and df_sf and df_sf.lower() != pf.lower():
+                                sf = df_sf
+                        elif not sf and (site_v, dept_v) in dept_floor_map:
+                            _, df_sf = dept_floor_map[(site_v, dept_v)]
+                            if df_sf and df_sf.lower() != pf.lower():
+                                sf = df_sf
+
+                        final_records.append(
+                            {
+                                "resident_id_code": code,
+                                "full_name": name,
+                                "site": site_v,
+                                "department": dept_v,
+                                "raw_title": str(rec.get("raw_title") or "").strip(),
+                                "role": role_v,
+                                "priority_floor": pf,
+                                "secondary_floor": sf,
+                                "source_sheet": str(rec.get("source_sheet") or "").strip(),
+                                "has_explicit_floor": has_exp_floor,
+                            }
+                        )
+
+                    if not final_records:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST, {"error": "no_selected_records_to_import"}
+                        )
+                        return
+
+                    with ctx.lock:
+                        if dept_floors_to_save:
+                            ctx.store.save_hr_dept_floors(dept_floors_to_save)
+                        stats = ctx.store.upsert_hr_directory(
+                            final_records,
+                            mark_missing_inactive=mark_missing,
+                            batch_id=preview_id or "",
+                        )
+                        if preview_id:
+                            ctx.hr_previews.pop(preview_id, None)
+                    self._send_json(HTTPStatus.OK, {"ok": True, **stats})
+                    return
+
                 if path == "/api/sync-new-visitors":
                     with ctx.lock:
                         result = ingest_new_visitors(
@@ -2575,6 +3049,98 @@ def make_handler(ctx: PeopleAppContext):
                     )
                     return
 
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+        def do_PUT(self) -> None:
+            if not self._require_auth():
+                return
+            path = urlparse(self.path).path
+            try:
+                body = self._read_json()
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            try:
+                m_hr = re.fullmatch(r"/api/hr/([^/]+)", path)
+                if m_hr:
+                    code = unquote(m_hr.group(1)).strip()
+                    role_val: Optional[str] = None
+                    if "role" in body:
+                        try:
+                            role_val = normalize_role_display(body.get("role"), default="")
+                        except ValueError as ve:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(ve)})
+                            return
+                    pf_val: Optional[str] = None
+                    sf_val: Optional[str] = None
+                    if "priority_floor" in body:
+                        raw_pf = str(body.get("priority_floor") or "").strip()
+                        pf_val = normalize_floor_value(raw_pf) if raw_pf else ""
+                        if raw_pf and not pf_val:
+                            self._send_json(
+                                HTTPStatus.BAD_REQUEST, {"error": "invalid_priority_floor"}
+                            )
+                            return
+                    if "secondary_floor" in body:
+                        raw_sf = str(body.get("secondary_floor") or "").strip()
+                        sf_val = normalize_floor_value(raw_sf) if raw_sf else ""
+                        if raw_sf and not sf_val:
+                            self._send_json(
+                                HTTPStatus.BAD_REQUEST, {"error": "invalid_secondary_floor"}
+                            )
+                            return
+                    with ctx.lock:
+                        cur_map = ctx.store.get_hr_directory_map()
+                        existing = cur_map.get(code)
+                        if not existing:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"error": "hr_entry_not_found"})
+                            return
+                        eff_pf = pf_val if pf_val is not None else str(existing.get("priority_floor") or "")
+                        eff_sf = sf_val if sf_val is not None else str(existing.get("secondary_floor") or "")
+                        if eff_pf and eff_sf and eff_pf.lower() == eff_sf.lower():
+                            self._send_json(
+                                HTTPStatus.BAD_REQUEST,
+                                {"error": "secondary_floor_same_as_priority"},
+                            )
+                            return
+                        if "full_name" in body and not str(body.get("full_name") or "").strip():
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "name_required"})
+                            return
+                        updated = ctx.store.update_hr_entry(
+                            code,
+                            full_name=body.get("full_name") if "full_name" in body else None,
+                            site=body.get("site") if "site" in body else None,
+                            department=body.get("department") if "department" in body else None,
+                            role=role_val,
+                            priority_floor=pf_val,
+                            secondary_floor=sf_val,
+                            active=bool(body["active"]) if "active" in body else None,
+                        )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "item": updated})
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+        def do_DELETE(self) -> None:
+            if not self._require_auth():
+                return
+            path = urlparse(self.path).path
+            try:
+                m_hr = re.fullmatch(r"/api/hr/([^/]+)", path)
+                if m_hr:
+                    code = unquote(m_hr.group(1)).strip()
+                    with ctx.lock:
+                        deleted = ctx.store.delete_hr_entry(code)
+                    if not deleted:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "hr_entry_not_found"})
+                        return
+                    self._send_json(HTTPStatus.OK, {"ok": True, "deleted": True})
+                    return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
             except Exception as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})

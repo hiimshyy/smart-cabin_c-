@@ -25,6 +25,21 @@
     imgVer: 0,
     crop: null,
     lastBenchMarkdown: "",
+    hrItems: [],
+    hrTotal: 0,
+    hrPage: 0,
+    hrLimit: 100,
+    hrCounts: {},
+    hrSites: [],
+    hrDepts: [],
+    hrRoles: [],
+    knownRoles: [],
+    hrCacheAll: [],
+    hrHighlightIdx: -1,
+    hrPreview: null,
+    hrPreviewSelectedSiteKeys: new Set(),
+    hrPreviewDeptFloors: new Map(),
+    hrPreviewRoleOverrides: new Map(),
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -100,6 +115,8 @@
     }
     $("#badge-people").textContent = m.cluster_count ?? 0;
     $("#badge-residents").textContent = s.residents_count ?? 0;
+    const hrBadge = $("#badge-hr");
+    if (hrBadge) hrBadge.textContent = s.hr_directory_active ?? 0;
     const trCnt = s.trashed_photos_count ?? 0;
     $("#badge-trash").textContent = trCnt > 0 ? `🗑 ${trCnt}` : "0";
     $("#summary-bar").innerHTML = `
@@ -307,7 +324,7 @@
     if (galIn) galIn.placeholder = `Tìm cụm đích trong ${totalAll} cụm (tên, #ID)...`;
   }
 
-  async function openDetail(clusterId) {
+  async function openDetail(clusterId, prefillHrEntry = null) {
     const [detail] = await Promise.all([
       api(`/api/clusters/${clusterId}`),
       loadAllClusterOptions(),
@@ -315,6 +332,17 @@
     state.currentCluster = detail;
     state.selectedSplitVisitors.clear();
     state.selectedTripKeys.clear();
+
+    const hrSearchIn = $("#hr-lookup-search");
+    if (hrSearchIn) hrSearchIn.value = "";
+    const hrClearBtn = $("#hr-lookup-clear");
+    if (hrClearBtn) hrClearBtn.classList.add("hidden");
+    const hrDd = $("#hr-lookup-dropdown");
+    if (hrDd) hrDd.classList.add("hidden");
+    state.hrHighlightIdx = -1;
+    if (!state.hrCacheAll.length) {
+      loadHrCache().catch(() => {});
+    }
 
     const title = detail.display_name || detail.linked_resident_name || `Người #${detail.cluster_id}`;
     $("#detail-title").textContent = `${title} (Cụm #${detail.cluster_id})`;
@@ -357,12 +385,18 @@
       `Hay đến: ${topOut || "-"} · Hay vào: ${topIn || "-"}`;
 
     renderDetailPhotos(detail.photos || []);
+    if (prefillHrEntry && !detail.linked_resident_id) {
+      applyHrEntryToModal(prefillHrEntry, true);
+    }
     updatePromoteBtn();
     updateSyncFaceCoreBtn();
     $("#modal-backdrop").classList.remove("hidden");
   }
 
-  const ROLE_DISPLAY_MAP = {
+  // Only prettifies legacy snake_case keys from older schema_version 3 DBs;
+  // dynamic building/company titles (e.g. 'Project Design Engineer', 'Delivery Driver')
+  // are preserved verbatim.
+  const LEGACY_SNAKE_ROLE_LABELS = {
     chairman: "Chairman",
     vice_president: "Vice President",
     deputy_general_director: "Deputy General Director",
@@ -380,8 +414,31 @@
   };
 
   function toDisplayRole(raw) {
-    const key = String(raw || "").trim().toLowerCase().replace(/\s+/g, "_");
-    return ROLE_DISPLAY_MAP[key] || "Staff";
+    const clean = String(raw || "").replace(/\s+/g, " ").trim();
+    if (!clean) return "";
+    return LEGACY_SNAKE_ROLE_LABELS[clean] || clean;
+  }
+
+  function renderRoleDatalist(extraRoles = []) {
+    const dl = $("#role-datalist");
+    if (!dl) return;
+    const seen = new Map();
+    for (const r of [...(state.knownRoles || []), ...(extraRoles || [])]) {
+      const clean = toDisplayRole(r);
+      if (clean && !seen.has(clean.toLowerCase())) {
+        seen.set(clean.toLowerCase(), clean);
+      }
+    }
+    const sorted = Array.from(seen.values()).sort((a, b) => a.localeCompare(b));
+    dl.innerHTML = sorted.map((r) => `<option value="${esc(r)}"></option>`).join("");
+  }
+
+  async function loadKnownRoles() {
+    try {
+      const data = await api("/api/roles");
+      state.knownRoles = data.items || [];
+      renderRoleDatalist();
+    } catch (_) {}
   }
 
   function setSelectFloor(el, floorLabel) {
@@ -407,7 +464,7 @@
     if (resObj) {
       $("#f-name").value = resObj.name || detail.display_name || "";
       $("#f-resident-code").value = resObj.ext_id || detail.resident_id_code || "";
-      $("#f-role").value = toDisplayRole(resObj.role || detail.role || "Staff");
+      $("#f-role").value = toDisplayRole(resObj.role || detail.role || "");
       setSelectFloor(
         $("#f-priority-floor"),
         resObj.home_floor_label && resObj.home_floor_label !== "-"
@@ -423,7 +480,7 @@
     } else if (overrideResidentId === undefined) {
       $("#f-name").value = detail.display_name || "";
       $("#f-resident-code").value = detail.resident_id_code || "";
-      $("#f-role").value = toDisplayRole(detail.role || "Staff");
+      $("#f-role").value = toDisplayRole(detail.role || "");
       setSelectFloor($("#f-priority-floor"), detail.priority_floor || "");
       setSelectFloor($("#f-secondary-floor"), detail.secondary_floor || "");
     }
@@ -474,8 +531,27 @@
     if (msg === "image_required_for_new_resident") {
       return "Cần ít nhất 1 ảnh còn trên đĩa (hoặc chọn ảnh) để đăng ký cư dân mới";
     }
+    if (msg === "invalid_role") return "Chức danh không hợp lệ (tối đa 100 ký tự, không chứa ký tự điều khiển)";
+    if (String(msg || "").startsWith("invalid_role:")) {
+      return "face_core / add_person trên máy đang chạy bản cũ (chỉ hỗ trợ 14 role cố định) — cần build lại add_person và đồng bộ enroll_bridge.js";
+    }
     if (String(msg || "").startsWith("face_core_unreachable:")) {
       return "Không kết nối được dịch vụ trang đăng ký chính (face_core :3010)";
+    }
+    if (msg === "invalid_xlsx_file" || msg === "invalid_xlsx_structure") {
+      return "File .xlsx không hợp lệ hoặc bị hỏng";
+    }
+    if (msg === "empty_spreadsheet" || msg === "no_hr_rows_found") {
+      return "Không tìm thấy dòng nhân sự hợp lệ (cần ít nhất cột MSNV và Họ tên)";
+    }
+    if (msg === "preview_expired_or_invalid") {
+      return "Phiên xem trước đã hết hạn — vui lòng chọn lại file";
+    }
+    if (msg === "no_selected_records_to_import") {
+      return "Chưa chọn khu vực/dòng nhân sự nào để nhập";
+    }
+    if (msg === "payload_too_large") {
+      return "File tải lên quá lớn (tối đa 16 MB)";
     }
     return msg;
   }
@@ -1577,6 +1653,7 @@
       if (state.tab === "photos") loadPhotos();
       if (state.tab === "review") loadSuggestions();
       if (state.tab === "residents") loadResidentsDetail();
+      if (state.tab === "hr") loadHrDirectory();
       if (state.tab === "benchmark") loadBenchmark();
     };
   });
@@ -1706,7 +1783,7 @@
       });
       toast("Đã lưu thông tin vào DB POC");
       $("#modal-backdrop").classList.add("hidden");
-      await Promise.all([loadSummary(), loadClusters()]);
+      await Promise.all([loadSummary(), loadClusters(), loadKnownRoles()]);
     } catch (err) {
       toast(`Lỗi: ${friendlyApiError(err.message)}`);
     }
@@ -1763,7 +1840,8 @@
       const cabNote = res.cabin_restored > 0 ? ` · giữ nguyên ${res.cabin_restored} mẫu cabin` : "";
       const errNote = res.enroll?.error ? ` (lỗi enroll: ${res.enroll.error})` : "";
       toast(`${verb} trên trang chính (${embN} vector id_photo${cabNote})${errNote}`);
-      await Promise.all([loadResidents(), loadSummary(), loadClusters()]);
+      await Promise.all([loadResidents(), loadSummary(), loadClusters(), loadHrCache(), loadKnownRoles()]);
+      if (state.tab === "hr") await loadHrDirectory();
       if (res.cluster_id) {
         await openDetail(res.cluster_id);
       }
@@ -2486,10 +2564,946 @@
     }
   })();
 
+  // ---- HR Reference Directory & Modal Autocomplete ------------------------
+
+  const HR_FLOOR_OPTIONS = ["", "B", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
+  function floorOptionsHtml(selectedVal, emptyLabel = "—") {
+    const clean = selectedVal ? String(selectedVal).trim() : "";
+    const list =
+      clean && !HR_FLOOR_OPTIONS.includes(clean)
+        ? [...HR_FLOOR_OPTIONS, clean]
+        : HR_FLOOR_OPTIONS;
+    return list
+      .map(
+        (v) =>
+          `<option value="${esc(v)}" ${v === clean ? "selected" : ""}>${
+            v ? esc(v) : esc(emptyLabel)
+          }</option>`
+      )
+      .join("");
+  }
+
+  async function loadHrCache() {
+    try {
+      const data = await api("/api/hr?limit=500&offset=0");
+      state.hrCacheAll = data.items || [];
+      const badge = $("#badge-hr");
+      if (badge && data.counts) badge.textContent = data.counts.active ?? 0;
+    } catch (_) {}
+  }
+
+  function filterHrLookup(queryText) {
+    const raw = normSearch(queryText);
+    const items = state.hrCacheAll || [];
+    if (!raw) return items.slice(0, 60);
+    const out = [];
+    for (const it of items) {
+      const hay = normSearch(
+        `${it.resident_id_code || ""} ${it.full_name || ""} ${it.department || ""} ${it.site || ""} ${it.raw_title || ""} ${it.role || ""}`
+      );
+      if (hay.includes(raw)) out.push(it);
+      if (out.length >= 60) break;
+    }
+    return out;
+  }
+
+  function applyHrEntryToModal(hr, silent = false) {
+    if (!hr) return;
+    $("#f-name").value = hr.full_name || "";
+    $("#f-resident-code").value = hr.resident_id_code || "";
+    $("#f-role").value = toDisplayRole(hr.role || "");
+
+    let chosenPriority = hr.priority_floor || "";
+    let autoFromTrips = false;
+    if (!chosenPriority && state.currentCluster) {
+      const topOut = state.currentCluster.top_floor_out_label || "";
+      if (topOut && topOut !== "-") {
+        chosenPriority = topOut;
+        autoFromTrips = true;
+      }
+    }
+    if (chosenPriority) {
+      setSelectFloor($("#f-priority-floor"), chosenPriority);
+    } else {
+      setSelectFloor($("#f-priority-floor"), "");
+    }
+    const secFloor =
+      hr.secondary_floor &&
+      (!chosenPriority || hr.secondary_floor.toLowerCase() !== chosenPriority.toLowerCase())
+        ? hr.secondary_floor
+        : "";
+    setSelectFloor($("#f-secondary-floor"), secFloor);
+
+    const searchEl = $("#hr-lookup-search");
+    if (searchEl) {
+      searchEl.value = `${hr.resident_id_code} · ${hr.full_name}`;
+    }
+    const clrBtn = $("#hr-lookup-clear");
+    if (clrBtn) clrBtn.classList.remove("hidden");
+    const dd = $("#hr-lookup-dropdown");
+    if (dd) dd.classList.add("hidden");
+
+    if (hr.resident_id != null) {
+      const resSel = $("#f-resident");
+      if (resSel && Array.from(resSel.options).some((o) => Number(o.value) === Number(hr.resident_id))) {
+        resSel.value = String(hr.resident_id);
+        updatePromoteBtn();
+        updateSyncFaceCoreBtn();
+      }
+      if (!silent) {
+        toast(`Đã điền từ HR (${hr.resident_id_code}) · đã tự chọn cư dân #${hr.resident_id}`);
+      }
+    } else {
+      const resSel = $("#f-resident");
+      if (resSel && state.currentCluster && !state.currentCluster.linked_resident_id && resSel.value) {
+        resSel.value = "";
+        updatePromoteBtn();
+        updateSyncFaceCoreBtn();
+      }
+      if (!silent) {
+        const tripNote = autoFromTrips ? ` · tự gợi ý tầng ${chosenPriority} từ lịch sử thang máy` : "";
+        toast(`Đã điền từ danh bạ HR (${hr.resident_id_code})${tripNote}`);
+      }
+    }
+  }
+
+  function renderHrLookupDropdown(queryText) {
+    const dd = $("#hr-lookup-dropdown");
+    if (!dd) return;
+    if (!state.hrCacheAll.length) {
+      dd.innerHTML = `<div class="move-picker-empty">Chưa có danh bạ HR — vào tab "Danh bạ HR" để nhập file .xlsx/.csv</div>`;
+      dd.classList.remove("hidden");
+      return;
+    }
+    const matches = filterHrLookup(queryText);
+    if (!matches.length) {
+      dd.innerHTML = `<div class="move-picker-empty">Không tìm thấy nhân sự phù hợp — bạn có thể nhập tay trực tiếp bên dưới</div>`;
+      dd.classList.remove("hidden");
+      return;
+    }
+    dd.innerHTML = matches
+      .map((it, idx) => {
+        const cls = idx === state.hrHighlightIdx ? "move-picker-item active" : "move-picker-item";
+        let stPill = `<span class="pill">Chưa ĐK</span>`;
+        if (it.status === "enrolled") {
+          stPill = `<span class="pill pill-ok">Cư dân #${it.resident_id}</span>`;
+        } else if (it.status === "has_cluster") {
+          stPill = `<span class="pill pill-blue">Cụm #${it.cluster_id}</span>`;
+        } else if (it.status === "inactive") {
+          stPill = `<span class="pill pill-danger">Nghỉ HR</span>`;
+        }
+        const floorTxt = it.priority_floor
+          ? `T${it.priority_floor}${it.secondary_floor ? "/" + it.secondary_floor : ""}`
+          : "Chưa gán tầng";
+        const sub = [it.department || it.site, it.role, floorTxt].filter(Boolean).join(" · ");
+        return `
+          <div class="${cls}" role="option" data-hr-pick="${esc(it.resident_id_code)}">
+            <div class="hr-picker-item-main">
+              <span class="mp-label"><strong class="hr-code">${esc(it.resident_id_code)}</strong> ${esc(it.full_name)}</span>
+              <span class="hr-picker-item-sub">${esc(sub)}</span>
+            </div>
+            ${stPill}
+          </div>
+        `;
+      })
+      .join("");
+    dd.classList.remove("hidden");
+
+    dd.querySelectorAll("[data-hr-pick]").forEach((el) => {
+      el.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        const code = el.dataset.hrPick;
+        const found = state.hrCacheAll.find((x) => x.resident_id_code === code);
+        if (found) applyHrEntryToModal(found);
+      });
+    });
+  }
+
+  const hrLookupInput = $("#hr-lookup-search");
+  if (hrLookupInput) {
+    hrLookupInput.addEventListener("focus", async () => {
+      if (!state.hrCacheAll.length) await loadHrCache();
+      state.hrHighlightIdx = -1;
+      renderHrLookupDropdown(hrLookupInput.value);
+    });
+    hrLookupInput.addEventListener("input", () => {
+      $("#hr-lookup-clear").classList.toggle("hidden", !hrLookupInput.value);
+      state.hrHighlightIdx = 0;
+      renderHrLookupDropdown(hrLookupInput.value);
+    });
+    hrLookupInput.addEventListener("keydown", (e) => {
+      const dd = $("#hr-lookup-dropdown");
+      if (dd.classList.contains("hidden")) return;
+      const matches = filterHrLookup(hrLookupInput.value);
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (matches.length) {
+          state.hrHighlightIdx = (state.hrHighlightIdx + 1) % matches.length;
+          renderHrLookupDropdown(hrLookupInput.value);
+          dd.querySelector(".move-picker-item.active")?.scrollIntoView({ block: "nearest" });
+        }
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (matches.length) {
+          state.hrHighlightIdx = (state.hrHighlightIdx - 1 + matches.length) % matches.length;
+          renderHrLookupDropdown(hrLookupInput.value);
+          dd.querySelector(".move-picker-item.active")?.scrollIntoView({ block: "nearest" });
+        }
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        const idx = state.hrHighlightIdx >= 0 ? state.hrHighlightIdx : 0;
+        if (matches[idx]) applyHrEntryToModal(matches[idx]);
+      } else if (e.key === "Escape") {
+        dd.classList.add("hidden");
+      }
+    });
+    hrLookupInput.addEventListener("blur", () => {
+      setTimeout(() => $("#hr-lookup-dropdown")?.classList.add("hidden"), 130);
+    });
+  }
+  const hrLookupClear = $("#hr-lookup-clear");
+  if (hrLookupClear) {
+    hrLookupClear.onclick = () => {
+      if (hrLookupInput) {
+        hrLookupInput.value = "";
+        hrLookupInput.focus();
+      }
+      hrLookupClear.classList.add("hidden");
+    };
+  }
+
+  async function loadHrDirectory() {
+    const q = ($("#hr-search")?.value || "").trim();
+    const site = $("#hr-filter-site")?.value || "";
+    const dept = $("#hr-filter-dept")?.value || "";
+    const role = $("#hr-filter-role")?.value || "";
+    const status = $("#hr-filter-status")?.value || "all";
+    const offset = state.hrPage * state.hrLimit;
+    const params = new URLSearchParams({
+      q,
+      site,
+      department: dept,
+      role,
+      status,
+      limit: String(state.hrLimit),
+      offset: String(offset),
+    });
+    const data = await api(`/api/hr?${params}`);
+    state.hrItems = data.items || [];
+    state.hrTotal = data.total || 0;
+    state.hrCounts = data.counts || {};
+    state.hrSites = data.sites || [];
+    state.hrDepts = data.departments || [];
+    state.hrRoles = data.roles || [];
+    renderRoleDatalist(state.hrRoles);
+    const badge = $("#badge-hr");
+    if (badge) badge.textContent = state.hrCounts.active ?? 0;
+
+    // Populate site, dept & role filters preserving current values.
+    const siteSel = $("#hr-filter-site");
+    if (siteSel) {
+      siteSel.innerHTML =
+        `<option value="">Tất cả khu vực (${state.hrSites.length})</option>` +
+        state.hrSites
+          .map((s) => `<option value="${esc(s)}" ${s === site ? "selected" : ""}>${esc(s)}</option>`)
+          .join("");
+    }
+    const deptSel = $("#hr-filter-dept");
+    if (deptSel) {
+      deptSel.innerHTML =
+        `<option value="">Tất cả phòng ban (${state.hrDepts.length})</option>` +
+        state.hrDepts
+          .map((d) => `<option value="${esc(d)}" ${d === dept ? "selected" : ""}>${esc(d)}</option>`)
+          .join("");
+    }
+    const roleSel = $("#hr-filter-role");
+    if (roleSel) {
+      roleSel.innerHTML =
+        `<option value="">Tất cả chức danh (${state.hrRoles.length})</option>` +
+        state.hrRoles
+          .map((r) => `<option value="${esc(r)}" ${r === role ? "selected" : ""}>${esc(r)}</option>`)
+          .join("");
+    }
+
+    renderHrStatsBar(status);
+    renderHrTable();
+  }
+
+  function renderHrStatsBar(activeStatus) {
+    const bar = $("#hr-stats-bar");
+    if (!bar) return;
+    const c = state.hrCounts || {};
+    const activeN = c.active || 0;
+    const enrolledN = c.enrolled || 0;
+    const pct = activeN > 0 ? ((100 * enrolledN) / activeN).toFixed(1) : "0.0";
+    const inactStill = c.inactive_still_enrolled || 0;
+
+    const cards = [
+      {
+        key: "active",
+        label: "Nhân sự đang làm (HR)",
+        val: activeN,
+        cls: "",
+        sub: `Tổng bản ghi: ${c.total || 0}`,
+      },
+      {
+        key: "enrolled",
+        label: "Đã đăng ký khuôn mặt",
+        val: enrolledN,
+        cls: "ok",
+        sub: `Độ phủ: ${pct}% nhân sự active`,
+      },
+      {
+        key: "has_cluster",
+        label: "Có cụm chưa đăng ký",
+        val: c.has_cluster || 0,
+        cls: "blue",
+        sub: "Mở cụm để đồng bộ 1 click",
+      },
+      {
+        key: "missing_face",
+        label: "Chưa có khuôn mặt",
+        val: c.missing_face || 0,
+        cls: "warn",
+        sub: "Chưa thấy mặt hoặc chưa đặt tên",
+      },
+      {
+        key: "inactive",
+        label: "Không còn trong file HR",
+        val: c.inactive || 0,
+        cls: inactStill > 0 ? "danger" : "",
+        sub:
+          inactStill > 0
+            ? `⚠ ${inactStill} người vẫn active ở residents.db`
+            : "Đã đối chiếu sạch",
+      },
+    ];
+
+    bar.innerHTML = cards
+      .map(
+        (card) => `
+        <button type="button" class="hr-stat-card ${activeStatus === card.key ? "active" : ""}" data-hr-stat="${card.key}">
+          <div class="hr-stat-label">${esc(card.label)}</div>
+          <div class="hr-stat-val ${card.cls}">${card.val}</div>
+          <div class="hr-stat-sub">${esc(card.sub)}</div>
+        </button>
+      `
+      )
+      .join("");
+
+    bar.querySelectorAll("[data-hr-stat]").forEach((btn) => {
+      btn.onclick = () => {
+        const nextSt = $("#hr-filter-status").value === btn.dataset.hrStat ? "all" : btn.dataset.hrStat;
+        $("#hr-filter-status").value = nextSt;
+        state.hrPage = 0;
+        loadHrDirectory();
+      };
+    });
+  }
+
+  function renderHrTable() {
+    const wrap = $("#hr-table-wrap");
+    const countEl = $("#hr-count");
+    if (countEl) {
+      countEl.textContent = `Hiển thị ${state.hrItems.length} / ${state.hrTotal} nhân sự`;
+    }
+    if (!state.hrItems.length) {
+      wrap.innerHTML = `<div style="padding:18px" class="muted">${
+        (state.hrCounts.total || 0) === 0
+          ? 'Chưa có danh bạ nhân sự. Nhấn <strong>"⬆ Nhập file HR (.xlsx / .csv)"</strong> ở góc trên để tải danh sách nhân sự lên làm tham chiếu.'
+          : "Không có nhân sự nào khớp bộ lọc hiện tại."
+      }</div>`;
+      $("#hr-pagination").innerHTML = "";
+      return;
+    }
+
+    const rowsHtml = state.hrItems
+      .map((it) => {
+        const code = it.resident_id_code;
+        let statusHtml = "";
+        if (it.status === "enrolled") {
+          statusHtml = `<span class="pill pill-ok">Đã đăng ký #${it.resident_id}</span><div class="muted" style="font-size:11px;margin-top:2px">Tầng DB: ${esc(it.resident_floors || "-")}</div>`;
+        } else if (it.status === "has_cluster") {
+          statusHtml = `<span class="pill pill-blue">Có cụm #${it.cluster_id}</span><div class="muted" style="font-size:11px;margin-top:2px">${it.cluster_trip_count || 0} lượt · chưa đồng bộ</div>`;
+        } else if (it.status === "inactive") {
+          const warnRes = it.still_in_residents
+            ? `<div style="margin-top:3px"><span class="pill pill-warn">⚠ Vẫn còn ở residents.db (#${it.resident_id})</span></div>`
+            : "";
+          statusHtml = `<span class="pill pill-danger">Không còn trong HR</span>${warnRes}`;
+        } else {
+          statusHtml = `<span class="pill">Chưa có khuôn mặt</span>`;
+        }
+
+        const openClusterBtn =
+          it.cluster_id != null
+            ? `<button type="button" class="btn btn-primary btn-xs" data-hr-open-cid="${it.cluster_id}" data-hr-code="${esc(code)}">Mở cụm #${it.cluster_id}</button>`
+            : "";
+        const reactivateBtn =
+          Number(it.active) === 0
+            ? `<button type="button" class="btn btn-ok btn-xs" data-hr-reactivate="${esc(code)}">Kích hoạt lại</button>`
+            : "";
+
+        return `
+          <tr class="${Number(it.active) === 0 ? "hr-row-inactive" : ""}" data-hr-row="${esc(code)}">
+            <td class="hr-code">${esc(code)}</td>
+            <td>
+              <strong>${esc(it.full_name)}</strong>
+              ${it.raw_title ? `<div class="muted" style="font-size:11.5px">${esc(it.raw_title)}</div>` : ""}
+            </td>
+            <td>
+              <div>${esc(it.department || "-")}</div>
+              ${it.site ? `<div class="muted" style="font-size:11px">${esc(it.site)}</div>` : ""}
+            </td>
+            <td>
+              <input
+                type="text"
+                class="hr-inline-input"
+                list="role-datalist"
+                maxlength="100"
+                value="${esc(it.role || "")}"
+                placeholder="Chưa có..."
+                data-hr-edit-role="${esc(code)}"
+              />
+            </td>
+            <td>
+              <div class="hr-floor-pair">
+                <select class="hr-inline-select" title="Priority floor" data-hr-edit-pf="${esc(code)}">
+                  ${floorOptionsHtml(it.priority_floor, "Ưu tiên")}
+                </select>
+                <span class="muted">/</span>
+                <select class="hr-inline-select" title="Secondary floor" data-hr-edit-sf="${esc(code)}">
+                  ${floorOptionsHtml(it.secondary_floor, "Phụ")}
+                </select>
+              </div>
+            </td>
+            <td>${statusHtml}</td>
+            <td>
+              <div class="hr-actions-cell">
+                ${openClusterBtn}
+                ${reactivateBtn}
+                <button type="button" class="btn btn-danger btn-xs" data-hr-del="${esc(code)}" title="Xóa khỏi danh bạ HR (không xóa residents.db)">Xóa</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    wrap.innerHTML = `
+      <table class="hr-table">
+        <thead>
+          <tr>
+            <th>MSNV</th>
+            <th>Họ tên</th>
+            <th>Phòng ban / Khu vực</th>
+            <th>Chức danh (Role)</th>
+            <th>Tầng (Ưu tiên / Phụ)</th>
+            <th>Trạng thái</th>
+            <th>Thao tác</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    `;
+
+    // Inline save for role / priority_floor / secondary_floor
+    const saveInline = async (code) => {
+      const row = wrap.querySelector(`tr[data-hr-row="${CSS.escape(code)}"]`);
+      if (!row) return;
+      const role = (row.querySelector(`[data-hr-edit-role]`)?.value || "").trim();
+      const pf = row.querySelector(`[data-hr-edit-pf]`)?.value || "";
+      const sf = row.querySelector(`[data-hr-edit-sf]`)?.value || "";
+      if (pf && sf && pf.toLowerCase() === sf.toLowerCase()) {
+        toast("Tầng phụ phải khác tầng ưu tiên");
+        await loadHrDirectory();
+        return;
+      }
+      try {
+        await api(`/api/hr/${encodeURIComponent(code)}`, {
+          method: "PUT",
+          body: JSON.stringify({ role, priority_floor: pf, secondary_floor: sf }),
+        });
+        toast(`Đã cập nhật ${code}`);
+        loadHrCache();
+        loadKnownRoles();
+      } catch (err) {
+        toast(`Lỗi lưu: ${friendlyApiError(err.message)}`);
+        await loadHrDirectory();
+      }
+    };
+
+    wrap.querySelectorAll("[data-hr-edit-role], [data-hr-edit-pf], [data-hr-edit-sf]").forEach((sel) => {
+      sel.onchange = () => {
+        const code =
+          sel.dataset.hrEditRole || sel.dataset.hrEditPf || sel.dataset.hrEditSf;
+        if (code) saveInline(code);
+      };
+    });
+
+    wrap.querySelectorAll("[data-hr-open-cid]").forEach((btn) => {
+      btn.onclick = () => {
+        const cid = Number(btn.dataset.hrOpenCid);
+        const code = btn.dataset.hrCode;
+        const hrEntry = state.hrItems.find((x) => x.resident_id_code === code) || null;
+        openDetail(cid, hrEntry);
+      };
+    });
+
+    wrap.querySelectorAll("[data-hr-reactivate]").forEach((btn) => {
+      btn.onclick = async () => {
+        const code = btn.dataset.hrReactivate;
+        try {
+          await api(`/api/hr/${encodeURIComponent(code)}`, {
+            method: "PUT",
+            body: JSON.stringify({ active: true }),
+          });
+          toast(`Đã kích hoạt lại ${code}`);
+          await Promise.all([loadHrDirectory(), loadHrCache(), loadSummary()]);
+        } catch (err) {
+          toast(`Lỗi: ${friendlyApiError(err.message)}`);
+        }
+      };
+    });
+
+    wrap.querySelectorAll("[data-hr-del]").forEach((btn) => {
+      btn.onclick = async () => {
+        const code = btn.dataset.hrDel;
+        if (!window.confirm(`Xóa nhân sự ${code} khỏi danh bạ HR tham chiếu?\n(Không xóa cư dân khỏi residents.db.)`)) {
+          return;
+        }
+        try {
+          await api(`/api/hr/${encodeURIComponent(code)}`, { method: "DELETE" });
+          toast(`Đã xóa ${code} khỏi danh bạ HR`);
+          await Promise.all([loadHrDirectory(), loadHrCache(), loadSummary()]);
+        } catch (err) {
+          toast(`Lỗi xóa: ${friendlyApiError(err.message)}`);
+        }
+      };
+    });
+
+    const totalPages = Math.max(1, Math.ceil(state.hrTotal / state.hrLimit));
+    $("#hr-pagination").innerHTML =
+      totalPages <= 1
+        ? ""
+        : `
+        <button class="btn btn-ghost" id="hr-pg-prev" ${state.hrPage <= 0 ? "disabled" : ""}>← Trước</button>
+        <span class="muted">Trang ${state.hrPage + 1} / ${totalPages}</span>
+        <button class="btn btn-ghost" id="hr-pg-next" ${state.hrPage + 1 >= totalPages ? "disabled" : ""}>Sau →</button>
+      `;
+    if (totalPages > 1) {
+      $("#hr-pg-prev").onclick = () => { state.hrPage--; loadHrDirectory(); };
+      $("#hr-pg-next").onclick = () => { state.hrPage++; loadHrDirectory(); };
+    }
+  }
+
+  function hrSiteKey(sheet, site) {
+    return `${sheet}:::${site}`;
+  }
+
+  function getSelectedPreviewRecords() {
+    const pv = state.hrPreview;
+    if (!pv) return [];
+    return (pv.records || []).filter((r) =>
+      state.hrPreviewSelectedSiteKeys.has(hrSiteKey(r.source_sheet, r.site))
+    );
+  }
+
+  function renderHrPreviewPanel() {
+    const panel = $("#hr-preview-panel");
+    const pv = state.hrPreview;
+    if (!panel) return;
+    if (!pv) {
+      panel.classList.add("hidden");
+      panel.innerHTML = "";
+      return;
+    }
+
+    const selRecs = getSelectedPreviewRecords();
+    const selSiteNames = new Set(selRecs.map((r) => r.site));
+    const selSheets = new Set(selRecs.map((r) => r.source_sheet));
+    const selNew = selRecs.filter((r) => !r.exists_in_hr).length;
+    const selUpd = selRecs.filter((r) => r.exists_in_hr).length;
+    const selMatchRes = selRecs.filter((r) => r.exists_in_residents).length;
+    const allSitesSelected =
+      (pv.sites || []).length > 0 &&
+      state.hrPreviewSelectedSiteKeys.size === (pv.sites || []).length;
+
+    const skippedNote = (pv.skipped_sheets || []).length
+      ? `<span class="muted" style="font-size:12px">Bỏ qua sheet không phải danh sách nhân sự: <strong>${esc(
+          pv.skipped_sheets.map((s) => s.sheet).join(", ")
+        )}</strong></span>`
+      : "";
+
+    const siteChipsHtml = (pv.sites || [])
+      .map((s) => {
+        const key = hrSiteKey(s.sheet, s.site);
+        const checked = state.hrPreviewSelectedSiteKeys.has(key) ? "checked" : "";
+        return `
+          <label class="hr-chip-check">
+            <input type="checkbox" data-pv-site="${esc(key)}" ${checked} />
+            <span><strong>${esc(s.site)}</strong> <span class="muted">(${esc(s.sheet)} · ${s.count})</span></span>
+          </label>
+        `;
+      })
+      .join("");
+
+    const activeDepts = (pv.departments || []).filter((d) => selSiteNames.has(d.site));
+    const deptRowsHtml = activeDepts
+      .map((d) => {
+        const dk = `${d.site}:::${d.department}`;
+        const cur = state.hrPreviewDeptFloors.get(dk) || {
+          priority_floor: d.suggested_priority_floor || "",
+          secondary_floor: d.suggested_secondary_floor || "",
+        };
+        const srcBadge =
+          d.suggestion_source === "residents"
+            ? `<span class="pill pill-ok">gợi ý từ residents.db</span>`
+            : d.suggestion_source === "saved"
+            ? `<span class="pill pill-blue">đã nhớ</span>`
+            : d.suggestion_source === "file"
+            ? `<span class="pill">từ file</span>`
+            : "";
+        return `
+          <tr>
+            <td>${esc(d.site)}</td>
+            <td><strong>${esc(d.department || "(Không ghi phòng ban)")}</strong> ${srcBadge}</td>
+            <td>${d.count}</td>
+            <td>
+              <select class="hr-inline-select" data-pv-dept-pf="${esc(dk)}">
+                ${floorOptionsHtml(cur.priority_floor, "— Chưa gán —")}
+              </select>
+            </td>
+            <td>
+              <select class="hr-inline-select" data-pv-dept-sf="${esc(dk)}">
+                ${floorOptionsHtml(cur.secondary_floor, "—")}
+              </select>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    const warnReasonLabel = (code) => {
+      if (code === "missing_resident_id") return "Thiếu MSNV";
+      if (code === "missing_name") return "Thiếu họ tên";
+      if (code === "invalid_resident_id") return "MSNV sai định dạng";
+      if (code === "duplicate_resident_id") return "Trùng MSNV trong file";
+      return code;
+    };
+    const warningsHtml = (pv.warnings || []).length
+      ? `
+        <details class="hr-preview-section">
+          <summary style="cursor:pointer;color:#fcd34d;font-weight:600;font-size:12.5px">
+            ⚠ Cảnh báo bỏ qua ${pv.warnings.length} dòng không hợp lệ / thiếu MSNV
+          </summary>
+          <div class="hr-preview-scroll">
+            <table class="hr-table">
+              <thead><tr><th>Sheet</th><th>Dòng</th><th>Lý do</th><th>Chi tiết</th></tr></thead>
+              <tbody>
+                ${pv.warnings
+                  .map(
+                    (w) => `
+                  <tr>
+                    <td>${esc(w.sheet)}</td>
+                    <td>${w.row}</td>
+                    <td><span class="pill pill-warn">${esc(warnReasonLabel(w.code))}</span></td>
+                    <td>${esc(w.detail || "-")}</td>
+                  </tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      `
+      : "";
+
+    const sampleRows = selRecs.slice(0, 40);
+    const sampleHtml = sampleRows
+      .map((r) => {
+        const dk = `${r.site}:::${r.department}`;
+        const df = state.hrPreviewDeptFloors.get(dk) || {};
+        const effRole = state.hrPreviewRoleOverrides.has(r.resident_id_code)
+          ? state.hrPreviewRoleOverrides.get(r.resident_id_code)
+          : (r.role || "");
+        const effPf = r.priority_floor || df.priority_floor || "";
+        const effSf = r.secondary_floor || (df.secondary_floor && df.secondary_floor !== effPf ? df.secondary_floor : "");
+        return `
+          <tr>
+            <td class="hr-code">${esc(r.resident_id_code)}</td>
+            <td><strong>${esc(r.full_name)}</strong>${r.raw_title ? `<div class="muted" style="font-size:11px">${esc(r.raw_title)}</div>` : ""}</td>
+            <td>${esc(r.department || "-")}<div class="muted" style="font-size:11px">${esc(r.site)}</div></td>
+            <td>
+              <input
+                type="text"
+                class="hr-inline-input"
+                list="role-datalist"
+                maxlength="100"
+                value="${esc(effRole)}"
+                placeholder="Chưa có..."
+                data-pv-role="${esc(r.resident_id_code)}"
+              />
+            </td>
+            <td>${effPf ? `T${esc(effPf)}${effSf ? "/" + esc(effSf) : ""}` : `<span class="muted">-</span>`}</td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    panel.innerHTML = `
+      <div class="sync-preview-head">
+        <div>
+          <h3>Xem trước nhập danh bạ HR: ${esc(pv.filename)}</h3>
+          <div class="muted" style="font-size:12px;margin-top:3px">
+            Đang chọn <strong>${selRecs.length}</strong> / ${pv.summary.total_parsed} nhân sự
+            (thêm mới: <strong>+${selNew}</strong>, cập nhật: <strong>${selUpd}</strong>, khớp residents.db: <strong>${selMatchRes}</strong>)
+            · đã loại bỏ SĐT/Email/Năm sinh
+          </div>
+        </div>
+        <button type="button" id="btn-hr-preview-close" class="btn btn-ghost btn-xs">Đóng</button>
+      </div>
+
+      <div class="hr-preview-section" style="border-top:none;margin-top:0;padding-top:0">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <strong style="font-size:13px">1. Chọn Khu vực / Sheet muốn nhập</strong>
+          ${skippedNote}
+        </div>
+        <div class="hr-chip-grid">${siteChipsHtml}</div>
+      </div>
+
+      <details class="hr-preview-section" open>
+        <summary style="cursor:pointer;font-weight:600;font-size:13px">
+          2. Gán tầng mặc định theo phòng ban (${activeDepts.length} phòng ban — giữ nguyên tầng đã chỉnh tay khi re-import)
+        </summary>
+        <div class="hr-preview-scroll">
+          <table class="hr-table">
+            <thead>
+              <tr><th>Khu vực</th><th>Phòng ban</th><th>SL</th><th>Priority floor</th><th>Secondary floor</th></tr>
+            </thead>
+            <tbody>${deptRowsHtml || '<tr><td colspan="5" class="muted">Chưa chọn khu vực nào.</td></tr>'}</tbody>
+          </table>
+        </div>
+      </details>
+
+      ${warningsHtml}
+
+      <details class="hr-preview-section">
+        <summary style="cursor:pointer;font-weight:600;font-size:13px">
+          3. Xem trước nhân sự &amp; chỉnh nhanh Chức danh (hiển thị ${sampleRows.length} / ${selRecs.length} dòng · ${pv.summary.distinct_roles_count || 0} chức danh tiếng Anh trong file)
+        </summary>
+        <div class="hr-preview-scroll">
+          <table class="hr-table">
+            <thead>
+              <tr><th>MSNV</th><th>Họ tên</th><th>Phòng ban / Khu vực</th><th>Chức danh (Role)</th><th>Tầng dự kiến</th></tr>
+            </thead>
+            <tbody>${sampleHtml || '<tr><td colspan="5" class="muted">Không có dòng nào được chọn.</td></tr>'}</tbody>
+          </table>
+        </div>
+      </details>
+
+      <div class="hr-preview-footer">
+        <label class="checkbox-label" title="Bật khi nhập file tổng HR định kỳ để rà soát người đã nghỉ việc; tắt nếu chỉ nhập bổ sung 1 nhóm nhỏ">
+          <input type="checkbox" id="hr-mark-missing" ${allSitesSelected && (state.hrCounts.active || 0) > 0 ? "checked" : ""} />
+          <span>Đánh dấu "Không còn trong HR" cho nhân sự vắng mặt (không xóa khỏi residents.db)</span>
+        </label>
+        <div class="toolbar-spacer"></div>
+        <button type="button" id="btn-hr-preview-cancel" class="btn btn-ghost">Hủy</button>
+        <button type="button" id="btn-hr-commit" class="btn btn-ok" ${selRecs.length === 0 ? "disabled" : ""}>
+          Xác nhận nhập ${selRecs.length} nhân sự
+        </button>
+      </div>
+    `;
+    panel.classList.remove("hidden");
+
+    const closePreview = () => {
+      state.hrPreview = null;
+      renderHrPreviewPanel();
+    };
+    $("#btn-hr-preview-close").onclick = closePreview;
+    $("#btn-hr-preview-cancel").onclick = closePreview;
+
+    panel.querySelectorAll("[data-pv-site]").forEach((chk) => {
+      chk.onchange = () => {
+        const key = chk.dataset.pvSite;
+        if (chk.checked) state.hrPreviewSelectedSiteKeys.add(key);
+        else state.hrPreviewSelectedSiteKeys.delete(key);
+        renderHrPreviewPanel();
+      };
+    });
+
+    panel.querySelectorAll("[data-pv-dept-pf]").forEach((sel) => {
+      sel.onchange = () => {
+        const dk = sel.dataset.pvDeptPf;
+        const cur = state.hrPreviewDeptFloors.get(dk) || { priority_floor: "", secondary_floor: "" };
+        cur.priority_floor = sel.value;
+        if (cur.secondary_floor && cur.secondary_floor === cur.priority_floor) {
+          cur.secondary_floor = "";
+        }
+        state.hrPreviewDeptFloors.set(dk, cur);
+      };
+    });
+    panel.querySelectorAll("[data-pv-dept-sf]").forEach((sel) => {
+      sel.onchange = () => {
+        const dk = sel.dataset.pvDeptSf;
+        const cur = state.hrPreviewDeptFloors.get(dk) || { priority_floor: "", secondary_floor: "" };
+        if (sel.value && cur.priority_floor && sel.value === cur.priority_floor) {
+          toast("Tầng phụ phải khác tầng ưu tiên");
+          sel.value = cur.secondary_floor || "";
+          return;
+        }
+        cur.secondary_floor = sel.value;
+        state.hrPreviewDeptFloors.set(dk, cur);
+      };
+    });
+    panel.querySelectorAll("[data-pv-role]").forEach((sel) => {
+      sel.onchange = () => {
+        state.hrPreviewRoleOverrides.set(sel.dataset.pvRole, sel.value);
+      };
+    });
+
+    $("#btn-hr-commit").onclick = async () => {
+      const btn = $("#btn-hr-commit");
+      btn.disabled = true;
+      btn.textContent = "Đang nhập...";
+      try {
+        const deptFloorsPayload = [];
+        for (const [dk, val] of state.hrPreviewDeptFloors.entries()) {
+          const [site, department] = dk.split(":::");
+          if (val.priority_floor || val.secondary_floor) {
+            deptFloorsPayload.push({
+              site,
+              department,
+              priority_floor: val.priority_floor || "",
+              secondary_floor: val.secondary_floor || "",
+            });
+          }
+        }
+        const roleOverridesObj = {};
+        for (const [k, v] of state.hrPreviewRoleOverrides.entries()) {
+          roleOverridesObj[k] = v;
+        }
+        const selectedSheetSites = Array.from(state.hrPreviewSelectedSiteKeys).map((k) => {
+          const idx = k.indexOf(":::");
+          return [k.slice(0, idx), k.slice(idx + 3)];
+        });
+        const res = await api("/api/hr/import/commit", {
+          method: "POST",
+          body: JSON.stringify({
+            preview_id: pv.preview_id,
+            selected_sheet_sites: selectedSheetSites,
+            selected_sheets: Array.from(selSheets),
+            selected_sites: Array.from(selSiteNames),
+            dept_floors: deptFloorsPayload,
+            role_overrides: roleOverridesObj,
+            mark_missing_inactive: Boolean($("#hr-mark-missing")?.checked),
+          }),
+        });
+        const inactPart =
+          res.marked_inactive > 0 ? ` · ${res.marked_inactive} đánh dấu vắng mặt HR` : "";
+        toast(
+          `Đã nhập danh bạ HR: +${res.added} mới, ${res.updated} cập nhật${inactPart}`
+        );
+        state.hrPreview = null;
+        renderHrPreviewPanel();
+        state.hrPage = 0;
+        await Promise.all([loadHrDirectory(), loadHrCache(), loadSummary(), loadKnownRoles()]);
+      } catch (err) {
+        toast(`Lỗi nhập danh bạ: ${friendlyApiError(err.message)}`);
+        btn.disabled = false;
+        btn.textContent = `Xác nhận nhập ${selRecs.length} nhân sự`;
+      }
+    };
+  }
+
+  const hrFileInput = $("#hr-file-input");
+  const btnHrUpload = $("#btn-hr-upload");
+  if (btnHrUpload && hrFileInput) {
+    btnHrUpload.onclick = () => {
+      hrFileInput.value = "";
+      hrFileInput.click();
+    };
+    hrFileInput.onchange = () => {
+      const file = hrFileInput.files && hrFileInput.files[0];
+      if (!file) return;
+      btnHrUpload.disabled = true;
+      btnHrUpload.textContent = "Đang đọc file...";
+      const reader = new FileReader();
+      reader.onload = async () => {
+        try {
+          const dataUrl = String(reader.result || "");
+          const b64 = dataUrl.includes(",") ? dataUrl.split(",", 2)[1] : dataUrl;
+          const pv = await api("/api/hr/import/preview", {
+            method: "POST",
+            body: JSON.stringify({ filename: file.name, content_base64: b64 }),
+          });
+          state.hrPreview = pv;
+          state.hrPreviewSelectedSiteKeys = new Set(
+            (pv.sites || []).map((s) => hrSiteKey(s.sheet, s.site))
+          );
+          state.hrPreviewDeptFloors = new Map();
+          for (const d of pv.departments || []) {
+            state.hrPreviewDeptFloors.set(`${d.site}:::${d.department}`, {
+              priority_floor: d.suggested_priority_floor || "",
+              secondary_floor: d.suggested_secondary_floor || "",
+            });
+          }
+          state.hrPreviewRoleOverrides = new Map();
+          renderRoleDatalist(pv.roles || []);
+          renderHrPreviewPanel();
+          toast(`Đã đọc ${pv.summary.total_parsed} nhân sự từ ${file.name}`);
+        } catch (err) {
+          toast(`Lỗi đọc file: ${friendlyApiError(err.message)}`);
+        } finally {
+          btnHrUpload.disabled = false;
+          btnHrUpload.textContent = "⬆ Nhập file HR (.xlsx / .csv)";
+        }
+      };
+      reader.onerror = () => {
+        toast("Không đọc được file đã chọn");
+        btnHrUpload.disabled = false;
+        btnHrUpload.textContent = "⬆ Nhập file HR (.xlsx / .csv)";
+      };
+      reader.readAsDataURL(file);
+    };
+  }
+
+  const btnHrTplXlsx = $("#btn-hr-tpl-xlsx");
+  if (btnHrTplXlsx) {
+    btnHrTplXlsx.onclick = () => {
+      window.location.href = "/api/hr/template?format=xlsx";
+    };
+  }
+  const btnHrTplCsv = $("#btn-hr-tpl-csv");
+  if (btnHrTplCsv) {
+    btnHrTplCsv.onclick = () => {
+      window.location.href = "/api/hr/template?format=csv";
+    };
+  }
+  const btnHrReload = $("#btn-hr-reload");
+  if (btnHrReload) btnHrReload.onclick = () => Promise.all([loadHrDirectory(), loadHrCache()]);
+
+  let hrSearchTimer = null;
+  const hrSearchEl = $("#hr-search");
+  if (hrSearchEl) {
+    hrSearchEl.oninput = () => {
+      clearTimeout(hrSearchTimer);
+      hrSearchTimer = setTimeout(() => { state.hrPage = 0; loadHrDirectory(); }, 200);
+    };
+  }
+  const hrSiteEl = $("#hr-filter-site");
+  if (hrSiteEl) hrSiteEl.onchange = () => { state.hrPage = 0; loadHrDirectory(); };
+  const hrDeptEl = $("#hr-filter-dept");
+  if (hrDeptEl) hrDeptEl.onchange = () => { state.hrPage = 0; loadHrDirectory(); };
+  const hrRoleEl = $("#hr-filter-role");
+  if (hrRoleEl) hrRoleEl.onchange = () => { state.hrPage = 0; loadHrDirectory(); };
+  const hrStatusEl = $("#hr-filter-status");
+  if (hrStatusEl) hrStatusEl.onchange = () => { state.hrPage = 0; loadHrDirectory(); };
+
   // Boot
   (async () => {
     try {
-      await Promise.all([loadResidents(), loadSummary()]);
+      await Promise.all([loadResidents(), loadSummary(), loadHrCache(), loadKnownRoles()]);
       await Promise.all([loadClusters(), loadSuggestions()]);
     } catch (err) {
       toast(`Lỗi khởi tạo: ${err.message}`);

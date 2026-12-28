@@ -27,11 +27,11 @@ ResidentEnrollResult write_resident_enrollment(ResidentDB& db, const ResidentEnr
         return out;
     };
 
-    const std::string role        = req.role.empty() ? std::string("staff") : req.role;
-    int64_t           resident_id = req.ext_id.empty()
-                                        ? db.upsert_resident(req.name, req.home_floor, req.secondary_floor)
-                                        : db.upsert_resident_by_ext_id(req.ext_id, req.name, req.home_floor,
-                                                                       role, req.secondary_floor);
+    int64_t resident_id =
+        req.ext_id.empty()
+            ? db.upsert_resident(req.name, req.home_floor, req.secondary_floor)
+            : db.upsert_resident_by_ext_id(req.ext_id, req.name, req.home_floor, req.role,
+                                           req.secondary_floor);
     if (resident_id < 0) return fail("db_upsert_failed");
 
     if (req.replace && !db.delete_embeddings(resident_id)) {

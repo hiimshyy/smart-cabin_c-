@@ -90,8 +90,8 @@ int main(int argc, char** argv) {
     CHECK(query_ll(db_path, "SELECT COUNT(*) FROM residents;") == 0,
           "residents table empty initially");
     CHECK(query_ll(db_path, "SELECT COUNT(*) FROM cabins;") >= 1, "cabins has default row");
-    CHECK(query_ll(db_path, "SELECT MAX(version) FROM schema_version;") == 4,
-          "fresh schema is version 4");
+    CHECK(query_ll(db_path, "SELECT MAX(version) FROM schema_version;") == 5,
+          "fresh schema is version 5");
     CHECK(query_ll(db_path, "SELECT floors_min FROM cabins WHERE id=1;") == 0,
           "default cabin floors_min is 0 (Basement B)");
 
@@ -135,13 +135,24 @@ int main(int argc, char** argv) {
         CHECK(bob_sec == SECONDARY_FLOOR_UNSET, "Bob secondary_floor == -1 sentinel");
         CHECK(alice_floor == 12 && alice_sec == 1, "Alice home_floor=12, secondary_floor=1");
 
-        int64_t basement_id = db.upsert_resident_by_ext_id("EXT-B", "Charlie", 3, "manager", 0);
-        CHECK(basement_id > 0, "upsert_resident_by_ext_id inserts secondary_floor=0 (B)");
-        CHECK(db.load_active(residents, embs), "load_active after Charlie");
-        int charlie_sec = -999;
-        for (auto& r : residents)
-            if (r.ext_id == "EXT-B") charlie_sec = r.secondary_floor;
+        int64_t basement_id = db.upsert_resident_by_ext_id("EXT-B", "Charlie", 3, "Delivery Driver", 0);
+        CHECK(basement_id > 0, "upsert_resident_by_ext_id inserts dynamic role and secondary_floor=0 (B)");
+        int64_t empty_role_id = db.upsert_resident_by_ext_id("EXT-EMPTY", "Dana", 2, "", -1);
+        CHECK(empty_role_id > 0, "upsert_resident_by_ext_id allows empty dynamic role");
+        CHECK(db.load_active(residents, embs), "load_active after Charlie and Dana");
+        int         charlie_sec = -999;
+        std::string charlie_role;
+        std::string dana_role = "UNSET";
+        for (auto& r : residents) {
+            if (r.ext_id == "EXT-B") {
+                charlie_sec  = r.secondary_floor;
+                charlie_role = r.role;
+            }
+            if (r.ext_id == "EXT-EMPTY") dana_role = r.role;
+        }
         CHECK(charlie_sec == 0, "secondary_floor=0 (Basement B) round-trips");
+        CHECK(charlie_role == "Delivery Driver", "custom dynamic role round-trips verbatim");
+        CHECK(dana_role.empty(), "empty role round-trips as empty string");
 
         // Verify embedding vectors round-trip with correct dim.
         bool dim_ok = true;
@@ -186,7 +197,7 @@ int main(int argc, char** argv) {
     CHECK(query_ll(db_path, "SELECT floor_selected FROM match_events WHERE action='matched';") == 5,
           "matched event floor_selected == 5");
 
-    // ---- verify migration v3 -> v4 on an existing v3 DB ----
+        // ---- verify migration v3 -> v5 on an existing v3 DB with legacy role CHECK ----
     {
         const std::string v3_path = "/tmp/scabin_test_v3.db";
         std::remove(v3_path.c_str());
@@ -200,7 +211,8 @@ int main(int argc, char** argv) {
             "INSERT INTO schema_version(version) VALUES (1),(2),(3);"
             "CREATE TABLE residents (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, "
             "apartment TEXT, home_floor INTEGER NOT NULL, language TEXT NOT NULL DEFAULT 'vi', "
-            "greeting_name TEXT, role TEXT NOT NULL DEFAULT 'staff', active INTEGER NOT NULL "
+            "greeting_name TEXT, role TEXT NOT NULL DEFAULT 'staff' "
+            "CHECK (role IN ('chairman','staff','manager')), active INTEGER NOT NULL "
             "DEFAULT 1, consent_at TIMESTAMP, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "
             "updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, last_seen_at TIMESTAMP, match_count "
             "INTEGER DEFAULT 0, notes TEXT, ext_id TEXT);"
@@ -224,14 +236,17 @@ int main(int argc, char** argv) {
         sqlite3_close(raw);
 
         ResidentDB migrated;
-        CHECK(migrated.open(v3_path, schema, false), "migrate v3 DB to v4");
+        CHECK(migrated.open(v3_path, schema, false), "migrate v3 DB to v5");
         std::vector<Resident>     mr;
         std::vector<EmbeddingRow> me;
-        CHECK(migrated.load_active(mr, me) && mr.size() == 1 && mr[0].secondary_floor == -1,
-              "migrated resident gets secondary_floor == -1");
+        CHECK(migrated.load_active(mr, me) && mr.size() == 1 && mr[0].secondary_floor == -1 &&
+                  mr[0].role == "staff",
+              "migrated resident keeps role and gets secondary_floor == -1");
+        int64_t dyn_id = migrated.upsert_resident_by_ext_id("DYN-1", "Front Desk", 1, "Receptionist", 0);
+        CHECK(dyn_id > 0, "v5 migration drops role CHECK so custom roles insert cleanly");
         migrated.close();
-        CHECK(query_ll(v3_path, "SELECT MAX(version) FROM schema_version;") == 4,
-              "v3 DB upgraded to schema_version 4");
+        CHECK(query_ll(v3_path, "SELECT MAX(version) FROM schema_version;") == 5,
+              "v3 DB upgraded to schema_version 5");
         CHECK(query_ll(v3_path, "SELECT floors_min FROM cabins WHERE id=1;") == 0,
               "v3 cabin floors_min migrated from 1 to 0");
         std::remove(v3_path.c_str());

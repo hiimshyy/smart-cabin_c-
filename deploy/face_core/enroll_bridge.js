@@ -15,7 +15,7 @@
 //     extId:        newDoc.resident_id,                // mã NV (ext_id trong SQLite)
 //     name:         newDoc.name,
 //     homeFloor:    parseInt(newDoc.priority_floor, 10) || 0,
-//     role:         newDoc.role,                       // phải là 1 trong 14 role snake_case
+//     role:         newDoc.role,                       // chức danh động (schema_version 5)
 //   });
 //   // cập nhật trạng thái vào Mongo
 //   await col.updateOne({ _id: result.insertedId }, { $set: {
@@ -42,12 +42,17 @@ const SCHEMA    = process.env.FACE_SCHEMA     || path.join(FR_ROOT, 'db/schema.s
 const ENROLL_TIMEOUT_MS = parseInt(process.env.ENROLL_TIMEOUT_MS, 10) || 30000;
 const DELETE_TIMEOUT_MS = parseInt(process.env.DELETE_TIMEOUT_MS, 10) || 10000;
 
-// 14 role hợp lệ (khớp CHECK constraint SQLite schema_version 3).
-const VALID_ROLES = new Set([
-  'chairman','vice_president','deputy_general_director','head','director',
-  'manager','specialist','team_leader','sales','engineer','staff','intern',
-  'vip','guest_regular',
-]);
+// Chức danh động theo từng tòa nhà/công ty (khớp SQLite schema_version 5).
+const MAX_ROLE_LEN = 100;
+
+function sanitizeRole(role) {
+  const raw = String(role || '');
+  if (/[\x00-\x1f\x7f]/.test(raw)) return null;
+  const clean = raw.replace(/ +/g, ' ').trim();
+  if (!clean) return '';
+  if (clean.length > MAX_ROLE_LEN) return null;
+  return clean;
+}
 
 /**
  * Enroll một khuôn mặt vào SQLite qua add_person.
@@ -65,10 +70,10 @@ function enrollFace({ imagePath, extId, name, homeFloor, secondaryFloor, role })
     if (!imagePath) return resolve({ ok: false, error: 'no_image_path' });
     if (!extId)     return resolve({ ok: false, error: 'no_ext_id' });
 
-    // Chuẩn hoá role về snake_case lowercase; rỗng -> để add_person tự default 'staff'.
-    let roleArg = (role || '').trim().toLowerCase().replace(/\s+/g, '_');
-    if (roleArg && !VALID_ROLES.has(roleArg)) {
-      return resolve({ ok: false, error: `invalid_role:${roleArg}` });
+    // Giữ nguyên chức danh động (trim, gộp khoảng trắng); rỗng -> bỏ trống.
+    const roleArg = sanitizeRole(role);
+    if (roleArg === null) {
+      return resolve({ ok: false, error: 'invalid_role' });
     }
 
     // add_person nhận toàn flag (không positional). Dựng mảng flag:
@@ -148,4 +153,4 @@ function deleteResident({ extId }) {
   });
 }
 
-module.exports = { enrollFace, deleteResident, VALID_ROLES };
+module.exports = { enrollFace, deleteResident, sanitizeRole, MAX_ROLE_LEN };

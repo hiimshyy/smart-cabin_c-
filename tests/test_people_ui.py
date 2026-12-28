@@ -2466,6 +2466,323 @@ class TestPeopleHttpApi(unittest.TestCase):
         # residents.db was intentionally updated via mock face_core + cabin restore.
         self.resident_sha = _sha256(resident_db_path)
 
+    def test_hr_directory_import_preview_commit_reimport_and_crud(self) -> None:
+        import io
+        import zipfile
+
+        # 1. Download standard .xlsx and .csv templates and verify preview round-trip.
+        code, xlsx_tpl, hdrs = self._req("/api/hr/template?format=xlsx")
+        self.assertEqual(code, 200)
+        self.assertIn("spreadsheetml", hdrs.get("Content-Type", ""))
+        self.assertTrue(xlsx_tpl.startswith(b"PK\x03\x04"))
+
+        code, csv_tpl, hdrs = self._req("/api/hr/template?format=csv")
+        self.assertEqual(code, 200)
+        self.assertIn("text/csv", hdrs.get("Content-Type", ""))
+        self.assertIn(b"resident_id,name,site,department,role,priority_floor,secondary_floor", csv_tpl)
+
+        code, raw, _ = self._req(
+            "/api/hr/import/preview",
+            method="POST",
+            body={
+                "filename": "template.xlsx",
+                "content_base64": base64.b64encode(xlsx_tpl).decode("ascii"),
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["summary"]["total_parsed"], 2)
+
+        # Ensure resident #10 has ext_id='0001' so HR cross-matching tests enrolled coverage.
+        with sqlite3.connect(self.paths["resident_db"]) as conn:
+            conn.execute("UPDATE residents SET ext_id = '0001', home_floor = 5, secondary_floor = 1 WHERE id = 10;")
+        self.resident_sha = _sha256(self.paths["resident_db"])
+
+        # Name an unlinked cluster to match HR employee TEK011 by display_name.
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        self.assertEqual(code, 200)
+        unlinked_cid = json.loads(raw)["items"][0]["cluster_id"]
+        code, _, _ = self._req(
+            f"/api/clusters/{unlinked_cid}/label",
+            method="POST",
+            body={"display_name": "Nguyen Van B", "verified": False},
+        )
+        self.assertEqual(code, 200)
+
+        # 2. Build a synthetic multi-sheet HR Excel workbook mimicking real HR layouts
+        #    (site & dept banner rows, 122-style free titles, PII columns to drop, missing MSNV row,
+        #    and a non-HR sheet 'Nhom Mail' to skip).
+        ns_main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        ns_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+        def _row_xml(rnum: int, vals: list[str], style: int = 0) -> str:
+            cols = "ABCDEFGH"
+            s_attr = f' s="{style}"' if style else ""
+            cells = "".join(
+                f'<c r="{cols[i]}{rnum}" t="inlineStr"{s_attr}><is><t>{v}</t></is></c>'
+                for i, v in enumerate(vals)
+                if v != ""
+            )
+            return f'<row r="{rnum}">{cells}</row>'
+
+        sheet1_rows = [
+            _row_xml(1, ["STT", "MSNV", "Họ tên nhân viên", "Chức danh tiếng việt", "Chức danh tiếng anh", "Năm sinh", "ĐTDĐ", "Email"]),
+            _row_xml(2, ["TÒA NHÀ A"], style=1),  # solid orange accent -> site
+            _row_xml(3, ["BU DỰ ÁN"], style=2),   # light blue tint -> dept
+            _row_xml(4, ["1", "0001", "Resident Alpha", "Kỹ sư dự án", "Project Engineer", "1991", "0900000001", "alpha@example.com"]),
+            _row_xml(5, ["2", "TEK011", "Nguyen Van B", "Trưởng nhóm thiết kế", "Technical Design Team Leader", "1994", "0900000002", "b@example.com"]),
+            _row_xml(6, ["3", "0525", "Tran Thi C", "Trưởng Ban Kiểm soát", "Internal Control Manager", "1986", "0900000003", "c@example.com"]),
+            _row_xml(7, ["4", "0600", "Le Van D", "Nhân viên giao hàng", "Delivery Driver", "1995", "0900000004", "d@example.com"]),
+            _row_xml(8, ["5", "0700", "Pham Thi E", "Lễ tân", "Receptionist", "1984", "0900000005", "e@example.com"]),
+            _row_xml(9, ["6", "", "Missing Code Person", "Nhân viên", "Staff", "2000", "0900000006", "m@example.com"]),
+            _row_xml(10, ["VĂN PHÒNG 2"], style=1),
+            _row_xml(11, ["BP. KHO"], style=2),
+            _row_xml(12, ["7", "K001", "Warehouse Staff", "Nhân viên kho", "Warehouse Staff", "1998", "0900000007", "k@example.com"]),
+        ]
+        sheet2_rows = [_row_xml(1, ["NHÓM MAIL"]), _row_xml(2, ["all@example.com"])]
+
+        wb_buf = io.BytesIO()
+        with zipfile.ZipFile(wb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "[Content_Types].xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+                "</Types>",
+            )
+            zf.writestr(
+                "_rels/.rels",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+                "</Relationships>",
+            )
+            zf.writestr(
+                "xl/workbook.xml",
+                f'<?xml version="1.0" encoding="UTF-8"?>'
+                f'<workbook xmlns="{ns_main}" xmlns:r="{ns_rel}">'
+                '<sheets>'
+                '<sheet name="HCM" sheetId="1" r:id="rId1"/>'
+                '<sheet name="Nhóm Mail" sheetId="2" r:id="rId2"/>'
+                "</sheets></workbook>",
+            )
+            zf.writestr(
+                "xl/_rels/workbook.xml.rels",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+                '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>'
+                '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+                "</Relationships>",
+            )
+            zf.writestr(
+                "xl/styles.xml",
+                f'<?xml version="1.0" encoding="UTF-8"?>'
+                f'<styleSheet xmlns="{ns_main}">'
+                '<fills count="4">'
+                '<fill><patternFill patternType="none"/></fill>'
+                '<fill><patternFill patternType="gray125"/></fill>'
+                '<fill><patternFill patternType="solid"><fgColor theme="5"/></patternFill></fill>'
+                '<fill><patternFill patternType="solid"><fgColor theme="8" tint="0.4"/></patternFill></fill>'
+                "</fills>"
+                '<cellXfs count="3">'
+                '<xf fillId="0"/>'
+                '<xf fillId="2" applyFill="1"/>'
+                '<xf fillId="3" applyFill="1"/>'
+                "</cellXfs></styleSheet>",
+            )
+            zf.writestr(
+                "xl/worksheets/sheet1.xml",
+                f'<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="{ns_main}"><sheetData>{"".join(sheet1_rows)}</sheetData></worksheet>',
+            )
+            zf.writestr(
+                "xl/worksheets/sheet2.xml",
+                f'<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="{ns_main}"><sheetData>{"".join(sheet2_rows)}</sheetData></worksheet>',
+            )
+
+        # Preview the synthetic workbook.
+        code, raw, _ = self._req(
+            "/api/hr/import/preview",
+            method="POST",
+            body={
+                "filename": "hr_synthetic.xlsx",
+                "content_base64": base64.b64encode(wb_buf.getvalue()).decode("ascii"),
+            },
+        )
+        self.assertEqual(code, 200)
+        pv = json.loads(raw)
+        self.assertEqual([s["sheet"] for s in pv["skipped_sheets"]], ["Nhóm Mail"])
+        self.assertEqual(pv["summary"]["total_parsed"], 6)
+        self.assertEqual(pv["summary"]["warnings_count"], 1)
+        self.assertEqual(pv["warnings"][0]["code"], "missing_resident_id")
+        self.assertEqual(pv["summary"]["matched_residents_count"], 1)
+
+        # English titles are preserved verbatim as dynamic roles (no hardcoded 14-role collapse).
+        rec_by_code = {r["resident_id_code"]: r for r in pv["records"]}
+        self.assertEqual(rec_by_code["0001"]["role"], "Project Engineer")
+        self.assertEqual(rec_by_code["TEK011"]["role"], "Technical Design Team Leader")
+        self.assertEqual(rec_by_code["0525"]["role"], "Internal Control Manager")
+        self.assertEqual(rec_by_code["0600"]["role"], "Delivery Driver")
+        self.assertEqual(rec_by_code["0700"]["role"], "Receptionist")
+        self.assertEqual(rec_by_code["K001"]["site"], "VĂN PHÒNG 2")
+        self.assertEqual(rec_by_code["K001"]["department"], "BP. KHO")
+        self.assertEqual(rec_by_code["K001"]["role"], "Warehouse Staff")
+
+        # Department BU DỰ ÁN should auto-suggest floor 5/1 from resident #101.
+        bu_dept = next(d for d in pv["departments"] if d["department"] == "BU DỰ ÁN")
+        self.assertEqual(bu_dept["suggested_priority_floor"], "5")
+        self.assertEqual(bu_dept["suggested_secondary_floor"], "1")
+        self.assertEqual(bu_dept["suggestion_source"], "residents")
+
+        # 3. Commit ONLY site 'TÒA NHÀ A' (excluding 'VĂN PHÒNG 2') + dept floor + role override.
+        code, raw, _ = self._req(
+            "/api/hr/import/commit",
+            method="POST",
+            body={
+                "preview_id": pv["preview_id"],
+                "selected_sheet_sites": [["HCM", "TÒA NHÀ A"]],
+                "dept_floors": [
+                    {
+                        "site": "TÒA NHÀ A",
+                        "department": "BU DỰ ÁN",
+                        "priority_floor": "5",
+                        "secondary_floor": "1",
+                    }
+                ],
+                "role_overrides": {"0600": "Senior Delivery Driver"},
+                "mark_missing_inactive": False,
+            },
+        )
+        self.assertEqual(code, 200)
+        c_res = json.loads(raw)
+        self.assertEqual(c_res["added"], 5)
+        self.assertEqual(c_res["total_active"], 5)
+
+        # Verify enriched GET /api/hr statuses, site exclusion, role override, and zero PII stored.
+        code, raw, _ = self._req("/api/hr?limit=50")
+        self.assertEqual(code, 200)
+        hr_list = json.loads(raw)
+        by_code = {it["resident_id_code"]: it for it in hr_list["items"]}
+        self.assertNotIn("K001", by_code)
+        self.assertEqual(by_code["0001"]["status"], "enrolled")
+        self.assertEqual(by_code["0001"]["resident_id"], 10)
+        self.assertEqual(by_code["0001"]["priority_floor"], "5")
+        self.assertEqual(by_code["0001"]["secondary_floor"], "1")
+        self.assertEqual(by_code["TEK011"]["status"], "has_cluster")
+        self.assertEqual(by_code["TEK011"]["cluster_id"], unlinked_cid)
+        self.assertEqual(by_code["0600"]["role"], "Senior Delivery Driver")
+        self.assertEqual(by_code["0700"]["role"], "Receptionist")
+        self.assertEqual(by_code["0525"]["status"], "missing_face")
+        self.assertEqual(hr_list["counts"]["enrolled"], 1)
+        self.assertEqual(hr_list["counts"]["has_cluster"], 1)
+        self.assertEqual(hr_list["counts"]["missing_face"], 3)
+        for forbidden_key in ("phone", "email", "mobile", "dob", "birth_year"):
+            self.assertNotIn(forbidden_key, by_code["0001"])
+
+        # Dynamic role catalog (/api/roles) reflects roles imported from HR + residents, not a fixed 14-list.
+        code, raw, _ = self._req("/api/roles")
+        self.assertEqual(code, 200)
+        known_roles = json.loads(raw)["items"]
+        self.assertIn("Project Engineer", known_roles)
+        self.assertIn("Senior Delivery Driver", known_roles)
+        self.assertIn("Receptionist", known_roles)
+        self.assertNotIn("Warehouse Staff", known_roles)  # unchecked site not imported
+
+        # Role filter on /api/hr works cleanly.
+        code, raw, _ = self._req("/api/hr?role=Receptionist")
+        self.assertEqual(code, 200)
+        self.assertEqual([it["resident_id_code"] for it in json.loads(raw)["items"]], ["0700"])
+
+        # Accent-insensitive search works.
+        code, raw, _ = self._req("/api/hr?q=du%20an")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["total"], 5)
+
+        # 4. Inline edit via PUT /api/hr/0525 (including same-floor & invalid role validation).
+        code, raw, _ = self._req(
+            "/api/hr/0525",
+            method="PUT",
+            body={"priority_floor": "8", "secondary_floor": "8"},
+        )
+        self.assertEqual(code, 400)
+        self.assertEqual(json.loads(raw)["error"], "secondary_floor_same_as_priority")
+
+        code, raw, _ = self._req(
+            "/api/hr/0525",
+            method="PUT",
+            body={"role": "Bad\nControlRole"},
+        )
+        self.assertEqual(code, 400)
+        self.assertEqual(json.loads(raw)["error"], "invalid_role")
+
+        code, raw, _ = self._req(
+            "/api/hr/0525",
+            method="PUT",
+            body={"priority_floor": "8", "secondary_floor": "B", "role": "Chief Compliance Officer"},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["item"]["priority_floor"], "8")
+        self.assertEqual(json.loads(raw)["item"]["role"], "Chief Compliance Officer")
+
+        # 5. Re-import updated CSV (no floor column):
+        #    - 0525 keeps manually edited floor 8/B
+        #    - 0001 & 0700 missing -> marked inactive (0001 flagged still_in_residents=True)
+        #    - 0888 newly added
+        csv_v2 = (
+            "resident_id,name,site,department,role\n"
+            "0525,Tran Thi C,TÒA NHÀ A,BU DỰ ÁN,Manager\n"
+            "TEK011,Nguyen Van B,TÒA NHÀ A,BU DỰ ÁN,Team Leader\n"
+            "0600,Le Van D,TÒA NHÀ A,BU DỰ ÁN,Specialist\n"
+            "0888,New Hire F,TÒA NHÀ A,Engineering,Engineer\n"
+        ).encode("utf-8")
+        code, raw, _ = self._req(
+            "/api/hr/import/preview",
+            method="POST",
+            body={
+                "filename": "hr_v2.csv",
+                "content_base64": base64.b64encode(csv_v2).decode("ascii"),
+            },
+        )
+        self.assertEqual(code, 200)
+        pv2 = json.loads(raw)
+        self.assertEqual(pv2["summary"]["new_count"], 1)
+        self.assertEqual(pv2["summary"]["update_count"], 3)
+        self.assertEqual(pv2["summary"]["missing_active_count"], 2)
+
+        code, raw, _ = self._req(
+            "/api/hr/import/commit",
+            method="POST",
+            body={
+                "preview_id": pv2["preview_id"],
+                "mark_missing_inactive": True,
+            },
+        )
+        self.assertEqual(code, 200)
+        c2 = json.loads(raw)
+        self.assertEqual(c2["added"], 1)
+        self.assertEqual(c2["updated"], 3)
+        self.assertEqual(c2["marked_inactive"], 2)
+
+        code, raw, _ = self._req("/api/hr?limit=50")
+        self.assertEqual(code, 200)
+        hr2 = json.loads(raw)
+        by_code2 = {it["resident_id_code"]: it for it in hr2["items"]}
+        self.assertEqual(by_code2["0525"]["priority_floor"], "8")
+        self.assertEqual(by_code2["0525"]["secondary_floor"], "B")
+        self.assertEqual(by_code2["0001"]["status"], "inactive")
+        self.assertTrue(by_code2["0001"]["still_in_residents"])
+        self.assertEqual(hr2["counts"]["inactive_still_enrolled"], 1)
+        self.assertEqual(by_code2["0888"]["status"], "missing_face")
+
+        # 6. DELETE /api/hr/0888 removes only directory entry (residents.db SHA verified in tearDown).
+        code, raw, _ = self._req("/api/hr/0888", method="DELETE")
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(raw)["deleted"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

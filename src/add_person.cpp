@@ -86,9 +86,7 @@ static void print_usage(const char* prog) {
         "           [--ext-id STR   (external id / mã NV; when set, resident is keyed by ext_id)]\n"
         "           [--home-floor <B|0..62|-1>      (default -1 = no floor registered; B = 0)]\n"
         "           [--secondary-floor <B|0..62|-1> (default -1 = no floor registered; B = 0)]\n"
-        "           [--role R       (snake_case org role: chairman|vice_president|\n"
-        "                            deputy_general_director|head|director|manager|specialist|\n"
-        "                            team_leader|sales|engineer|staff|intern|vip|guest_regular)]\n"
+        "           [--role R       (dynamic job title / role, e.g. \"Project Engineer\"; max 100 bytes)]\n"
         "           [--json         (print one machine-readable JSON result line to stdout)]\n"
         "           [--schema PATH  (schema.sql for empty DB, default db/schema.sql)]\n"
         "\n"
@@ -113,17 +111,14 @@ static void print_json_result(bool ok, int64_t resident_id, const std::string& e
     fflush(stdout);
 }
 
-// The 14 accepted roles (schema_version 3 CHECK). Empty role is allowed
-// (falls back to the DB default 'staff').
+// Dynamic building/company job title (schema_version 5). Empty role is allowed.
+// Reject overly long strings or ASCII control characters.
 static bool role_is_valid(const std::string& r) {
-    static const char* kRoles[] = {"chairman",   "vice_president", "deputy_general_director",
-                                   "head",       "director",       "manager",
-                                   "specialist", "team_leader",    "sales",
-                                   "engineer",   "staff",          "intern",
-                                   "vip",        "guest_regular"};
-    for (const char* k : kRoles)
-        if (r == k) return true;
-    return false;
+    if (r.size() > 100) return false;
+    for (unsigned char c : r) {
+        if (c < 0x20 || c == 0x7F) return false;
+    }
+    return true;
 }
 
 // True if the filename has a supported image extension (case-insensitive).
@@ -172,7 +167,7 @@ int main(int argc, char** argv) {
     bool                     do_merge    = false;
     std::string              emb_source  = "id_photo"; // schema: id_photo|cabin|admin (P3-5)
     std::string              ext_id;                   // enroll phase A: external id (mã NV)
-    std::string              role;                     // org role (snake_case); "" = keep default
+    std::string              role;                     // dynamic job title / role; "" = unset
     std::string              home_floor_arg;
     std::string              secondary_floor_arg;
     bool                     has_home_floor      = false;
@@ -248,7 +243,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (!role.empty() && !role_is_valid(role)) {
-        fprintf(stderr, "invalid --role '%s' (must be one of the 14 org roles)\n", role.c_str());
+        fprintf(stderr, "invalid --role (max 100 bytes, no control characters)\n");
         if (json_out) print_json_result(false, -1, ext_id, 0, "invalid_role");
         return 2;
     }
@@ -391,7 +386,7 @@ int main(int argc, char** argv) {
     write_req.name            = name;
     write_req.home_floor      = home_floor;
     write_req.secondary_floor = secondary_floor;
-    write_req.role            = role.empty() ? std::string("staff") : role;
+    write_req.role            = role;
     write_req.source          = emb_source;
     write_req.replace         = do_replace;
     write_req.embeddings      = std::move(new_embs);

@@ -14,7 +14,7 @@ struct ResidentEnrollRequest {
     std::string name;
     int         home_floor      = -1;
     int         secondary_floor = -1;
-    std::string role            = "staff";
+    std::string role; // dynamic job title / role; empty allowed (schema_version 5)
     std::string source          = "id_photo";
     bool        replace         = false;
     std::vector<std::vector<float>> embeddings;

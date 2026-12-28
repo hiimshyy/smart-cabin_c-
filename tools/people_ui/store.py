@@ -107,8 +107,35 @@ CREATE TABLE IF NOT EXISTS dismissed_resident_matches (
     PRIMARY KEY (visitor_id, resident_id)
 );
 
+CREATE TABLE IF NOT EXISTS hr_directory (
+    resident_id_code TEXT    PRIMARY KEY,
+    full_name        TEXT    NOT NULL,
+    site             TEXT    NOT NULL DEFAULT '',
+    department       TEXT    NOT NULL DEFAULT '',
+    raw_title        TEXT    NOT NULL DEFAULT '',
+    role             TEXT    NOT NULL DEFAULT '',
+    priority_floor   TEXT    NOT NULL DEFAULT '',
+    secondary_floor  TEXT    NOT NULL DEFAULT '',
+    active           INTEGER NOT NULL DEFAULT 1,
+    source_sheet     TEXT    NOT NULL DEFAULT '',
+    import_batch_id  TEXT    NOT NULL DEFAULT '',
+    created_at_ms    INTEGER NOT NULL,
+    updated_at_ms    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hr_dept_floors (
+    site             TEXT    NOT NULL DEFAULT '',
+    department       TEXT    NOT NULL DEFAULT '',
+    priority_floor   TEXT    NOT NULL DEFAULT '',
+    secondary_floor  TEXT    NOT NULL DEFAULT '',
+    updated_at_ms    INTEGER NOT NULL,
+    PRIMARY KEY (site, department)
+);
+
 CREATE INDEX IF NOT EXISTS idx_cluster_members_vid ON cluster_members(visitor_id);
 CREATE INDEX IF NOT EXISTS idx_clusters_person     ON clusters(person_id);
+CREATE INDEX IF NOT EXISTS idx_hr_dir_active       ON hr_directory(active);
+CREATE INDEX IF NOT EXISTS idx_hr_dir_site_dept    ON hr_directory(site, department);
 """
 
 
@@ -1157,6 +1184,12 @@ class PeopleStore:
             trash_cnt = int(
                 conn.execute("SELECT COUNT(*) FROM trashed_photos;").fetchone()[0]
             )
+            hr_active = int(
+                conn.execute("SELECT COUNT(*) FROM hr_directory WHERE active = 1;").fetchone()[0]
+            )
+            hr_inactive = int(
+                conn.execute("SELECT COUNT(*) FROM hr_directory WHERE active = 0;").fetchone()[0]
+            )
         return {
             "resident_clusters": resident,
             "labeled_clusters": labeled,
@@ -1168,4 +1201,315 @@ class PeopleStore:
             "must_link_count": must_cnt,
             "cannot_link_count": cannot_cnt,
             "trashed_photos_count": trash_cnt,
+            "hr_directory_active": hr_active,
+            "hr_directory_inactive": hr_inactive,
         }
+
+    # ---- HR Reference Directory -------------------------------------------
+
+    def get_hr_dept_floors(self) -> Dict[Tuple[str, str], Dict[str, str]]:
+        out: Dict[Tuple[str, str], Dict[str, str]] = {}
+        with self._connect() as conn:
+            for row in conn.execute(
+                "SELECT site, department, priority_floor, secondary_floor FROM hr_dept_floors;"
+            ):
+                out[(str(row["site"]), str(row["department"]))] = {
+                    "priority_floor": str(row["priority_floor"] or ""),
+                    "secondary_floor": str(row["secondary_floor"] or ""),
+                }
+        return out
+
+    def save_hr_dept_floors(self, items: Iterable[Dict[str, Any]]) -> int:
+        ts = now_ms()
+        rows = []
+        for it in items:
+            site = str(it.get("site") or "").strip()
+            dept = str(it.get("department") or "").strip()
+            pf = str(it.get("priority_floor") or "").strip()
+            sf = str(it.get("secondary_floor") or "").strip()
+            if sf and pf and sf.lower() == pf.lower():
+                sf = ""
+            rows.append((site, dept, pf, sf, ts))
+        if not rows:
+            return 0
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO hr_dept_floors
+                    (site, department, priority_floor, secondary_floor, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(site, department) DO UPDATE SET
+                    priority_floor  = excluded.priority_floor,
+                    secondary_floor = excluded.secondary_floor,
+                    updated_at_ms   = excluded.updated_at_ms;
+                """,
+                rows,
+            )
+        return len(rows)
+
+    def get_hr_directory_map(self) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        with self._connect() as conn:
+            for row in conn.execute(
+                "SELECT * FROM hr_directory ORDER BY active DESC, site ASC, department ASC, full_name ASC;"
+            ):
+                d = dict(row)
+                out[str(d["resident_id_code"])] = d
+        return out
+
+    def list_hr_directory_rows(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM hr_directory
+                ORDER BY active DESC, site ASC, department ASC, full_name ASC, resident_id_code ASC;
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def upsert_hr_directory(
+        self,
+        records: List[Dict[str, Any]],
+        *,
+        mark_missing_inactive: bool = False,
+        batch_id: str = "",
+    ) -> Dict[str, int]:
+        ts = now_ms()
+        batch = str(batch_id or f"batch_{ts}")
+        added = 0
+        updated = 0
+        reactivated = 0
+        marked_inactive = 0
+        incoming_codes: Set[str] = set()
+
+        with self._connect() as conn:
+            existing_map = {
+                str(r["resident_id_code"]): dict(r)
+                for r in conn.execute("SELECT * FROM hr_directory;").fetchall()
+            }
+            for rec in records:
+                code = str(rec.get("resident_id_code") or "").strip()
+                name = str(rec.get("full_name") or "").strip()
+                if not code or not name:
+                    continue
+                incoming_codes.add(code)
+                site = str(rec.get("site") or "").strip()
+                dept = str(rec.get("department") or "").strip()
+                raw_title = str(rec.get("raw_title") or "").strip()
+                role = str(rec.get("role") or "").strip()
+                in_pf = str(rec.get("priority_floor") or "").strip()
+                in_sf = str(rec.get("secondary_floor") or "").strip()
+                if in_sf and in_pf and in_sf.lower() == in_pf.lower():
+                    in_sf = ""
+                source_sheet = str(rec.get("source_sheet") or "").strip()
+                has_explicit_floor = bool(rec.get("has_explicit_floor"))
+
+                prev = existing_map.get(code)
+                if prev is None:
+                    conn.execute(
+                        """
+                        INSERT INTO hr_directory (
+                            resident_id_code, full_name, site, department, raw_title,
+                            role, priority_floor, secondary_floor, active,
+                            source_sheet, import_batch_id, created_at_ms, updated_at_ms
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?);
+                        """,
+                        (
+                            code,
+                            name,
+                            site,
+                            dept,
+                            raw_title,
+                            role,
+                            in_pf,
+                            in_sf,
+                            source_sheet,
+                            batch,
+                            ts,
+                            ts,
+                        ),
+                    )
+                    added += 1
+                else:
+                    prev_pf = str(prev.get("priority_floor") or "").strip()
+                    prev_sf = str(prev.get("secondary_floor") or "").strip()
+                    # Preserve manually edited floors when the new file has no floor column.
+                    final_pf = (
+                        in_pf
+                        if (in_pf and (has_explicit_floor or not prev_pf))
+                        else prev_pf
+                    )
+                    final_sf = (
+                        in_sf
+                        if (in_sf and (has_explicit_floor or not prev_sf))
+                        else prev_sf
+                    )
+                    if final_sf and final_pf and final_sf.lower() == final_pf.lower():
+                        final_sf = ""
+                    if int(prev.get("active") or 0) == 0:
+                        reactivated += 1
+                    conn.execute(
+                        """
+                        UPDATE hr_directory SET
+                            full_name = ?,
+                            site = ?,
+                            department = ?,
+                            raw_title = ?,
+                            role = ?,
+                            priority_floor = ?,
+                            secondary_floor = ?,
+                            active = 1,
+                            source_sheet = ?,
+                            import_batch_id = ?,
+                            updated_at_ms = ?
+                        WHERE resident_id_code = ?;
+                        """,
+                        (
+                            name,
+                            site,
+                            dept,
+                            raw_title,
+                            role,
+                            final_pf,
+                            final_sf,
+                            source_sheet,
+                            batch,
+                            ts,
+                            code,
+                        ),
+                    )
+                    updated += 1
+
+            if mark_missing_inactive and incoming_codes:
+                for code, prev in existing_map.items():
+                    if int(prev.get("active") or 0) == 1 and code not in incoming_codes:
+                        conn.execute(
+                            "UPDATE hr_directory SET active = 0, updated_at_ms = ? WHERE resident_id_code = ?;",
+                            (ts, code),
+                        )
+                        marked_inactive += 1
+
+            total_active = int(
+                conn.execute("SELECT COUNT(*) FROM hr_directory WHERE active = 1;").fetchone()[0]
+            )
+            total_inactive = int(
+                conn.execute("SELECT COUNT(*) FROM hr_directory WHERE active = 0;").fetchone()[0]
+            )
+
+        return {
+            "added": added,
+            "updated": updated,
+            "reactivated": reactivated,
+            "marked_inactive": marked_inactive,
+            "total_active": total_active,
+            "total_inactive": total_inactive,
+        }
+
+    def update_hr_entry(
+        self,
+        resident_id_code: str,
+        *,
+        full_name: Optional[str] = None,
+        site: Optional[str] = None,
+        department: Optional[str] = None,
+        role: Optional[str] = None,
+        priority_floor: Optional[str] = None,
+        secondary_floor: Optional[str] = None,
+        active: Optional[bool] = None,
+    ) -> Optional[Dict[str, Any]]:
+        code = str(resident_id_code or "").strip()
+        if not code:
+            return None
+        ts = now_ms()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM hr_directory WHERE resident_id_code = ?;", (code,)
+            ).fetchone()
+            if not row:
+                return None
+            new_name = str(full_name).strip() if full_name is not None else row["full_name"]
+            new_site = str(site).strip() if site is not None else row["site"]
+            new_dept = str(department).strip() if department is not None else row["department"]
+            new_role = str(role).strip() if role is not None else row["role"]
+            new_pf = (
+                str(priority_floor).strip()
+                if priority_floor is not None
+                else row["priority_floor"]
+            )
+            new_sf = (
+                str(secondary_floor).strip()
+                if secondary_floor is not None
+                else row["secondary_floor"]
+            )
+            new_active = int(bool(active)) if active is not None else int(row["active"])
+            conn.execute(
+                """
+                UPDATE hr_directory SET
+                    full_name = ?,
+                    site = ?,
+                    department = ?,
+                    role = ?,
+                    priority_floor = ?,
+                    secondary_floor = ?,
+                    active = ?,
+                    updated_at_ms = ?
+                WHERE resident_id_code = ?;
+                """,
+                (
+                    new_name,
+                    new_site,
+                    new_dept,
+                    new_role,
+                    new_pf,
+                    new_sf,
+                    new_active,
+                    ts,
+                    code,
+                ),
+            )
+            updated_row = conn.execute(
+                "SELECT * FROM hr_directory WHERE resident_id_code = ?;", (code,)
+            ).fetchone()
+            return dict(updated_row) if updated_row else None
+
+    def delete_hr_entry(self, resident_id_code: str) -> bool:
+        code = str(resident_id_code or "").strip()
+        if not code:
+            return False
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM hr_directory WHERE resident_id_code = ?;", (code,)
+            )
+            return int(cur.rowcount) > 0
+
+    def list_distinct_roles(self) -> List[str]:
+        """Return distinct non-empty dynamic roles present in hr_directory and people."""
+        roles: Set[str] = set()
+        with self._connect() as conn:
+            for row in conn.execute(
+                "SELECT DISTINCT TRIM(role) AS r FROM hr_directory WHERE TRIM(COALESCE(role, '')) != '';"
+            ):
+                roles.add(str(row["r"]))
+            for row in conn.execute(
+                "SELECT DISTINCT TRIM(role) AS r FROM people WHERE TRIM(COALESCE(role, '')) != '';"
+            ):
+                roles.add(str(row["r"]))
+        return sorted(roles, key=lambda x: x.lower())
+
+    def list_clusters_for_hr_matching(self) -> List[Dict[str, Any]]:
+        """Return lightweight visible cluster rows for matching HR entries to existing clusters."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT c.cluster_id, c.person_id, c.trip_count, c.cover_image,
+                       COALESCE(p.display_name, '')     AS display_name,
+                       p.linked_resident_id             AS linked_resident_id,
+                       COALESCE(p.verified, 0)          AS verified,
+                       COALESCE(p.resident_id_code, '') AS resident_id_code
+                FROM clusters c
+                LEFT JOIN people p ON p.id = c.person_id
+                WHERE COALESCE(p.hidden, 0) = 0
+                ORDER BY c.trip_count DESC, c.cluster_id ASC;
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]

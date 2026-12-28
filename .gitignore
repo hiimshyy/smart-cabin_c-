@@ -36,7 +36,13 @@ db/traffic.db*
 db/traffic_faces/
 db/resident_cabin_faces/
 db/people_covers/
+db/hr_imports/
 db/occupancy_state_cam*.json
+
+# Sensitive HR / resident spreadsheets (never commit PII)
+docs/*.xlsx
+docs/*.xls
+docs/*.csv
 
 # Sensitive resident DB backups (metadata + biometric embeddings)
 db/*.db.bak-*

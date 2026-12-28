@@ -392,6 +392,55 @@ bool ResidentDB::apply_migrations() {
         if (!exec_sql(db_, "COMMIT;")) return false;
         LOG_INFO("db", "schema now at version %d", current_schema_version());
     }
+
+    // ---- version 5: drop hardcoded role CHECK for dynamic building roles ---
+    if (cur < 5) {
+        LOG_INFO("db", "migrating schema %d -> 5 (rebuild residents, dynamic role)", cur);
+        static const char* kV5Sql =
+            "PRAGMA foreign_keys=OFF;\n"
+            "BEGIN;\n"
+            "CREATE TABLE residents_new (\n"
+            "    id              INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+            "    name            TEXT    NOT NULL,\n"
+            "    apartment       TEXT,\n"
+            "    home_floor      INTEGER NOT NULL DEFAULT -1,\n"
+            "    secondary_floor INTEGER NOT NULL DEFAULT -1,\n"
+            "    language        TEXT    NOT NULL DEFAULT 'vi' CHECK (language IN ('vi','en')),\n"
+            "    greeting_name   TEXT,\n"
+            "    role            TEXT    NOT NULL DEFAULT '',\n"
+            "    active          INTEGER NOT NULL DEFAULT 1,\n"
+            "    consent_at      TIMESTAMP,\n"
+            "    created_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,\n"
+            "    updated_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,\n"
+            "    last_seen_at    TIMESTAMP,\n"
+            "    match_count     INTEGER NOT NULL DEFAULT 0,\n"
+            "    notes           TEXT,\n"
+            "    ext_id          TEXT\n"
+            ");\n"
+            "INSERT INTO residents_new\n"
+            "  (id,name,apartment,home_floor,secondary_floor,language,greeting_name,role,active,\n"
+            "   consent_at,created_at,updated_at,last_seen_at,match_count,notes,ext_id)\n"
+            "SELECT id,name,apartment,home_floor,secondary_floor,language,greeting_name,\n"
+            "       COALESCE(role,''),active,consent_at,created_at,updated_at,last_seen_at,\n"
+            "       match_count,notes,ext_id\n"
+            "FROM residents;\n"
+            "DROP TABLE residents;\n"
+            "ALTER TABLE residents_new RENAME TO residents;\n"
+            "CREATE INDEX IF NOT EXISTS idx_residents_active    ON residents(active);\n"
+            "CREATE INDEX IF NOT EXISTS idx_residents_apartment ON residents(apartment);\n"
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_residents_ext_id ON residents(ext_id) WHERE "
+            "ext_id IS NOT NULL;\n"
+            "INSERT OR IGNORE INTO schema_version (version) VALUES (5);\n"
+            "COMMIT;\n"
+            "PRAGMA foreign_keys=ON;\n";
+        if (!exec_sql(db_, kV5Sql)) {
+            exec_sql(db_, "ROLLBACK;");
+            exec_sql(db_, "PRAGMA foreign_keys=ON;");
+            LOG_ERROR("db", "schema v5 migration failed");
+            return false;
+        }
+        LOG_INFO("db", "schema now at version %d", current_schema_version());
+    }
     return true;
 }
 

@@ -22,6 +22,7 @@
         <button class="tab" data-tab="photos">Kho ảnh <span id="badge-trash" class="badge">0</span></button>
         <button class="tab" data-tab="review">Duyệt gợi ý <span id="badge-review" class="badge">0</span></button>
         <button class="tab" data-tab="residents">Cư dân <span id="badge-residents" class="badge">0</span></button>
+        <button class="tab" data-tab="hr">Danh bạ HR <span id="badge-hr" class="badge">0</span></button>
         <button class="tab" data-tab="benchmark">Benchmark FAR/FRR</button>
       </nav>
     </div>
@@ -215,7 +216,54 @@
       <div id="residents-list" class="residents-list"></div>
     </section>
 
-    <!-- TAB 4: BENCHMARK FAR/FRR -->
+    <!-- TAB 4: HR REFERENCE DIRECTORY -->
+    <section id="view-hr" class="view">
+      <div class="section-head" style="margin-bottom:14px">
+        <div>
+          <h2>Danh bạ nhân sự tham chiếu (HR Directory)</h2>
+          <p class="muted">Import file danh sách nhân sự (<code>.xlsx</code> / <code>.csv</code>) để tra cứu nhanh trên pop-up cụm và theo dõi độ phủ đăng ký khuôn mặt. Hệ thống chỉ giữ MSNV, Họ tên, Phòng ban, Role, Tầng (tự bỏ qua SĐT, Email, Năm sinh) và không tự xóa dữ liệu trong <code>residents.db</code>.</p>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <input id="hr-file-input" type="file" accept=".xlsx,.csv,.tsv" class="hidden" />
+          <button id="btn-hr-upload" class="btn btn-primary">⬆ Nhập file HR (.xlsx / .csv)</button>
+          <button id="btn-hr-tpl-xlsx" class="btn btn-ghost" title="Tải file mẫu chuẩn Excel (.xlsx)">⬇ Mẫu .xlsx</button>
+          <button id="btn-hr-tpl-csv" class="btn btn-ghost" title="Tải file mẫu chuẩn CSV (.csv)">⬇ Mẫu .csv</button>
+          <button id="btn-hr-reload" class="btn btn-ghost">Làm mới</button>
+        </div>
+      </div>
+
+      <div id="hr-preview-panel" class="benchmark-card hr-preview-panel hidden" style="margin-bottom:16px"></div>
+
+      <div id="hr-stats-bar" class="hr-stats-bar"></div>
+
+      <div class="toolbar">
+        <input id="hr-search" class="input" type="search" placeholder="Tìm theo họ tên, MSNV, phòng ban, chức danh..." style="min-width:260px" />
+        <select id="hr-filter-site" class="select">
+          <option value="">Tất cả khu vực</option>
+        </select>
+        <select id="hr-filter-dept" class="select">
+          <option value="">Tất cả phòng ban</option>
+        </select>
+        <select id="hr-filter-role" class="select">
+          <option value="">Tất cả chức danh</option>
+        </select>
+        <select id="hr-filter-status" class="select">
+          <option value="all">Mọi trạng thái</option>
+          <option value="active">Đang làm việc (active)</option>
+          <option value="enrolled">Đã đăng ký khuôn mặt</option>
+          <option value="has_cluster">Có cụm chưa đăng ký</option>
+          <option value="missing_face">Chưa có khuôn mặt</option>
+          <option value="inactive">Không còn trong file HR</option>
+        </select>
+        <div class="toolbar-spacer"></div>
+        <span id="hr-count" class="muted"></span>
+      </div>
+
+      <div id="hr-table-wrap" class="hr-table-wrap"></div>
+      <div id="hr-pagination" class="pagination"></div>
+    </section>
+
+    <!-- TAB 5: BENCHMARK FAR/FRR -->
     <section id="view-benchmark" class="view">
       <div class="toolbar">
         <label class="checkbox-label">
@@ -247,6 +295,25 @@
 
       <div class="modal-body">
         <form id="label-form" class="label-form">
+          <div class="hr-lookup-box">
+            <div class="hr-lookup-head">
+              <span class="hr-lookup-title">Tra cứu nhanh từ danh bạ HR</span>
+              <span id="hr-lookup-hint" class="muted">Chọn nhân sự để tự điền 5 trường (hoặc nhập tay bên dưới cho VIP/khách)</span>
+            </div>
+            <div class="move-picker hr-picker" id="hr-picker">
+              <div class="move-picker-input-wrap">
+                <input
+                  id="hr-lookup-search"
+                  class="input input-sm move-picker-input"
+                  type="text"
+                  autocomplete="off"
+                  placeholder="Gõ họ tên, MSNV hoặc phòng ban trong danh bạ HR..."
+                />
+                <button type="button" id="hr-lookup-clear" class="move-picker-clear hidden" title="Xóa ô tra cứu">✕</button>
+              </div>
+              <div id="hr-lookup-dropdown" class="move-picker-dropdown hidden" role="listbox"></div>
+            </div>
+          </div>
           <div class="form-row">
             <label>
               <span>Name <em class="req">*</em></span>
@@ -260,22 +327,15 @@
           <div class="form-row form-row-3">
             <label>
               <span>Role</span>
-              <select id="f-role" class="select">
-                <option value="Chairman">Chairman</option>
-                <option value="Vice President">Vice President</option>
-                <option value="Deputy General Director">Deputy General Director</option>
-                <option value="Head">Head</option>
-                <option value="Director">Director</option>
-                <option value="Manager">Manager</option>
-                <option value="Specialist">Specialist</option>
-                <option value="Team Leader">Team Leader</option>
-                <option value="Sales">Sales</option>
-                <option value="Engineer">Engineer</option>
-                <option value="Staff" selected>Staff</option>
-                <option value="Intern">Intern</option>
-                <option value="VIP">VIP</option>
-                <option value="Guest Regular">Guest Regular</option>
-              </select>
+              <input
+                id="f-role"
+                class="input"
+                type="text"
+                list="role-datalist"
+                maxlength="100"
+                autocomplete="off"
+                placeholder="Chọn hoặc nhập chức danh..."
+              />
             </label>
             <label>
               <span>Priority floor <em class="req">*</em></span>
@@ -413,6 +473,7 @@
     </div>
   </div>
 
+  <datalist id="role-datalist"></datalist>
   <div id="toast" class="toast hidden"></div>
   <script src="/static/app.js"></script>
 </body>

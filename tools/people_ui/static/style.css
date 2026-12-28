@@ -950,3 +950,214 @@ tr.highlight { background: rgba(79, 140, 255, 0.12); }
   font-weight: 600;
   margin-bottom: 8px;
 }
+
+/* HR Reference Directory Tab & Modal Autocomplete */
+.hr-lookup-box {
+  background: rgba(79, 140, 255, 0.06);
+  border: 1px solid rgba(79, 140, 255, 0.25);
+  border-radius: 10px;
+  padding: 9px 11px;
+  margin-bottom: 10px;
+}
+.hr-lookup-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.hr-lookup-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #93c5fd;
+}
+.hr-lookup-head .muted {
+  font-size: 11.5px;
+}
+.hr-picker {
+  min-width: 100%;
+  width: 100%;
+}
+.hr-picker .move-picker-dropdown {
+  max-height: 260px;
+}
+.hr-picker-item-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+.hr-picker-item-sub {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.hr-stats-bar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.hr-stat-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s;
+  text-align: left;
+  color: var(--text);
+}
+.hr-stat-card:hover {
+  border-color: var(--primary);
+}
+.hr-stat-card.active {
+  border-color: var(--primary);
+  background: rgba(79, 140, 255, 0.12);
+}
+.hr-stat-label {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.hr-stat-val {
+  font-size: 20px;
+  font-weight: 700;
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+.hr-stat-val.ok { color: #86efac; }
+.hr-stat-val.blue { color: #93c5fd; }
+.hr-stat-val.warn { color: #fcd34d; }
+.hr-stat-val.danger { color: #fca5a5; }
+.hr-stat-sub {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.hr-table-wrap {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow-x: auto;
+}
+.hr-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.hr-table th,
+.hr-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: middle;
+}
+.hr-table th {
+  background: var(--surface-2);
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.hr-table tr:last-child td {
+  border-bottom: none;
+}
+.hr-table tr.hr-row-inactive {
+  opacity: 0.72;
+}
+.hr-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  color: #cbd5e1;
+  white-space: nowrap;
+}
+.hr-inline-select {
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 6px;
+  font-size: 12px;
+}
+.hr-inline-select:focus,
+.hr-inline-input:focus {
+  outline: none;
+  border-color: var(--primary);
+}
+.hr-inline-input {
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 7px;
+  font-size: 12px;
+  min-width: 170px;
+  max-width: 240px;
+  width: 100%;
+}
+.hr-floor-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.hr-actions-cell {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.hr-preview-panel h3 {
+  margin: 0;
+  font-size: 15px;
+}
+.hr-preview-section {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.hr-chip-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.hr-chip-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.hr-chip-check input {
+  accent-color: var(--primary);
+}
+.hr-preview-scroll {
+  max-height: 290px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin-top: 8px;
+}
+.hr-preview-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.pill-danger {
+  background: rgba(239, 68, 68, 0.16);
+  color: #fca5a5;
+  border: 1px solid rgba(239, 68, 68, 0.4);
+}

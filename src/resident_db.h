@@ -35,7 +35,7 @@ struct Resident {
     int         secondary_floor = SECONDARY_FLOOR_UNSET;
     std::string language; // "vi" | "en"
     std::string greeting_name;
-    std::string role;   // resident | staff | vip | guest_regular
+    std::string role;   // dynamic building/company job title (e.g. "Project Engineer")
     std::string ext_id; // cloud id (ElevCore), "" if NULL (spec edge-core-uds)
 };
 
@@ -198,9 +198,9 @@ public:
 
     // Upsert keyed by ext_id (spec enroll phase A): if a resident with this
     // ext_id exists, update name/home_floor/secondary_floor/role on it;
-    // otherwise insert a new resident carrying ext_id. `role` must be one of
-    // the schema CHECK values; callers should validate first. Returns the
-    // resident id, or -1 on error.
+    // otherwise insert a new resident carrying ext_id. `role` is a dynamic
+    // building/company job title (empty string allowed, schema_version 5).
+    // Returns the resident id, or -1 on error.
     int64_t upsert_resident_by_ext_id(const std::string& ext_id, const std::string& name,
                                       int home_floor, const std::string& role,
                                       int secondary_floor = SECONDARY_FLOOR_UNSET);
