@@ -77,9 +77,8 @@
         <select id="filter-mode" class="select">
           <option value="visible">Tất cả (trừ đã ẩn)</option>
           <option value="resident">Cư dân (resident)</option>
-          <option value="named">Đã đặt tên / gắn cư dân</option>
-          <option value="verified">Đã xác nhận (verified)</option>
-          <option value="unnamed">Chưa đặt tên</option>
+          <option value="labeled">Đã đặt tên / xác nhận</option>
+          <option value="unnamed">Chưa đặt tên / chưa xác nhận</option>
           <option value="hidden">Đã ẩn</option>
         </select>
         <select id="min-trips" class="select">
@@ -250,36 +249,97 @@
         <form id="label-form" class="label-form">
           <div class="form-row">
             <label>
-              <span>Tên nhãn (để định danh &amp; đo FAR/FRR)</span>
-              <input id="f-name" class="input" type="text" placeholder="Ví dụ: Anh Nam (Tầng 6)" />
+              <span>Name <em class="req">*</em></span>
+              <input id="f-name" class="input" type="text" placeholder="Ví dụ: Trần Thị Mỹ Linh" />
             </label>
             <label>
-              <span>Liên kết cư dân hiện có (residents.db — chỉ lưu trong POC)</span>
-              <select id="f-resident" class="select"></select>
+              <span>Resident ID <em class="req">*</em></span>
+              <input id="f-resident-code" class="input" type="text" placeholder="Ví dụ: 0043" />
+            </label>
+          </div>
+          <div class="form-row form-row-3">
+            <label>
+              <span>Role</span>
+              <select id="f-role" class="select">
+                <option value="Chairman">Chairman</option>
+                <option value="Vice President">Vice President</option>
+                <option value="Deputy General Director">Deputy General Director</option>
+                <option value="Head">Head</option>
+                <option value="Director">Director</option>
+                <option value="Manager">Manager</option>
+                <option value="Specialist">Specialist</option>
+                <option value="Team Leader">Team Leader</option>
+                <option value="Sales">Sales</option>
+                <option value="Engineer">Engineer</option>
+                <option value="Staff" selected>Staff</option>
+                <option value="Intern">Intern</option>
+                <option value="VIP">VIP</option>
+                <option value="Guest Regular">Guest Regular</option>
+              </select>
+            </label>
+            <label>
+              <span>Priority floor <em class="req">*</em></span>
+              <select id="f-priority-floor" class="select">
+                <option value="">— Chọn tầng —</option>
+                <option value="B">B</option>
+                <option value="1">1</option>
+                <option value="2">2</option>
+                <option value="3">3</option>
+                <option value="4">4</option>
+                <option value="5">5</option>
+                <option value="6">6</option>
+                <option value="7">7</option>
+                <option value="8">8</option>
+                <option value="9">9</option>
+              </select>
+            </label>
+            <label>
+              <span>Secondary floor</span>
+              <select id="f-secondary-floor" class="select">
+                <option value="">— Không chọn —</option>
+                <option value="B">B</option>
+                <option value="1">1</option>
+                <option value="2">2</option>
+                <option value="3">3</option>
+                <option value="4">4</option>
+                <option value="5">5</option>
+                <option value="6">6</option>
+                <option value="7">7</option>
+                <option value="8">8</option>
+                <option value="9">9</option>
+              </select>
             </label>
           </div>
           <div class="form-row">
             <label>
+              <span>Liên kết cư dân hiện có (residents.db — POC)</span>
+              <select id="f-resident" class="select"></select>
+            </label>
+            <label>
               <span>Ghi chú</span>
               <input id="f-note" class="input" type="text" placeholder="Ghi chú tùy chọn..." />
             </label>
-            <div class="form-checks">
-              <label class="checkbox-label">
-                <input id="f-verified" type="checkbox" />
-                <span>Đã xác nhận đúng người (verified)</span>
-              </label>
-              <label class="checkbox-label">
-                <input id="f-hidden" type="checkbox" />
-                <span>Ẩn khỏi danh sách chính</span>
-              </label>
-            </div>
+          </div>
+          <div class="form-checks-inline">
+            <label class="checkbox-label">
+              <input id="f-verified" type="checkbox" />
+              <span>Đã xác nhận đúng người (verified)</span>
+            </label>
+            <label class="checkbox-label">
+              <input id="f-hidden" type="checkbox" />
+              <span>Ẩn khỏi danh sách chính</span>
+            </label>
+            <div class="toolbar-spacer"></div>
+            <span id="detail-floor-hint" class="pill"></span>
           </div>
           <div class="form-actions">
             <button type="submit" class="btn btn-primary">Lưu nhãn</button>
+            <button type="button" id="btn-sync-face-core" class="btn btn-sync" title="Đăng ký mới hoặc cập nhật trực tiếp sang trang đăng ký chính (face_core + residents.db)">
+              Đồng bộ lên trang chính
+            </button>
             <button type="button" id="btn-promote-resident" class="btn btn-ok" disabled title="Lưu ảnh góc cabin từ cụm này vào residents.db (source='cabin')">
               Lưu thêm vào residents.db
             </button>
-            <span id="detail-floor-hint" class="pill"></span>
             <div class="toolbar-spacer"></div>
             <button type="button" id="btn-split-selected" class="btn btn-danger" disabled>
               Tách ảnh đã chọn (Split)

@@ -106,7 +106,7 @@
       <span>Cư dân (residents.db): <strong>${s.residents_count ?? 0}</strong></span>
       <span>Visitors gốc: <strong>${m.visitor_count ?? 0}</strong></span>
       <span>Sau gom cụm: <strong>${m.cluster_count ?? 0}</strong> (≥2 lượt: <strong>${s.multi_trip_clusters ?? 0}</strong>)</span>
-      <span>Đã đặt tên: <strong>${s.named_clusters ?? 0}</strong> · Đã xác nhận: <strong>${s.verified_clusters ?? 0}</strong></span>
+      <span>Cư dân: <strong>${s.resident_clusters ?? 0}</strong> · Đã đặt tên / xác nhận: <strong>${s.labeled_clusters ?? 0}</strong> · Chưa phân loại: <strong>${s.unnamed_clusters ?? 0}</strong></span>
       <span>Ràng buộc: <strong>${s.must_link_count ?? 0}</strong> cùng người / <strong>${s.cannot_link_count ?? 0}</strong> khác người</span>
       <span>Lần gom gần nhất: <strong>${m.duration_ms ? Math.round(m.duration_ms) + " ms" : "-"}</strong></span>
     `;
@@ -331,11 +331,6 @@
       detailCoverEl.removeAttribute("src");
       detailCoverEl.style.visibility = "hidden";
     }
-    $("#f-name").value = detail.display_name || "";
-    $("#f-note").value = detail.note || "";
-    $("#f-verified").checked = Boolean(detail.verified);
-    $("#f-hidden").checked = Boolean(detail.hidden);
-
     const resSelect = $("#f-resident");
     resSelect.innerHTML =
       `<option value="">— Không liên kết cư dân —</option>` +
@@ -344,9 +339,14 @@
           (r) =>
             `<option value="${r.id}" ${
               Number(detail.linked_resident_id) === Number(r.id) ? "selected" : ""
-            }>#${r.id} ${esc(r.name)} (F${esc(r.home_floor_label)}/${esc(r.secondary_floor_label)})</option>`
+            }>#${r.id} ${esc(r.name)}${r.ext_id ? ` [${esc(r.ext_id)}]` : ""} (F${esc(r.home_floor_label)}/${esc(r.secondary_floor_label)})</option>`
         )
         .join("");
+
+    applyResidentFormFields(detail);
+    $("#f-note").value = detail.note || "";
+    $("#f-verified").checked = Boolean(detail.verified);
+    $("#f-hidden").checked = Boolean(detail.hidden);
 
     // Reset searchable all-cluster Move/Merge picker.
     setMoveTarget(null);
@@ -358,7 +358,93 @@
 
     renderDetailPhotos(detail.photos || []);
     updatePromoteBtn();
+    updateSyncFaceCoreBtn();
     $("#modal-backdrop").classList.remove("hidden");
+  }
+
+  const ROLE_DISPLAY_MAP = {
+    chairman: "Chairman",
+    vice_president: "Vice President",
+    deputy_general_director: "Deputy General Director",
+    head: "Head",
+    director: "Director",
+    manager: "Manager",
+    specialist: "Specialist",
+    team_leader: "Team Leader",
+    sales: "Sales",
+    engineer: "Engineer",
+    staff: "Staff",
+    intern: "Intern",
+    vip: "VIP",
+    guest_regular: "Guest Regular",
+  };
+
+  function toDisplayRole(raw) {
+    const key = String(raw || "").trim().toLowerCase().replace(/\s+/g, "_");
+    return ROLE_DISPLAY_MAP[key] || "Staff";
+  }
+
+  function setSelectFloor(el, floorLabel) {
+    const clean = !floorLabel || floorLabel === "-" ? "" : String(floorLabel).trim();
+    if (clean && !Array.from(el.options).some((o) => o.value === clean)) {
+      const opt = document.createElement("option");
+      opt.value = clean;
+      opt.textContent = clean;
+      el.appendChild(opt);
+    }
+    el.value = clean;
+  }
+
+  function applyResidentFormFields(detail, overrideResidentId = undefined) {
+    const rid =
+      overrideResidentId !== undefined
+        ? overrideResidentId
+        : detail.linked_resident_id
+        ? Number(detail.linked_resident_id)
+        : null;
+    const resObj = rid ? state.residents.find((r) => Number(r.id) === Number(rid)) : null;
+
+    if (resObj) {
+      $("#f-name").value = resObj.name || detail.display_name || "";
+      $("#f-resident-code").value = resObj.ext_id || detail.resident_id_code || "";
+      $("#f-role").value = toDisplayRole(resObj.role || detail.role || "Staff");
+      setSelectFloor(
+        $("#f-priority-floor"),
+        resObj.home_floor_label && resObj.home_floor_label !== "-"
+          ? resObj.home_floor_label
+          : detail.priority_floor || ""
+      );
+      setSelectFloor(
+        $("#f-secondary-floor"),
+        resObj.secondary_floor_label && resObj.secondary_floor_label !== "-"
+          ? resObj.secondary_floor_label
+          : detail.secondary_floor || ""
+      );
+    } else if (overrideResidentId === undefined) {
+      $("#f-name").value = detail.display_name || "";
+      $("#f-resident-code").value = detail.resident_id_code || "";
+      $("#f-role").value = toDisplayRole(detail.role || "Staff");
+      setSelectFloor($("#f-priority-floor"), detail.priority_floor || "");
+      setSelectFloor($("#f-secondary-floor"), detail.secondary_floor || "");
+    }
+  }
+
+  function updateSyncFaceCoreBtn() {
+    const btn = $("#btn-sync-face-core");
+    if (!btn) return;
+    const isLinked = Boolean($("#f-resident").value);
+    const nt = state.selectedTripKeys.size;
+    if (isLinked) {
+      btn.textContent =
+        nt > 0
+          ? `Cập nhật trang chính (+${nt} ảnh)`
+          : "Cập nhật lên trang chính";
+    } else {
+      btn.textContent =
+        nt > 0
+          ? `Đăng ký trang chính (${nt} ảnh)`
+          : "Đăng ký lên trang chính";
+    }
   }
 
   function updatePromoteBtn() {
@@ -380,6 +466,17 @@
     if (msg === "no_embedding_for_new_cluster") {
       return "Ảnh unidentified chưa có vector nhận diện nên chỉ có thể gán vào cụm có sẵn";
     }
+    if (msg === "name_required") return "Thiếu Name (họ tên cư dân)";
+    if (msg === "invalid_resident_id") return "Resident ID chỉ được chứa chữ, số, '-' hoặc '_'";
+    if (msg === "invalid_priority_floor") return "Vui lòng chọn Priority floor hợp lệ";
+    if (msg === "invalid_secondary_floor") return "Secondary floor không hợp lệ";
+    if (msg === "secondary_floor_same_as_priority") return "Secondary floor phải khác Priority floor";
+    if (msg === "image_required_for_new_resident") {
+      return "Cần ít nhất 1 ảnh còn trên đĩa (hoặc chọn ảnh) để đăng ký cư dân mới";
+    }
+    if (String(msg || "").startsWith("face_core_unreachable:")) {
+      return "Không kết nối được dịch vụ trang đăng ký chính (face_core :3010)";
+    }
     return msg;
   }
 
@@ -393,6 +490,7 @@
       splitBtn.textContent = nt > 0 ? `Tách ${nt} ảnh đã chọn (Split)` : "Tách ảnh đã chọn (Split)";
       const trashBtn = $("#btn-detail-trash-selected");
       trashBtn.disabled = nt === 0;
+      updateSyncFaceCoreBtn();
       trashBtn.textContent =
         nt > 0 ? `🗑 Xóa ${nt} ảnh đã chọn (Thùng rác)` : "🗑 Xóa ảnh đã chọn (Thùng rác)";
       const moveBtn = $("#btn-move-selected");
@@ -1596,17 +1694,85 @@
         method: "POST",
         body: JSON.stringify({
           display_name: $("#f-name").value,
+          resident_id_code: $("#f-resident-code").value,
+          role: $("#f-role").value,
+          priority_floor: $("#f-priority-floor").value,
+          secondary_floor: $("#f-secondary-floor").value,
           note: $("#f-note").value,
           linked_resident_id: rawRes ? Number(rawRes) : null,
           verified: $("#f-verified").checked,
           hidden: $("#f-hidden").checked,
         }),
       });
-      toast("Đã lưu nhãn vào DB POC");
+      toast("Đã lưu thông tin vào DB POC");
       $("#modal-backdrop").classList.add("hidden");
       await Promise.all([loadSummary(), loadClusters()]);
     } catch (err) {
-      toast(`Lỗi: ${err.message}`);
+      toast(`Lỗi: ${friendlyApiError(err.message)}`);
+    }
+  };
+
+  $("#btn-sync-face-core").onclick = async () => {
+    if (!state.currentCluster) return;
+    const name = $("#f-name").value.trim();
+    const residentCode = $("#f-resident-code").value.trim();
+    const role = $("#f-role").value;
+    const priorityFloor = $("#f-priority-floor").value.trim();
+    const secondaryFloor = $("#f-secondary-floor").value.trim();
+
+    if (!name) {
+      toast("Vui lòng nhập Name");
+      $("#f-name").focus();
+      return;
+    }
+    if (!/^[a-zA-Z0-9_-]+$/.test(residentCode)) {
+      toast("Resident ID bắt buộc (chỉ gồm chữ, số, '-' hoặc '_')");
+      $("#f-resident-code").focus();
+      return;
+    }
+    if (!priorityFloor) {
+      toast("Vui lòng chọn Priority floor");
+      $("#f-priority-floor").focus();
+      return;
+    }
+    if (secondaryFloor && secondaryFloor.toLowerCase() === priorityFloor.toLowerCase()) {
+      toast("Secondary floor phải khác Priority floor");
+      $("#f-secondary-floor").focus();
+      return;
+    }
+
+    const btn = $("#btn-sync-face-core");
+    const prevText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Đang đồng bộ...";
+    try {
+      const res = await api(`/api/clusters/${state.currentCluster.cluster_id}/sync-face-core`, {
+        method: "POST",
+        body: JSON.stringify({
+          name,
+          resident_id_code: residentCode,
+          role,
+          priority_floor: priorityFloor,
+          secondary_floor: secondaryFloor,
+          note: $("#f-note").value,
+          trip_keys: Array.from(state.selectedTripKeys),
+        }),
+      });
+      const verb = res.action === "created" ? "Đã đăng ký mới" : "Đã cập nhật";
+      const embN = res.enroll?.embeddings ?? 0;
+      const cabNote = res.cabin_restored > 0 ? ` · giữ nguyên ${res.cabin_restored} mẫu cabin` : "";
+      const errNote = res.enroll?.error ? ` (lỗi enroll: ${res.enroll.error})` : "";
+      toast(`${verb} trên trang chính (${embN} vector id_photo${cabNote})${errNote}`);
+      await Promise.all([loadResidents(), loadSummary(), loadClusters()]);
+      if (res.cluster_id) {
+        await openDetail(res.cluster_id);
+      }
+    } catch (err) {
+      toast(`Lỗi đồng bộ: ${friendlyApiError(err.message)}`);
+    } finally {
+      btn.disabled = false;
+      updateSyncFaceCoreBtn();
+      if (!btn.textContent) btn.textContent = prevText;
     }
   };
 
@@ -1885,7 +2051,14 @@
     }
   };
 
-  $("#f-resident").onchange = updatePromoteBtn;
+  $("#f-resident").onchange = () => {
+    const raw = $("#f-resident").value;
+    if (state.currentCluster && raw) {
+      applyResidentFormFields(state.currentCluster, Number(raw));
+    }
+    updatePromoteBtn();
+    updateSyncFaceCoreBtn();
+  };
 
   $("#btn-promote-resident").onclick = async () => {
     if (!state.currentCluster) return;

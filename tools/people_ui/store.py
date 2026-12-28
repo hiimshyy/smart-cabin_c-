@@ -27,6 +27,10 @@ CREATE TABLE IF NOT EXISTS people (
     linked_resident_id   INTEGER,
     verified             INTEGER NOT NULL DEFAULT 0,
     cover_image_override TEXT    NOT NULL DEFAULT '',
+    resident_id_code     TEXT    NOT NULL DEFAULT '',
+    role                 TEXT    NOT NULL DEFAULT '',
+    priority_floor       TEXT    NOT NULL DEFAULT '',
+    secondary_floor      TEXT    NOT NULL DEFAULT '',
     created_at_ms        INTEGER NOT NULL,
     updated_at_ms        INTEGER NOT NULL
 );
@@ -149,6 +153,11 @@ class PeopleStore:
                 conn.execute(
                     "ALTER TABLE people ADD COLUMN cover_image_override TEXT NOT NULL DEFAULT '';"
                 )
+            for col_name in ("resident_id_code", "role", "priority_floor", "secondary_floor"):
+                if col_name not in pcols:
+                    conn.execute(
+                        f"ALTER TABLE people ADD COLUMN {col_name} TEXT NOT NULL DEFAULT '';"
+                    )
         try:
             os.chmod(self.db_path, 0o600)
         except OSError:
@@ -358,6 +367,10 @@ class PeopleStore:
         linked_resident_id: Optional[int] = None,
         clear_resident_link: bool = False,
         verified: Optional[bool] = None,
+        resident_id_code: Optional[str] = None,
+        role: Optional[str] = None,
+        priority_floor: Optional[str] = None,
+        secondary_floor: Optional[str] = None,
     ) -> int:
         ts = now_ms()
         with self._connect() as conn:
@@ -366,8 +379,9 @@ class PeopleStore:
                     """
                     INSERT INTO people
                         (display_name, note, hidden, linked_resident_id, verified,
+                         resident_id_code, role, priority_floor, secondary_floor,
                          created_at_ms, updated_at_ms)
-                    VALUES (?, ?, ?, ?, ?, ?, ?);
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         (display_name or "").strip(),
@@ -375,6 +389,10 @@ class PeopleStore:
                         1 if hidden else 0,
                         linked_resident_id,
                         1 if verified else 0,
+                        (resident_id_code or "").strip(),
+                        (role or "").strip(),
+                        (priority_floor or "").strip(),
+                        (secondary_floor or "").strip(),
                         ts,
                         ts,
                     ),
@@ -395,15 +413,42 @@ class PeopleStore:
             else:
                 new_res = row["linked_resident_id"]
             new_verified = row["verified"] if verified is None else (1 if verified else 0)
+            new_code = (
+                row["resident_id_code"]
+                if resident_id_code is None
+                else str(resident_id_code).strip()
+            )
+            new_role = row["role"] if role is None else str(role).strip()
+            new_pfloor = (
+                row["priority_floor"] if priority_floor is None else str(priority_floor).strip()
+            )
+            new_sfloor = (
+                row["secondary_floor"]
+                if secondary_floor is None
+                else str(secondary_floor).strip()
+            )
 
             conn.execute(
                 """
                 UPDATE people
                 SET display_name = ?, note = ?, hidden = ?, linked_resident_id = ?,
-                    verified = ?, updated_at_ms = ?
+                    verified = ?, resident_id_code = ?, role = ?,
+                    priority_floor = ?, secondary_floor = ?, updated_at_ms = ?
                 WHERE id = ?;
                 """,
-                (new_name, new_note, new_hidden, new_res, new_verified, ts, person_id),
+                (
+                    new_name,
+                    new_note,
+                    new_hidden,
+                    new_res,
+                    new_verified,
+                    new_code,
+                    new_role,
+                    new_pfloor,
+                    new_sfloor,
+                    ts,
+                    person_id,
+                ),
             )
             return int(person_id)
 
@@ -755,6 +800,11 @@ class PeopleStore:
             where.append("COALESCE(p.hidden, 0) = 0")
         elif filter_mode == "resident":
             where.append("COALESCE(p.hidden, 0) = 0 AND p.linked_resident_id IS NOT NULL")
+        elif filter_mode == "labeled":
+            where.append(
+                "COALESCE(p.hidden, 0) = 0 AND p.linked_resident_id IS NULL AND "
+                "(TRIM(COALESCE(p.display_name, '')) != '' OR COALESCE(p.verified, 0) = 1)"
+            )
         elif filter_mode == "named":
             where.append(
                 "COALESCE(p.hidden, 0) = 0 AND "
@@ -764,8 +814,8 @@ class PeopleStore:
             where.append("COALESCE(p.hidden, 0) = 0 AND COALESCE(p.verified, 0) = 1")
         elif filter_mode == "unnamed":
             where.append(
-                "COALESCE(p.hidden, 0) = 0 AND "
-                "COALESCE(p.display_name, '') = '' AND p.linked_resident_id IS NULL"
+                "COALESCE(p.hidden, 0) = 0 AND p.linked_resident_id IS NULL AND "
+                "TRIM(COALESCE(p.display_name, '')) = '' AND COALESCE(p.verified, 0) = 0"
             )
         elif filter_mode == "hidden":
             where.append("COALESCE(p.hidden, 0) = 1")
@@ -774,15 +824,18 @@ class PeopleStore:
         if q:
             if q.isdigit():
                 where.append(
-                    "(c.cluster_id = ? OR LOWER(COALESCE(p.display_name, '')) LIKE ?)"
+                    "(c.cluster_id = ? OR LOWER(COALESCE(p.display_name, '')) LIKE ? "
+                    "OR LOWER(COALESCE(p.resident_id_code, '')) LIKE ?)"
                 )
-                params.extend([int(q), f"%{q.lower()}%"])
+                params.extend([int(q), f"%{q.lower()}%", f"%{q.lower()}%"])
             else:
                 where.append(
-                    "(LOWER(COALESCE(p.display_name, '')) LIKE ? OR LOWER(COALESCE(p.note, '')) LIKE ?)"
+                    "(LOWER(COALESCE(p.display_name, '')) LIKE ? "
+                    "OR LOWER(COALESCE(p.note, '')) LIKE ? "
+                    "OR LOWER(COALESCE(p.resident_id_code, '')) LIKE ?)"
                 )
                 like = f"%{q.lower()}%"
-                params.extend([like, like])
+                params.extend([like, like, like])
 
         where_sql = " AND ".join(where)
         with self._connect() as conn:
@@ -799,11 +852,15 @@ class PeopleStore:
             rows = conn.execute(
                 f"""
                 SELECT c.*,
-                       COALESCE(p.display_name, '') AS display_name,
-                       COALESCE(p.note, '')         AS note,
-                       COALESCE(p.hidden, 0)        AS hidden,
-                       p.linked_resident_id         AS linked_resident_id,
-                       COALESCE(p.verified, 0)      AS verified
+                       COALESCE(p.display_name, '')     AS display_name,
+                       COALESCE(p.note, '')             AS note,
+                       COALESCE(p.hidden, 0)            AS hidden,
+                       p.linked_resident_id             AS linked_resident_id,
+                       COALESCE(p.verified, 0)          AS verified,
+                       COALESCE(p.resident_id_code, '') AS resident_id_code,
+                       COALESCE(p.role, '')             AS role,
+                       COALESCE(p.priority_floor, '')   AS priority_floor,
+                       COALESCE(p.secondary_floor, '')  AS secondary_floor
                 FROM clusters c
                 LEFT JOIN people p ON p.id = c.person_id
                 WHERE {where_sql}
@@ -845,11 +902,15 @@ class PeopleStore:
             row = conn.execute(
                 """
                 SELECT c.*,
-                       COALESCE(p.display_name, '') AS display_name,
-                       COALESCE(p.note, '')         AS note,
-                       COALESCE(p.hidden, 0)        AS hidden,
-                       p.linked_resident_id         AS linked_resident_id,
-                       COALESCE(p.verified, 0)      AS verified
+                       COALESCE(p.display_name, '')     AS display_name,
+                       COALESCE(p.note, '')             AS note,
+                       COALESCE(p.hidden, 0)            AS hidden,
+                       p.linked_resident_id             AS linked_resident_id,
+                       COALESCE(p.verified, 0)          AS verified,
+                       COALESCE(p.resident_id_code, '') AS resident_id_code,
+                       COALESCE(p.role, '')             AS role,
+                       COALESCE(p.priority_floor, '')   AS priority_floor,
+                       COALESCE(p.secondary_floor, '')  AS secondary_floor
                 FROM clusters c
                 LEFT JOIN people p ON p.id = c.person_id
                 WHERE c.cluster_id = ?;
@@ -1022,6 +1083,35 @@ class PeopleStore:
 
     def get_stats(self) -> Dict[str, Any]:
         with self._connect() as conn:
+            resident = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM clusters c
+                    JOIN people p ON p.id = c.person_id
+                    WHERE p.hidden = 0 AND p.linked_resident_id IS NOT NULL;
+                    """
+                ).fetchone()[0]
+            )
+            labeled = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM clusters c
+                    JOIN people p ON p.id = c.person_id
+                    WHERE p.hidden = 0 AND p.linked_resident_id IS NULL
+                      AND (TRIM(COALESCE(p.display_name, '')) != '' OR p.verified = 1);
+                    """
+                ).fetchone()[0]
+            )
+            unnamed = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM clusters c
+                    LEFT JOIN people p ON p.id = c.person_id
+                    WHERE COALESCE(p.hidden, 0) = 0 AND p.linked_resident_id IS NULL
+                      AND TRIM(COALESCE(p.display_name, '')) = '' AND COALESCE(p.verified, 0) = 0;
+                    """
+                ).fetchone()[0]
+            )
             named = int(
                 conn.execute(
                     """
@@ -1068,6 +1158,9 @@ class PeopleStore:
                 conn.execute("SELECT COUNT(*) FROM trashed_photos;").fetchone()[0]
             )
         return {
+            "resident_clusters": resident,
+            "labeled_clusters": labeled,
+            "unnamed_clusters": unnamed,
             "named_clusters": named,
             "verified_clusters": verified,
             "hidden_clusters": hidden,

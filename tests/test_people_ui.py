@@ -564,6 +564,12 @@ class TestPeopleHttpApi(unittest.TestCase):
         )
         self.assertEqual(code, 200)
         self.assertTrue(json.loads(raw)["merged"])
+        # Resident clusters are isolated in filter=resident and excluded from filter=labeled.
+        code, raw, _ = self._req("/api/clusters?filter=resident")
+        self.assertEqual(len(json.loads(raw)["items"]), 1)
+        code, raw, _ = self._req("/api/clusters?filter=labeled")
+        self.assertEqual(len(json.loads(raw)["items"]), 0)
+        # Legacy filter=named still includes linked residents for benchmark compatibility.
         code, raw, _ = self._req("/api/clusters?filter=named")
         self.assertEqual(len(json.loads(raw)["items"]), 1)
 
@@ -576,6 +582,41 @@ class TestPeopleHttpApi(unittest.TestCase):
             body={"display_name": "Person B", "verified": True},
         )
         self.assertEqual(code, 200)
+        # Verify verified-without-name also belongs to filter=labeled and leaves filter=unnamed.
+        if len(unnamed) > 1:
+            third_cid = unnamed[1]["cluster_id"]
+            code, _, _ = self._req(
+                f"/api/clusters/{third_cid}/label",
+                method="POST",
+                body={"display_name": "", "verified": True},
+            )
+            self.assertEqual(code, 200)
+            code, raw_vis, _ = self._req("/api/clusters?filter=visible")
+            code, raw_res, _ = self._req("/api/clusters?filter=resident")
+            code, raw_lbl, _ = self._req("/api/clusters?filter=labeled")
+            code, raw_un, _ = self._req("/api/clusters?filter=unnamed")
+            vis_ids = {c["cluster_id"] for c in json.loads(raw_vis)["items"]}
+            res_ids = {c["cluster_id"] for c in json.loads(raw_res)["items"]}
+            lbl_ids = {c["cluster_id"] for c in json.loads(raw_lbl)["items"]}
+            un_ids = {c["cluster_id"] for c in json.loads(raw_un)["items"]}
+            self.assertFalse(res_ids & lbl_ids)
+            self.assertFalse(res_ids & un_ids)
+            self.assertFalse(lbl_ids & un_ids)
+            self.assertEqual(res_ids | lbl_ids | un_ids, vis_ids)
+            self.assertIn(second_cid, lbl_ids)
+            self.assertIn(third_cid, lbl_ids)
+            code, raw_sum, _ = self._req("/api/summary")
+            st = json.loads(raw_sum)["stats"]
+            self.assertEqual(st["resident_clusters"], len(res_ids))
+            self.assertEqual(st["labeled_clusters"], len(lbl_ids))
+            self.assertEqual(st["unnamed_clusters"], len(un_ids))
+            # Restore third_cid back to unverified so downstream benchmark assertions stay identical.
+            code, _, _ = self._req(
+                f"/api/clusters/{third_cid}/label",
+                method="POST",
+                body={"display_name": "", "verified": False},
+            )
+            self.assertEqual(code, 200)
 
         # 6. Benchmark JSON + CSV export
         code, raw, _ = self._req("/api/benchmark?verified_only=1")
@@ -2169,6 +2210,261 @@ class TestPeopleHttpApi(unittest.TestCase):
         # Path traversal on /people-covers/ must be forbidden.
         bad_code, _, _ = self._req("/people-covers/../../etc/passwd")
         self.assertEqual(bad_code, 403)
+
+    def test_cluster_modal_resident_fields_and_face_core_sync(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        # 1. Saving the 5 modal fields into people_labels.db and searching by Resident ID.
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        self.assertEqual(code, 200)
+        items = json.loads(raw)["items"]
+        cid = int(items[0]["cluster_id"])
+
+        code, raw, _ = self._req(
+            f"/api/clusters/{cid}/label",
+            method="POST",
+            body={
+                "display_name": "Tran Thi My Linh",
+                "resident_id_code": "0043",
+                "role": "manager",
+                "priority_floor": "2",
+                "secondary_floor": "B",
+                "note": "Phong ky thuat",
+                "verified": True,
+            },
+        )
+        self.assertEqual(code, 200)
+        detail = json.loads(raw)
+        self.assertEqual(detail["resident_id_code"], "0043")
+        self.assertEqual(detail["role"], "Manager")
+        self.assertEqual(detail["priority_floor"], "2")
+        self.assertEqual(detail["secondary_floor"], "B")
+
+        code, raw, _ = self._req("/api/clusters?min_trips=1&q=0043")
+        self.assertEqual(code, 200)
+        self.assertEqual([int(c["cluster_id"]) for c in json.loads(raw)["items"]], [cid])
+
+        # 2. Stand up an in-process mock face_core HTTP server that mirrors POST/PUT /api/faces
+        #    and simulates add_person --replace wiping source='cabin' embeddings on PUT.
+        resident_db_path = self.paths["resident_db"]
+        mock_faces: list[dict] = []
+        mock_calls: list[tuple[str, str, dict]] = []
+
+        def _floor_to_int(lbl: str) -> int:
+            s = str(lbl or "").strip().upper()
+            if not s:
+                return -1
+            if s == "B":
+                return 0
+            return int(s)
+
+        class MockFaceCoreHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _send(self, status_code: int, payload: dict):
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(status_code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == "/api/faces":
+                    self._send(200, {"status": "true", "data": mock_faces})
+                    return
+                self._send(404, {"status": "false", "mess": "not found"})
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(n).decode("utf-8"))
+                mock_calls.append(("POST", self.path, body))
+                with sqlite3.connect(resident_db_path) as conn:
+                    cur = conn.execute(
+                        "INSERT INTO residents (name, home_floor, secondary_floor, role, ext_id, active) "
+                        "VALUES (?, ?, ?, ?, ?, 1);",
+                        (
+                            body["name"],
+                            _floor_to_int(body["priorityFloor"]),
+                            _floor_to_int(body.get("secondaryFloor", "")),
+                            body["role"].lower().replace(" ", "_"),
+                            body["residentId"],
+                        ),
+                    )
+                    new_rid = int(cur.lastrowid)
+                    vec = np.zeros(512, dtype=np.float32)
+                    vec[10] = 1.0
+                    conn.execute(
+                        "INSERT INTO embeddings (resident_id, source, dim, vector) VALUES (?, 'id_photo', 512, ?);",
+                        (new_rid, vec.tobytes()),
+                    )
+                doc = {
+                    "id": f"676f000000000000000000{len(mock_faces)+1:02d}",
+                    "name": body["name"],
+                    "residentId": body["residentId"],
+                    "role": body["role"],
+                    "priorityFloor": body["priorityFloor"],
+                    "secondaryFloor": body.get("secondaryFloor", ""),
+                    "enroll": {"status": "enrolled", "embeddings": len(body.get("images") or []), "error": None},
+                }
+                mock_faces.append(doc)
+                self._send(201, {"status": "true", "data": doc})
+
+            def do_PUT(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(n).decode("utf-8"))
+                mock_calls.append(("PUT", self.path, body))
+                doc_id = self.path.rsplit("/", 1)[-1]
+                target = next((d for d in mock_faces if d["id"] == doc_id), None)
+                if not target:
+                    self._send(404, {"status": "false", "mess": "not found"})
+                    return
+                old_ext = target["residentId"]
+                target.update(
+                    {
+                        "name": body["name"],
+                        "residentId": body["residentId"],
+                        "role": body["role"],
+                        "priorityFloor": body["priorityFloor"],
+                        "secondaryFloor": body.get("secondaryFloor", ""),
+                    }
+                )
+                # Simulate add_person --replace deleting ALL embeddings (including cabin) then rewriting id_photo.
+                with sqlite3.connect(resident_db_path) as conn:
+                    row = conn.execute(
+                        "SELECT id FROM residents WHERE ext_id = ?;", (old_ext,)
+                    ).fetchone()
+                    rid = int(row[0])
+                    conn.execute(
+                        "UPDATE residents SET name=?, home_floor=?, secondary_floor=?, role=?, ext_id=? WHERE id=?;",
+                        (
+                            body["name"],
+                            _floor_to_int(body["priorityFloor"]),
+                            _floor_to_int(body.get("secondaryFloor", "")),
+                            body["role"].lower().replace(" ", "_"),
+                            body["residentId"],
+                            rid,
+                        ),
+                    )
+                    conn.execute("DELETE FROM embeddings WHERE resident_id = ?;", (rid,))
+                    vec = np.zeros(512, dtype=np.float32)
+                    vec[10] = 1.0
+                    conn.execute(
+                        "INSERT INTO embeddings (resident_id, source, dim, vector) VALUES (?, 'id_photo', 512, ?);",
+                        (rid, vec.tobytes()),
+                    )
+                self._send(200, {"status": "true", "data": target})
+
+        mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockFaceCoreHandler)
+        mock_port = mock_srv.server_address[1]
+        mock_thread = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+        mock_thread.start()
+        self.ctx.face_core_url = f"http://127.0.0.1:{mock_port}"
+        try:
+            # Validation errors return HTTP 400 without calling face_core.
+            code, raw, _ = self._req(
+                f"/api/clusters/{cid}/sync-face-core",
+                method="POST",
+                body={
+                    "name": "Tran Thi My Linh",
+                    "resident_id_code": "bad id!",
+                    "role": "Manager",
+                    "priority_floor": "2",
+                    "secondary_floor": "B",
+                },
+            )
+            self.assertEqual(code, 400)
+            self.assertEqual(json.loads(raw)["error"], "invalid_resident_id")
+
+            code, raw, _ = self._req(
+                f"/api/clusters/{cid}/sync-face-core",
+                method="POST",
+                body={
+                    "name": "Tran Thi My Linh",
+                    "resident_id_code": "0043",
+                    "role": "Manager",
+                    "priority_floor": "2",
+                    "secondary_floor": "2",
+                },
+            )
+            self.assertEqual(code, 400)
+            self.assertEqual(json.loads(raw)["error"], "secondary_floor_same_as_priority")
+
+            # 3. Sync NEW resident with no photos ticked -> auto-uses cluster cover image via POST /api/faces.
+            code, raw, _ = self._req(
+                f"/api/clusters/{cid}/sync-face-core",
+                method="POST",
+                body={
+                    "name": "Tran Thi My Linh",
+                    "resident_id_code": "0043",
+                    "role": "Manager",
+                    "priority_floor": "2",
+                    "secondary_floor": "B",
+                    "note": "Synced from People UI",
+                },
+            )
+            self.assertEqual(code, 200)
+            sync1 = json.loads(raw)
+            self.assertEqual(sync1["action"], "created")
+            self.assertEqual(sync1["images_sent"], 1)
+            new_rid = int(sync1["resident_id"])
+            self.assertEqual(sync1["detail"]["linked_resident_id"], new_rid)
+            self.assertEqual(mock_calls[-1][0], "POST")
+            self.assertEqual(len(mock_calls[-1][2]["images"]), 1)
+            self.assertTrue(mock_calls[-1][2]["images"][0].startswith("data:image/"))
+
+            # Seed a source='cabin' embedding with fixed id=777 on this resident.
+            with sqlite3.connect(resident_db_path) as conn:
+                cvec = np.zeros(512, dtype=np.float32)
+                cvec[11] = 1.0
+                conn.execute(
+                    "INSERT INTO embeddings (id, resident_id, source, dim, vector, quality_score, cabin_id) "
+                    "VALUES (777, ?, 'cabin', 512, ?, 0.88, 2);",
+                    (new_rid, cvec.tobytes()),
+                )
+
+            # 4. Sync UPDATE with no photos ticked -> PUT /api/faces/:id with images=[],
+            #    AND People UI restores cabin embedding id=777 after mock add_person --replace wiped it.
+            code, raw, _ = self._req(
+                f"/api/clusters/{sync1['cluster_id']}/sync-face-core",
+                method="POST",
+                body={
+                    "name": "Tran Thi My Linh Updated",
+                    "resident_id_code": "0043",
+                    "role": "Director",
+                    "priority_floor": "6",
+                    "secondary_floor": "1",
+                },
+            )
+            self.assertEqual(code, 200)
+            sync2 = json.loads(raw)
+            self.assertEqual(sync2["action"], "updated")
+            self.assertEqual(sync2["images_sent"], 0)
+            self.assertEqual(sync2["cabin_restored"], 1)
+            self.assertEqual(mock_calls[-1][0], "PUT")
+            self.assertEqual(mock_calls[-1][2]["images"], [])
+
+            with sqlite3.connect(resident_db_path) as conn:
+                cab_ids = [
+                    int(r[0])
+                    for r in conn.execute(
+                        "SELECT id FROM embeddings WHERE resident_id=? AND source='cabin';",
+                        (new_rid,),
+                    ).fetchall()
+                ]
+                res_row = conn.execute(
+                    "SELECT name, home_floor, secondary_floor, role FROM residents WHERE id=?;",
+                    (new_rid,),
+                ).fetchone()
+            self.assertEqual(cab_ids, [777])
+            self.assertEqual(tuple(res_row), ("Tran Thi My Linh Updated", 6, 1, "director"))
+        finally:
+            mock_srv.shutdown()
+            mock_srv.server_close()
+
+        # residents.db was intentionally updated via mock face_core + cabin restore.
+        self.resident_sha = _sha256(resident_db_path)
 
 
 if __name__ == "__main__":

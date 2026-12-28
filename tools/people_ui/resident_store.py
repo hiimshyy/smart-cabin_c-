@@ -8,10 +8,14 @@ Strictly scoped:
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 import re
 import shutil
 import sqlite3
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import quote
@@ -842,3 +846,265 @@ def delete_resident_cabin_embedding(
             except OSError:
                 pass
     return deleted
+
+
+FACE_CORE_ROLES: Tuple[str, ...] = (
+    "Chairman",
+    "Vice President",
+    "Deputy General Director",
+    "Head",
+    "Director",
+    "Manager",
+    "Specialist",
+    "Team Leader",
+    "Sales",
+    "Engineer",
+    "Staff",
+    "Intern",
+    "VIP",
+    "Guest Regular",
+)
+
+_ROLE_BY_KEY: Dict[str, str] = {
+    r.lower().replace(" ", "_"): r for r in FACE_CORE_ROLES
+}
+_RESIDENT_CODE_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+_FLOOR_LABEL_RE = re.compile(r"^[a-zA-Z0-9-]{1,6}$")
+
+
+def normalize_role_display(raw: Optional[str], *, default: str = "Staff") -> str:
+    """Normalize snake_case or Title Case role into canonical face_core display role."""
+    text = str(raw or "").strip()
+    if not text:
+        return default
+    key = re.sub(r"\s+", "_", text.lower())
+    if key not in _ROLE_BY_KEY:
+        raise ValueError(f"invalid_role:{text}")
+    return _ROLE_BY_KEY[key]
+
+
+def file_to_data_url(path: Path) -> str:
+    ext = path.suffix.lower().lstrip(".")
+    fmt = "jpeg" if ext in ("jpg", "jpeg") else (ext if ext in ("png", "webp", "bmp") else "png")
+    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:image/{fmt};base64,{b64}"
+
+
+def _find_resident_id_by_ext_id(
+    resident_db_path: str | Path, ext_id: str
+) -> Optional[int]:
+    p = Path(resident_db_path)
+    if not p.exists() or not ext_id:
+        return None
+    with open_readonly_sqlite(p) as conn:
+        row = conn.execute(
+            "SELECT id FROM residents WHERE ext_id = ? AND active = 1 ORDER BY id LIMIT 1;",
+            (str(ext_id).strip(),),
+        ).fetchone()
+        return int(row["id"]) if row is not None else None
+
+
+def snapshot_resident_cabin_embeddings(
+    resident_db_path: str | Path, resident_id: int
+) -> List[Dict[str, Any]]:
+    p = Path(resident_db_path)
+    if not p.exists() or resident_id is None:
+        return []
+    with open_readonly_sqlite(p) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, resident_id, source, dim, vector, quality_score, cabin_id, created_at
+            FROM embeddings
+            WHERE resident_id = ? AND source = 'cabin'
+            ORDER BY id ASC;
+            """,
+            (int(resident_id),),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def restore_resident_cabin_embeddings(
+    resident_db_path: str | Path, resident_id: int, rows: List[Dict[str, Any]]
+) -> int:
+    if not rows:
+        return 0
+    rid = int(resident_id)
+    restored = 0
+    with _connect_rw(resident_db_path) as conn:
+        existing_ids = {
+            int(r["id"])
+            for r in conn.execute(
+                "SELECT id FROM embeddings WHERE resident_id = ? AND source = 'cabin';",
+                (rid,),
+            ).fetchall()
+        }
+        for row in rows:
+            eid = int(row["id"])
+            if eid in existing_ids:
+                continue
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO embeddings
+                    (id, resident_id, source, dim, vector, quality_score, cabin_id, created_at)
+                VALUES (?, ?, 'cabin', ?, ?, ?, ?, ?);
+                """,
+                (
+                    eid,
+                    rid,
+                    int(row["dim"]),
+                    row["vector"],
+                    row["quality_score"],
+                    row["cabin_id"],
+                    row["created_at"],
+                ),
+            )
+            if cur.rowcount > 0:
+                restored += 1
+    return restored
+
+
+def _face_core_json_request(
+    base_url: str,
+    method: str,
+    path: str,
+    payload: Optional[Dict[str, Any]] = None,
+    timeout: float = 35.0,
+) -> Tuple[int, Dict[str, Any]]:
+    url = base_url.rstrip("/") + path
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8") or "{}"
+            return int(resp.status), json.loads(raw)
+    except urllib.error.HTTPError as he:
+        raw = he.read().decode("utf-8", errors="replace") if he.fp else "{}"
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            parsed = {"status": "false", "mess": raw or str(he)}
+        return int(he.code), parsed
+    except (urllib.error.URLError, TimeoutError, OSError) as ue:
+        raise ConnectionError(f"face_core_unreachable:{ue}") from ue
+
+
+def sync_person_to_face_core(
+    face_core_url: str,
+    resident_db_path: str | Path,
+    *,
+    name: str,
+    resident_id_code: str,
+    role: str,
+    priority_floor: str,
+    secondary_floor: str = "",
+    image_paths: Optional[List[Path]] = None,
+    fallback_cover_path: Optional[Path] = None,
+    previous_ext_id: Optional[str] = None,
+    existing_resident_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Create or update a resident in face_core (MongoDB + storage + add_person -> residents.db).
+
+    Preserves any existing source='cabin' embeddings in residents.db if face_core's
+    add_person --replace clears them during an update.
+    """
+    clean_name = str(name or "").strip()
+    clean_code = str(resident_id_code or "").strip()
+    clean_role = normalize_role_display(role, default="Staff")
+    clean_pf = str(priority_floor or "").strip()
+    clean_sf = str(secondary_floor or "").strip()
+
+    if not clean_name:
+        raise ValueError("name_required")
+    if not clean_code or not _RESIDENT_CODE_RE.fullmatch(clean_code):
+        raise ValueError("invalid_resident_id")
+    if not clean_pf or not _FLOOR_LABEL_RE.fullmatch(clean_pf):
+        raise ValueError("invalid_priority_floor")
+    if clean_sf:
+        if not _FLOOR_LABEL_RE.fullmatch(clean_sf):
+            raise ValueError("invalid_secondary_floor")
+        if clean_sf.lower() == clean_pf.lower():
+            raise ValueError("secondary_floor_same_as_priority")
+
+    # Fetch existing records from face_core to decide PUT (update) vs POST (create).
+    code_get, res_get = _face_core_json_request(face_core_url, "GET", "/api/faces", timeout=10.0)
+    if code_get >= 400 or str(res_get.get("status", "")).lower() != "true":
+        raise RuntimeError(str(res_get.get("mess") or f"face_core_list_failed:{code_get}"))
+    docs = res_get.get("data") or []
+
+    existing_doc: Optional[Dict[str, Any]] = None
+    prev_clean = str(previous_ext_id or "").strip()
+    if prev_clean:
+        for d in docs:
+            if str(d.get("residentId") or "").strip() == prev_clean:
+                existing_doc = d
+                break
+    if existing_doc is None:
+        for d in docs:
+            if str(d.get("residentId") or "").strip() == clean_code:
+                existing_doc = d
+                break
+
+    selected_paths = [p for p in (image_paths or []) if p is not None and p.is_file()]
+    if existing_doc is None:
+        # New resident requires at least 1 image; auto-use cluster cover when none selected.
+        if not selected_paths and fallback_cover_path is not None and fallback_cover_path.is_file():
+            selected_paths = [fallback_cover_path]
+        if not selected_paths:
+            raise ValueError("image_required_for_new_resident")
+
+    data_urls = [file_to_data_url(p) for p in selected_paths]
+    payload: Dict[str, Any] = {
+        "name": clean_name,
+        "residentId": clean_code,
+        "role": clean_role,
+        "priorityFloor": clean_pf,
+        "secondaryFloor": clean_sf,
+        "images": data_urls,
+    }
+
+    # Snapshot existing source='cabin' embeddings before PUT so add_person --replace cannot wipe them.
+    cabin_backup_rid = existing_resident_id
+    if cabin_backup_rid is None and existing_doc is not None:
+        lookup_ext = str(existing_doc.get("residentId") or clean_code).strip()
+        cabin_backup_rid = _find_resident_id_by_ext_id(resident_db_path, lookup_ext)
+    cabin_snapshot = (
+        snapshot_resident_cabin_embeddings(resident_db_path, cabin_backup_rid)
+        if cabin_backup_rid is not None
+        else []
+    )
+
+    if existing_doc is not None:
+        mongo_id = str(existing_doc["id"])
+        http_code, resp = _face_core_json_request(
+            face_core_url, "PUT", f"/api/faces/{quote(mongo_id, safe='')}", payload
+        )
+        action = "updated"
+    else:
+        http_code, resp = _face_core_json_request(face_core_url, "POST", "/api/faces", payload)
+        action = "created"
+
+    if http_code >= 400 or str(resp.get("status", "")).lower() != "true":
+        mess = str(resp.get("mess") or f"face_core_error:{http_code}")
+        raise RuntimeError(mess)
+
+    face_obj = resp.get("data") or {}
+    resolved_rid = _find_resident_id_by_ext_id(resident_db_path, clean_code) or cabin_backup_rid
+    cabin_restored = 0
+    if resolved_rid is not None and cabin_snapshot:
+        cabin_restored = restore_resident_cabin_embeddings(
+            resident_db_path, resolved_rid, cabin_snapshot
+        )
+
+    return {
+        "ok": True,
+        "action": action,
+        "face": face_obj,
+        "resident_id": resolved_rid,
+        "images_sent": len(data_urls),
+        "cabin_restored": cabin_restored,
+        "enroll": face_obj.get("enroll") or {},
+    }

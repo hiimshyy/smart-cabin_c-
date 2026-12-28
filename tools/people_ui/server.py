@@ -63,7 +63,9 @@ if __package__ in (None, ""):
         delete_resident_cabin_embedding,
         find_resident_fallback_cover_url,
         list_residents_with_cabin_embeddings,
+        normalize_role_display,
         promote_visitors_to_resident,
+        sync_person_to_face_core,
     )
     from tools.people_ui.store import PeopleStore
 else:
@@ -103,7 +105,9 @@ else:
         delete_resident_cabin_embedding,
         find_resident_fallback_cover_url,
         list_residents_with_cabin_embeddings,
+        normalize_role_display,
         promote_visitors_to_resident,
+        sync_person_to_face_core,
     )
     from .store import PeopleStore
 
@@ -206,6 +210,7 @@ class PeopleAppContext:
         cabin_faces_dir: Optional[Path] = None,
         id_faces_dir: Optional[Path] = None,
         covers_dir: Optional[Path] = None,
+        face_core_url: Optional[str] = None,
         auth_user: str = "admin",
         auth_password: str = "",
         initial_threshold: float = 0.48,
@@ -230,6 +235,12 @@ class PeopleAppContext:
             else os.environ.get("FACE_STORAGE_DIR", "/home/orangepi/faces")
         )
         self.id_faces_dir: Optional[Path] = Path(raw_id_dir) if raw_id_dir else None
+        raw_fc_url = (
+            face_core_url
+            if face_core_url is not None
+            else os.environ.get("FACE_CORE_URL", "http://127.0.0.1:3010")
+        )
+        self.face_core_url: str = str(raw_fc_url or "").strip()
         self.auth_user = auth_user
         self.auth_password = auth_password
         self.store = PeopleStore(self.labels_db)
@@ -399,11 +410,24 @@ class PeopleAppContext:
         if rid is not None and int(rid) in res_map:
             r = res_map[int(rid)]
             out["linked_resident_name"] = r["name"]
+            out["linked_resident_ext_id"] = str(r.get("ext_id") or "")
+            try:
+                out["linked_resident_role"] = normalize_role_display(r.get("role"), default="Staff")
+            except ValueError:
+                out["linked_resident_role"] = str(r.get("role") or "Staff")
+            hf_lbl = str(r.get("home_floor_label") or "")
+            sf_lbl = str(r.get("secondary_floor_label") or "")
+            out["linked_resident_home_floor_label"] = "" if hf_lbl == "-" else hf_lbl
+            out["linked_resident_secondary_floor_label"] = "" if sf_lbl == "-" else sf_lbl
             out["linked_resident_floors"] = (
                 f"{r['home_floor_label']}/{r['secondary_floor_label']}"
             )
         else:
             out["linked_resident_name"] = None
+            out["linked_resident_ext_id"] = None
+            out["linked_resident_role"] = None
+            out["linked_resident_home_floor_label"] = None
+            out["linked_resident_secondary_floor_label"] = None
             out["linked_resident_floors"] = None
 
         rtrips = (
@@ -1185,6 +1209,13 @@ def make_handler(ctx: PeopleAppContext):
                             if existing_res_person is not None
                             else []
                         )
+                        role_arg = body.get("role")
+                        if role_arg is not None and str(role_arg).strip():
+                            try:
+                                role_arg = normalize_role_display(role_arg, default="")
+                            except ValueError as ve:
+                                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(ve)})
+                                return
                         pid = ctx.store.create_or_update_person(
                             person_id=target_pid,
                             display_name=body.get("display_name"),
@@ -1193,6 +1224,10 @@ def make_handler(ctx: PeopleAppContext):
                             linked_resident_id=linked_res,
                             clear_resident_link=clear_res,
                             verified=verified_val,
+                            resident_id_code=body.get("resident_id_code"),
+                            role=role_arg,
+                            priority_floor=body.get("priority_floor"),
+                            secondary_floor=body.get("secondary_floor"),
                         )
                         ctx.store.assign_visitors_to_person(member_vids, pid)
                         ctx.store.set_cluster_person(cid, pid)
@@ -1249,6 +1284,170 @@ def make_handler(ctx: PeopleAppContext):
                             ctx.snapshot_labeled_person_covers(cluster_ids=[cid])
                             detail = ctx.get_cluster_detail(cid)
                     self._send_json(HTTPStatus.OK, detail)
+                    return
+
+                m_sync_fc = re.fullmatch(r"/api/clusters/(\d+)/sync-face-core", path)
+                if m_sync_fc:
+                    cid = int(m_sync_fc.group(1))
+                    if not ctx.face_core_url:
+                        self._send_json(
+                            HTTPStatus.SERVICE_UNAVAILABLE, {"error": "face_core_not_configured"}
+                        )
+                        return
+                    req_tks = [str(k) for k in dict.fromkeys(body.get("trip_keys", [])) if k]
+                    with ctx.lock:
+                        c = ctx.store.get_cluster(cid)
+                        if not c:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"error": "cluster_not_found"})
+                            return
+                        res_map = ctx._resident_lookup()
+                        existing_rid = (
+                            int(c["linked_resident_id"])
+                            if c.get("linked_resident_id") is not None
+                            else None
+                        )
+                        prev_ext_id = (
+                            str(res_map[existing_rid].get("ext_id") or "")
+                            if (existing_rid is not None and existing_rid in res_map)
+                            else ""
+                        )
+                        selected_files: List[Path] = []
+                        if req_tks:
+                            trips_map = lookup_trips_by_keys(ctx.traffic_db, req_tks)
+                            for tk in req_tks:
+                                info = trips_map.get(tk)
+                                fp = str(info.get("face_image") or "") if info else ""
+                                if not fp:
+                                    continue
+                                raw_p = Path(fp)
+                                cand = (
+                                    raw_p.resolve()
+                                    if raw_p.is_absolute()
+                                    else (ctx.faces_dir / raw_p).resolve()
+                                )
+                                try:
+                                    cand.relative_to(ctx.faces_dir)
+                                    if cand.is_file():
+                                        selected_files.append(cand)
+                                except (ValueError, OSError):
+                                    continue
+                        fallback_cover: Optional[Path] = None
+                        cov_raw = str(c.get("cover_image") or "")
+                        if cov_raw:
+                            cp = Path(cov_raw)
+                            cand_cov = (
+                                cp.resolve()
+                                if cp.is_absolute()
+                                else (ctx.faces_dir / cp).resolve()
+                            )
+                            try:
+                                cand_cov.relative_to(ctx.faces_dir)
+                                if cand_cov.is_file():
+                                    fallback_cover = cand_cov
+                            except (ValueError, OSError):
+                                pass
+                        if fallback_cover is None and c.get("person_id") is not None:
+                            for ext in _COVER_EXTS:
+                                pc = ctx.covers_dir / f"person_{int(c['person_id'])}{ext}"
+                                if pc.is_file():
+                                    fallback_cover = pc
+                                    break
+
+                    try:
+                        sync_res = sync_person_to_face_core(
+                            ctx.face_core_url,
+                            ctx.resident_db,
+                            name=str(body.get("name") or body.get("display_name") or ""),
+                            resident_id_code=str(
+                                body.get("resident_id_code") or body.get("residentId") or ""
+                            ),
+                            role=str(body.get("role") or "Staff"),
+                            priority_floor=str(
+                                body.get("priority_floor") or body.get("priorityFloor") or ""
+                            ),
+                            secondary_floor=str(
+                                body.get("secondary_floor") or body.get("secondaryFloor") or ""
+                            ),
+                            image_paths=selected_files,
+                            fallback_cover_path=fallback_cover,
+                            previous_ext_id=prev_ext_id,
+                            existing_resident_id=existing_rid,
+                        )
+                    except ValueError as ve:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(ve)})
+                        return
+                    except ConnectionError as ce:
+                        self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(ce)})
+                        return
+                    except RuntimeError as re_err:
+                        self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(re_err)})
+                        return
+
+                    clean_name = str(body.get("name") or body.get("display_name") or "").strip()
+                    clean_code = str(
+                        body.get("resident_id_code") or body.get("residentId") or ""
+                    ).strip()
+                    clean_role = normalize_role_display(body.get("role"), default="Staff")
+                    clean_pf = str(
+                        body.get("priority_floor") or body.get("priorityFloor") or ""
+                    ).strip()
+                    clean_sf = str(
+                        body.get("secondary_floor") or body.get("secondaryFloor") or ""
+                    ).strip()
+                    note_arg = body.get("note")
+
+                    with ctx.lock:
+                        resolved_rid = sync_res.get("resident_id")
+                        keep_cid = cid
+                        merged = False
+                        if resolved_rid is not None:
+                            link_res = ctx.link_cluster_to_resident(
+                                cid, int(resolved_rid), display_name_fallback=clean_name
+                            )
+                            keep_cid = int(link_res["cluster_id"])
+                            merged = bool(link_res["merged"])
+                            ctx.store.create_or_update_person(
+                                person_id=int(link_res["person_id"]),
+                                display_name=clean_name,
+                                note=note_arg,
+                                verified=True,
+                                resident_id_code=clean_code,
+                                role=clean_role,
+                                priority_floor=clean_pf,
+                                secondary_floor=clean_sf,
+                            )
+                        else:
+                            c_now = ctx.store.get_cluster(cid)
+                            if c_now:
+                                pid = ctx.store.create_or_update_person(
+                                    person_id=c_now["person_id"],
+                                    display_name=clean_name,
+                                    note=note_arg,
+                                    verified=True,
+                                    resident_id_code=clean_code,
+                                    role=clean_role,
+                                    priority_floor=clean_pf,
+                                    secondary_floor=clean_sf,
+                                )
+                                member_vids = [int(m["visitor_id"]) for m in c_now["members"]]
+                                ctx.store.assign_visitors_to_person(member_vids, pid)
+                                ctx.store.set_cluster_person(cid, pid)
+                        ctx.snapshot_labeled_person_covers(cluster_ids=[keep_cid])
+                        detail = ctx.get_cluster_detail(keep_cid)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "action": sync_res["action"],
+                            "resident_id": sync_res.get("resident_id"),
+                            "cluster_id": keep_cid,
+                            "merged": merged,
+                            "images_sent": sync_res["images_sent"],
+                            "cabin_restored": sync_res["cabin_restored"],
+                            "enroll": sync_res.get("enroll") or {},
+                            "detail": detail,
+                        },
+                    )
                     return
 
                 m_split = re.fullmatch(r"/api/clusters/(\d+)/split", path)
