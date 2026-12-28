@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 struct sqlite3;
@@ -117,7 +118,13 @@ public:
     bool insert_batch(const TrafficWriteBatch& batch, std::string* error_out = nullptr);
 
     bool purge_expired(std::int64_t now_ms, int traffic_retention_days, int visitor_retention_days,
-                       TrafficPurgeResult& result, std::string* error_out = nullptr);
+                       TrafficPurgeResult& result, std::string* error_out = nullptr,
+                       const std::unordered_set<std::int64_t>* protected_visitors = nullptr);
+
+    bool collect_protected_face_images(const std::unordered_set<std::int64_t>& protected_visitors,
+                                       const std::unordered_set<std::int64_t>& protected_residents,
+                                       std::unordered_set<std::string>&        out_paths,
+                                       std::string*                            error_out = nullptr) const;
 
     // Visitor gallery persistence API
     bool load_active_visitors(std::vector<VisitorRecord>& out, int expected_dim = 512) const;

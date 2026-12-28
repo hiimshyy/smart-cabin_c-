@@ -21,7 +21,7 @@ import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 # Support direct execution (`python3 tools/people_ui/server.py`) and package import.
@@ -43,6 +43,7 @@ if __package__ in (None, ""):
         load_active_residents,
         load_active_visitors,
         refresh_cluster_in_place,
+        repair_missing_cluster_covers,
         resolve_resident_for_cluster_label,
         run_clustering,
     )
@@ -60,6 +61,7 @@ if __package__ in (None, ""):
     from tools.people_ui.resident_store import (
         batch_promote_linked_residents,
         delete_resident_cabin_embedding,
+        find_resident_fallback_cover_url,
         list_residents_with_cabin_embeddings,
         promote_visitors_to_resident,
     )
@@ -81,6 +83,7 @@ else:
         load_active_residents,
         load_active_visitors,
         refresh_cluster_in_place,
+        repair_missing_cluster_covers,
         resolve_resident_for_cluster_label,
         run_clustering,
     )
@@ -98,6 +101,7 @@ else:
     from .resident_store import (
         batch_promote_linked_residents,
         delete_resident_cabin_embedding,
+        find_resident_fallback_cover_url,
         list_residents_with_cabin_embeddings,
         promote_visitors_to_resident,
     )
@@ -105,9 +109,12 @@ else:
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+_COVER_EXTS = (".png", ".jpg", ".jpeg")
 
 
-def to_face_url(face_image: Optional[str], faces_dir: Path) -> Optional[str]:
+def to_face_url(
+    face_image: Optional[str], faces_dir: Path, *, check_exists: bool = True
+) -> Optional[str]:
     """Convert an absolute or relative face_image DB path into a safe /faces/... URL."""
     if not face_image:
         return None
@@ -116,8 +123,76 @@ def to_face_url(face_image: Optional[str], faces_dir: Path) -> Optional[str]:
     try:
         candidate = raw.resolve() if raw.is_absolute() else (root / raw).resolve()
         rel = candidate.relative_to(root)
+        if check_exists and not candidate.is_file():
+            return None
         return "/faces/" + rel.as_posix()
     except (ValueError, OSError):
+        return None
+
+
+def find_person_cover_url(
+    covers_dir: Optional[Path], person_id: Optional[int]
+) -> Optional[str]:
+    """Return /people-covers/person_<id>.<ext> if a persistent cover snapshot exists."""
+    if covers_dir is None or person_id is None:
+        return None
+    pid = int(person_id)
+    for ext in _COVER_EXTS:
+        p = covers_dir / f"person_{pid}{ext}"
+        try:
+            if p.is_file():
+                return f"/people-covers/person_{pid}{ext}"
+        except OSError:
+            continue
+    return None
+
+
+def snapshot_person_cover(
+    covers_dir: Path,
+    person_id: int,
+    face_image: Optional[str],
+    faces_dir: Path,
+    *,
+    force: bool = False,
+) -> Optional[Path]:
+    """Persist a copy of a labeled/verified person's cover image under covers_dir."""
+    if not face_image:
+        return None
+    pid = int(person_id)
+    if not force and find_person_cover_url(covers_dir, pid) is not None:
+        return None
+    raw = Path(face_image)
+    root = faces_dir.resolve()
+    try:
+        src = raw.resolve() if raw.is_absolute() else (root / raw).resolve()
+        src.relative_to(root)
+        if not src.is_file():
+            return None
+    except (ValueError, OSError):
+        return None
+    ext = src.suffix.lower()
+    if ext not in _COVER_EXTS:
+        return None
+    try:
+        covers_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(covers_dir, 0o700)
+        except OSError:
+            pass
+        dst = covers_dir / f"person_{pid}{ext}"
+        tmp = covers_dir / f".person_{pid}.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp.write_bytes(src.read_bytes())
+        os.replace(tmp, dst)
+        for other_ext in _COVER_EXTS:
+            if other_ext != ext:
+                stale = covers_dir / f"person_{pid}{other_ext}"
+                if stale.is_file():
+                    try:
+                        stale.unlink()
+                    except OSError:
+                        pass
+        return dst
+    except OSError:
         return None
 
 
@@ -130,6 +205,7 @@ class PeopleAppContext:
         faces_dir: Path,
         cabin_faces_dir: Optional[Path] = None,
         id_faces_dir: Optional[Path] = None,
+        covers_dir: Optional[Path] = None,
         auth_user: str = "admin",
         auth_password: str = "",
         initial_threshold: float = 0.48,
@@ -142,6 +218,11 @@ class PeopleAppContext:
             Path(cabin_faces_dir).resolve()
             if cabin_faces_dir is not None
             else (self.resident_db.resolve().parent / "resident_cabin_faces")
+        )
+        self.covers_dir = (
+            Path(covers_dir).resolve()
+            if covers_dir is not None
+            else (self.labels_db.resolve().parent / "people_covers")
         )
         raw_id_dir = (
             id_faces_dir
@@ -165,6 +246,45 @@ class PeopleAppContext:
                 since_date=str(meta.get("since_date", "") or "") if meta else "",
                 min_det_score=float(meta.get("min_det_score", 0.0)) if meta else 0.0,
             )
+        if self.traffic_db.exists():
+            repair_missing_cluster_covers(self.traffic_db, self.store, self.faces_dir)
+        self.snapshot_labeled_person_covers()
+
+    def snapshot_labeled_person_covers(
+        self,
+        cluster_ids: Optional[Iterable[int]] = None,
+        *,
+        force: bool = False,
+    ) -> int:
+        """Back up cover images of Verified, named, or resident-linked people under covers_dir."""
+        cid_filter = {int(c) for c in cluster_ids} if cluster_ids is not None else None
+        saved = 0
+        for row in self.store.list_cluster_options():
+            cid = int(row["cluster_id"])
+            if cid_filter is not None and cid not in cid_filter:
+                continue
+            pid = row.get("person_id")
+            if pid is None:
+                continue
+            is_labeled = (
+                int(row.get("verified") or 0) == 1
+                or bool(str(row.get("display_name") or "").strip())
+                or row.get("linked_resident_id") is not None
+            )
+            if not is_labeled:
+                continue
+            if (
+                snapshot_person_cover(
+                    self.covers_dir,
+                    int(pid),
+                    row.get("cover_image"),
+                    self.faces_dir,
+                    force=force,
+                )
+                is not None
+            ):
+                saved += 1
+        return saved
 
     def check_auth(self, header: Optional[str]) -> bool:
         if not self.auth_password:
@@ -262,6 +382,7 @@ class PeopleAppContext:
                 person_id_override=int(pid),
                 force_person_id=True,
             )
+        self.snapshot_labeled_person_covers(cluster_ids=[keep_cid])
         return {"person_id": pid, "cluster_id": keep_cid, "merged": merged}
 
     def decorate_cluster(
@@ -304,7 +425,22 @@ class PeopleAppContext:
                     max(int(cur_last), max(r_times)) if cur_last else max(r_times)
                 )
             if not out.get("cover_url"):
-                out["cover_url"] = to_face_url(rtrips[0].get("face_image"), self.faces_dir)
+                for rt in rtrips:
+                    rt_url = to_face_url(rt.get("face_image"), self.faces_dir)
+                    if rt_url:
+                        out["cover_url"] = rt_url
+                        break
+        if not out.get("cover_url"):
+            out["cover_url"] = find_person_cover_url(self.covers_dir, out.get("person_id"))
+        if not out.get("cover_url") and rid is not None and int(rid) in res_map:
+            r = res_map[int(rid)]
+            out["cover_url"] = find_resident_fallback_cover_url(
+                self.cabin_faces_dir,
+                self.id_faces_dir,
+                int(rid),
+                ext_id=str(r.get("ext_id") or ""),
+                home_floor_label=str(r.get("home_floor_label") or ""),
+            )
         return out
 
     def recluster_with_current_meta(self) -> Dict[str, Any]:
@@ -326,6 +462,15 @@ class PeopleAppContext:
         c = self.store.get_cluster(cluster_id)
         if not c:
             return None
+        if c.get("cover_image") and to_face_url(c.get("cover_image"), self.faces_dir) is None:
+            if repair_missing_cluster_covers(
+                self.traffic_db,
+                self.store,
+                self.faces_dir,
+                cluster_ids=[cluster_id],
+                res_trips_map=res_trips_map,
+            ):
+                c = self.store.get_cluster(cluster_id) or c
         res_map = self._resident_lookup()
         out = self.decorate_cluster(c, res_map, res_trips_map=res_trips_map)
         visitors = load_active_visitors(
@@ -600,6 +745,11 @@ def make_handler(ctx: PeopleAppContext):
                     ctx.cabin_faces_dir, path[len("/cabin-faces/") :], cache=True
                 )
                 return
+            if path.startswith("/people-covers/"):
+                self._serve_file_under(
+                    ctx.covers_dir, path[len("/people-covers/") :], cache=True
+                )
+                return
             if path.startswith("/id-faces/"):
                 rel = path[len("/id-faces/") :]
                 ext = Path(unquote(rel)).suffix.lower()
@@ -637,6 +787,26 @@ def make_handler(ctx: PeopleAppContext):
                             limit=limit,
                             offset=offset,
                         )
+                        stale_cids = [
+                            int(r["cluster_id"])
+                            for r in rows
+                            if r.get("cover_image")
+                            and to_face_url(r.get("cover_image"), ctx.faces_dir) is None
+                        ]
+                        if stale_cids and repair_missing_cluster_covers(
+                            ctx.traffic_db,
+                            ctx.store,
+                            ctx.faces_dir,
+                            cluster_ids=stale_cids,
+                            res_trips_map=res_trips_map,
+                        ):
+                            rows, total = ctx.store.list_clusters(
+                                min_trips=min_trips,
+                                filter_mode=filter_mode,
+                                query=query,
+                                limit=limit,
+                                offset=offset,
+                            )
                         res_map = ctx._resident_lookup()
                     items = [
                         ctx.decorate_cluster(r, res_map, res_trips_map=res_trips_map)
@@ -652,6 +822,20 @@ def make_handler(ctx: PeopleAppContext):
                     with ctx.lock:
                         res_trips_map = ctx.sync_resident_clusters()
                         rows = ctx.store.list_cluster_options()
+                        stale_cids = [
+                            int(r["cluster_id"])
+                            for r in rows
+                            if r.get("cover_image")
+                            and to_face_url(r.get("cover_image"), ctx.faces_dir) is None
+                        ]
+                        if stale_cids and repair_missing_cluster_covers(
+                            ctx.traffic_db,
+                            ctx.store,
+                            ctx.faces_dir,
+                            cluster_ids=stale_cids,
+                            res_trips_map=res_trips_map,
+                        ):
+                            rows = ctx.store.list_cluster_options()
                         res_map = ctx._resident_lookup()
                     items = []
                     for r in rows:
@@ -675,7 +859,21 @@ def make_handler(ctx: PeopleAppContext):
                                 "member_count": int(r["member_count"]),
                                 "verified": int(r["verified"]),
                                 "hidden": int(r["hidden"]),
-                                "cover_url": to_face_url(r.get("cover_image"), ctx.faces_dir),
+                                "cover_url": to_face_url(r.get("cover_image"), ctx.faces_dir)
+                                or find_person_cover_url(ctx.covers_dir, r.get("person_id"))
+                                or (
+                                    find_resident_fallback_cover_url(
+                                        ctx.cabin_faces_dir,
+                                        ctx.id_faces_dir,
+                                        int(rid),
+                                        ext_id=str(res_map[int(rid)].get("ext_id") or ""),
+                                        home_floor_label=str(
+                                            res_map[int(rid)].get("home_floor_label") or ""
+                                        ),
+                                    )
+                                    if (rid is not None and int(rid) in res_map)
+                                    else None
+                                ),
                             }
                         )
                     self._send_json(HTTPStatus.OK, {"items": items, "total": len(items)})
@@ -1040,6 +1238,7 @@ def make_handler(ctx: PeopleAppContext):
                                 person_id_override=int(pid),
                                 force_person_id=True,
                             )
+                            ctx.snapshot_labeled_person_covers(cluster_ids=[keep_cid])
                             detail = {
                                 "ok": True,
                                 "merged": True,
@@ -1047,6 +1246,7 @@ def make_handler(ctx: PeopleAppContext):
                                 "cluster_id": keep_cid,
                             }
                         else:
+                            ctx.snapshot_labeled_person_covers(cluster_ids=[cid])
                             detail = ctx.get_cluster_detail(cid)
                     self._send_json(HTTPStatus.OK, detail)
                     return
@@ -1664,6 +1864,22 @@ def make_handler(ctx: PeopleAppContext):
                         except ValueError as ve:
                             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(ve)})
                             return
+                        cropped_fp = str(
+                            (lookup_trips_by_keys(ctx.traffic_db, [tk]).get(tk) or {}).get(
+                                "face_image"
+                            )
+                            or ""
+                        )
+                        if cropped_fp:
+                            affected = [
+                                int(r["cluster_id"])
+                                for r in ctx.store.list_cluster_options()
+                                if str(r.get("cover_image") or "") == cropped_fp
+                            ]
+                            if affected:
+                                ctx.snapshot_labeled_person_covers(
+                                    cluster_ids=affected, force=True
+                                )
                     self._send_json(HTTPStatus.OK, res)
                     return
 
@@ -2013,6 +2229,7 @@ def make_handler(ctx: PeopleAppContext):
                         fp = str(info["face_image"])
                         ctx.store.set_person_cover(int(pid), fp)
                         ctx.store.set_cluster_cover(cid, fp)
+                        ctx.snapshot_labeled_person_covers(cluster_ids=[cid], force=True)
                         detail = ctx.get_cluster_detail(cid)
                     self._send_json(HTTPStatus.OK, detail)
                     return

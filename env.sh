@@ -114,6 +114,7 @@ export FACE_TRAFFIC_DB="${FACE_TRAFFIC_DB-}"
 export FACE_ELEVATOR_SLAVE="${FACE_ELEVATOR_SLAVE:-$FACE_CABIN_ID}"
 export FACE_TRAFFIC_VISITOR_REID="${FACE_TRAFFIC_VISITOR_REID:-0}"
 export FACE_TRAFFIC_SAVE_FACES="${FACE_TRAFFIC_SAVE_FACES:-off}"
+export FACE_TRAFFIC_FACE_RETENTION_DAYS="${FACE_TRAFFIC_FACE_RETENTION_DAYS:-90}"
 export FACE_TRAFFIC_FLOOR_MIN="${FACE_TRAFFIC_FLOOR_MIN:-0}"
 export FACE_TRAFFIC_FLOOR_MAX="${FACE_TRAFFIC_FLOOR_MAX:-9}"
 
@@ -201,6 +202,7 @@ face_cabin() {
                       --elevator-slave "$FACE_ELEVATOR_SLAVE"
                       --traffic-visitor-reid "$FACE_TRAFFIC_VISITOR_REID"
                       --traffic-save-faces "$FACE_TRAFFIC_SAVE_FACES"
+                      --face-retention-days "$FACE_TRAFFIC_FACE_RETENTION_DAYS"
                       --traffic-floor-min "$FACE_TRAFFIC_FLOOR_MIN"
                       --traffic-floor-max "$FACE_TRAFFIC_FLOOR_MAX")
     fi

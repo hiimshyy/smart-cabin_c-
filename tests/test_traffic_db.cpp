@@ -5,6 +5,7 @@
 #include <sstream>
 #include <string>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 #include "match_engine.h"
@@ -234,10 +235,42 @@ int main(int argc, char** argv) {
     std::int64_t vis_old = -1, emb_old = -1;
     CHECK(tdb.create_visitor(now_ms, make_unit_vec(8, 4), 0.6f, vis_old, emb_old),
           "create old visitor");
+    std::int64_t vis_prot = -1, emb_prot = -1;
+    CHECK(tdb.create_visitor(now_ms, make_unit_vec(8, 5), 0.8f, vis_prot, emb_prot),
+          "create old protected visitor");
+    TrafficWriteBatch prot_batch;
+    PassengerTripRecord prot_trip;
+    prot_trip.trip_key      = "tr-prot-old";
+    prot_trip.cabin_id      = 2;
+    prot_trip.entered_at_ms = static_cast<double>(now_ms);
+    prot_trip.exited_at_ms  = static_cast<double>(now_ms + 5000);
+    prot_trip.identity_kind = "visitor";
+    prot_trip.visitor_id    = vis_prot;
+    prot_trip.face_image    = "/tmp/prot_face.png";
+    prot_trip.confidence    = "high";
+    prot_batch.trips.push_back(prot_trip);
+    CHECK(tdb.insert_batch(prot_batch, &err), "insert protected visitor trip");
+
+    std::unordered_set<std::int64_t> prot_vids = {vis_prot};
+    std::unordered_set<std::int64_t> prot_rids;
+    std::unordered_set<std::string>  prot_paths;
+    CHECK(tdb.collect_protected_face_images(prot_vids, prot_rids, prot_paths, &err) &&
+              prot_paths.count("/tmp/prot_face.png") == 1,
+          "collect_protected_face_images returns protected visitor face image");
+
     TrafficPurgeResult purge_res;
-    CHECK(tdb.purge_expired(now_ms + 100LL * 86400000LL, 30, 90, purge_res, &err) &&
+    CHECK(tdb.purge_expired(now_ms + 100LL * 86400000LL, 30, 90, purge_res, &err, &prot_vids) &&
               purge_res.rows_deleted >= 5 && purge_res.visitors_expired == 1,
-          "purge removes expired traffic rows and expires old visitors");
+          "purge removes expired traffic rows and expires unprotected old visitors only");
+
+    VisitorShowResult prot_after;
+    CHECK(tdb.show_visitor(vis_prot, prot_after) && prot_after.summary.status == "active" &&
+              !prot_after.embeddings.empty(),
+          "protected visitor remains active with embeddings after purge");
+    std::unordered_set<std::string> prot_paths_after;
+    CHECK(tdb.collect_protected_face_images(prot_vids, prot_rids, prot_paths_after, &err) &&
+              prot_paths_after.count("/tmp/prot_face.png") == 1,
+          "protected visitor passenger_trips row survives traffic retention purge");
 
     tdb.close();
     std::string rm_cmd = "rm -rf '" + base_dir + "'";

@@ -7,6 +7,8 @@
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_set>
+#include <utime.h>
 #include <vector>
 
 #include "traffic_log_writer.h"
@@ -318,6 +320,183 @@ void test_resident_trip_saves_png_and_embedding_when_save_all(const std::string&
     }
 }
 
+void test_protected_labels_never_pruned(const std::string& schema_path,
+                                        const std::string& base_dir) {
+    const std::string db_path     = base_dir + "/prot_traffic.db";
+    const std::string faces_dir   = base_dir + "/prot_faces";
+    const std::string labels_path = base_dir + "/people_labels.db";
+
+    const std::int64_t t0_ms = 1700000000000LL;
+    double             sim_wall_ms = static_cast<double>(t0_ms);
+
+    TrafficLogWriterConfig cfg;
+    cfg.db_path                = db_path;
+    cfg.schema_sql_path        = schema_path;
+    cfg.face_dir               = faces_dir;
+    cfg.labels_db_path         = labels_path;
+    cfg.save_faces             = TrafficSaveFaces::All;
+    cfg.visitor_reid           = true;
+    cfg.recog_dim              = 4;
+    cfg.face_retention_days    = 30;
+    cfg.visitor_retention_days = 90;
+    cfg.traffic_retention_days = 100;
+    cfg.face_max_total_bytes   = 1; // tiny cap verifies protected files are immune to size cap too
+    cfg.steady_clock_fn        = []() { return 0.0; };
+    cfg.system_clock_fn        = [&]() { return sim_wall_ms; };
+    cfg.free_space_fn          = [](const std::string&, std::uint64_t& free_bytes) {
+        free_bytes = 8000ULL * 1024ULL * 1024ULL;
+        return true;
+    };
+
+    auto make_basis_sample = [](int hot_idx, float quality) {
+        FaceSample s;
+        s.embedding.assign(4, 0.0f);
+        s.embedding[static_cast<std::size_t>(hot_idx)] = 1.0f;
+        s.quality                                      = quality;
+        s.crop_w                                       = 112;
+        s.crop_h                                       = 112;
+        s.crop_bgr_112.assign(112 * 112 * 3, static_cast<std::uint8_t>(60 + hot_idx * 40));
+        return s;
+    };
+
+    {
+        TrafficLogWriter writer(cfg);
+        CHECK(writer.start(), "protected-retention writer starts");
+
+        TripAssemblerOutput out;
+        auto add_visitor_trip = [&](const char* key, int hot_idx) {
+            PassengerTripRecord tr;
+            tr.trip_key      = key;
+            tr.cabin_id      = 2;
+            tr.entered_at_ms = 1000.0 + hot_idx * 100.0;
+            tr.exited_at_ms  = 2000.0 + hot_idx * 100.0;
+            tr.identity_kind = "visitor";
+            tr.confidence    = "high";
+            tr.face_samples.push_back(make_basis_sample(hot_idx, 0.9f));
+            out.completed_trips.push_back(std::move(tr));
+        };
+        add_visitor_trip("tr-ver", 0);
+        add_visitor_trip("tr-named", 1);
+        add_visitor_trip("tr-stranger", 2);
+
+        PassengerTripRecord rtr;
+        rtr.trip_key      = "tr-res";
+        rtr.cabin_id      = 2;
+        rtr.entered_at_ms = 1500.0;
+        rtr.exited_at_ms  = 2500.0;
+        rtr.identity_kind = "resident";
+        rtr.resident_id   = 6;
+        rtr.confidence    = "high";
+        rtr.face_samples.push_back(make_basis_sample(3, 0.9f));
+        out.completed_trips.push_back(std::move(rtr));
+
+        writer.enqueue_assembler_output(out);
+        writer.close();
+    }
+
+    auto query_trip = [&](const char* key, std::int64_t& vid_out, std::string& img_out) {
+        vid_out = -1;
+        img_out.clear();
+        sqlite3* db = nullptr;
+        if (sqlite3_open(db_path.c_str(), &db) != SQLITE_OK) return;
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT visitor_id, face_image FROM passenger_trips WHERE trip_key=?;",
+                               -1, &st, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC);
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                if (sqlite3_column_type(st, 0) != SQLITE_NULL) {
+                    vid_out = sqlite3_column_int64(st, 0);
+                }
+                const unsigned char* s = sqlite3_column_text(st, 1);
+                if (s) img_out = reinterpret_cast<const char*>(s);
+            }
+            sqlite3_finalize(st);
+        }
+        sqlite3_close(db);
+    };
+
+    std::int64_t vid_ver = -1, vid_named = -1, vid_stranger = -1, vid_res = -1;
+    std::string  fp_ver, fp_named, fp_stranger, fp_res;
+    query_trip("tr-ver", vid_ver, fp_ver);
+    query_trip("tr-named", vid_named, fp_named);
+    query_trip("tr-stranger", vid_stranger, fp_stranger);
+    query_trip("tr-res", vid_res, fp_res);
+    CHECK(vid_ver > 0 && vid_named > 0 && vid_stranger > 0 && !fp_ver.empty() &&
+              !fp_named.empty() && !fp_stranger.empty() && !fp_res.empty(),
+          "all 4 test trips saved visitor IDs and face PNGs");
+
+    // Backdate every PNG's mtime to t0 so all 4 appear 120 days old at purge time.
+    struct utimbuf old_ts {};
+    old_ts.actime  = static_cast<std::time_t>(t0_ms / 1000);
+    old_ts.modtime = static_cast<std::time_t>(t0_ms / 1000);
+    for (const std::string& p : {fp_ver, fp_named, fp_stranger, fp_res}) {
+        ::utime(p.c_str(), &old_ts);
+    }
+
+    // Build people_labels.db: vid_ver (verified=1), vid_named (display_name set), vid_stranger (unlabeled).
+    sqlite3* ldb = nullptr;
+    CHECK(sqlite3_open(labels_path.c_str(), &ldb) == SQLITE_OK, "create synthetic people_labels.db");
+    const char* lschema =
+        "CREATE TABLE people (id INTEGER PRIMARY KEY, display_name TEXT NOT NULL DEFAULT '', "
+        "linked_resident_id INTEGER, verified INTEGER NOT NULL DEFAULT 0, "
+        "cover_image_override TEXT NOT NULL DEFAULT '');"
+        "CREATE TABLE clusters (cluster_id INTEGER PRIMARY KEY, person_id INTEGER, cover_image TEXT);"
+        "CREATE TABLE cluster_members (cluster_id INTEGER NOT NULL, visitor_id INTEGER NOT NULL);"
+        "CREATE TABLE visitor_overrides (visitor_id INTEGER PRIMARY KEY, person_id INTEGER);";
+    CHECK(sqlite3_exec(ldb, lschema, nullptr, nullptr, nullptr) == SQLITE_OK,
+          "init synthetic people_labels schema");
+    const std::string ldata =
+        "INSERT INTO people (id, display_name, linked_resident_id, verified) VALUES "
+        "(1, '', NULL, 1), (2, 'Labeled Guest', NULL, 0), (3, '', NULL, 0);"
+        "INSERT INTO clusters (cluster_id, person_id, cover_image) VALUES (10, 1, ''), (30, 3, '');"
+        "INSERT INTO cluster_members (cluster_id, visitor_id) VALUES "
+        "(10, " + std::to_string(vid_ver) + "), (30, " + std::to_string(vid_stranger) + ");"
+        "INSERT INTO visitor_overrides (visitor_id, person_id) VALUES (" +
+        std::to_string(vid_named) + ", 2);";
+    CHECK(sqlite3_exec(ldb, ldata.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK,
+          "populate synthetic people_labels rows");
+    sqlite3_close(ldb);
+
+    // Advance simulated clock by 120 days (past face=30d, visitor=90d, traffic=100d) and purge.
+    sim_wall_ms = static_cast<double>(t0_ms + 120LL * 86400000LL);
+    {
+        TrafficLogWriter writer2(cfg);
+        CHECK(writer2.start(), "purge writer starts");
+        writer2.request_purge_now();
+        writer2.close();
+    }
+
+    auto file_exists = [](const std::string& p) {
+        struct stat st {};
+        return ::stat(p.c_str(), &st) == 0;
+    };
+    CHECK(file_exists(fp_ver), "verified person face PNG is NEVER pruned");
+    CHECK(file_exists(fp_named), "named person face PNG is NEVER pruned");
+    CHECK(file_exists(fp_res), "recognized resident face PNG is NEVER pruned");
+    CHECK(!file_exists(fp_stranger), "unlabeled stranger face PNG IS pruned past retention");
+
+    auto visitor_status = [&](std::int64_t vid) -> std::string {
+        std::string out;
+        sqlite3*    db = nullptr;
+        if (sqlite3_open(db_path.c_str(), &db) != SQLITE_OK) return out;
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT status FROM visitors WHERE id=?;", -1, &st, nullptr) ==
+            SQLITE_OK) {
+            sqlite3_bind_int64(st, 1, static_cast<sqlite3_int64>(vid));
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                const unsigned char* s = sqlite3_column_text(st, 0);
+                if (s) out = reinterpret_cast<const char*>(s);
+            }
+            sqlite3_finalize(st);
+        }
+        sqlite3_close(db);
+        return out;
+    };
+    CHECK(visitor_status(vid_ver) == "active", "verified visitor stays active past 90d");
+    CHECK(visitor_status(vid_named) == "active", "named visitor stays active past 90d");
+    CHECK(visitor_status(vid_stranger) == "expired", "unlabeled stranger expires past 90d");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -329,6 +508,7 @@ int main(int argc, char** argv) {
     test_queue_overflow_and_flush_on_close(schema_path, base_dir);
     test_disk_guard_and_face_jpeg_permissions(schema_path, base_dir);
     test_resident_trip_saves_png_and_embedding_when_save_all(schema_path, base_dir);
+    test_protected_labels_never_pruned(schema_path, base_dir);
 
     const std::string rm_cmd = "rm -rf '" + base_dir + "'";
     std::system(rm_cmd.c_str());

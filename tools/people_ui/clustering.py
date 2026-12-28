@@ -100,6 +100,23 @@ def _decode_vec(blob: bytes, expected_dim: int = 512) -> Optional[np.ndarray]:
     return vec / norm
 
 
+def is_existing_face_file(
+    face_image: Optional[str], faces_dir: Optional[str | Path] = None
+) -> bool:
+    """Return True iff face_image points to an existing file on disk."""
+    if not face_image:
+        return False
+    raw = Path(face_image)
+    try:
+        if raw.is_absolute():
+            return raw.is_file()
+        if faces_dir is not None:
+            return (Path(faces_dir) / raw).is_file()
+        return raw.is_file()
+    except OSError:
+        return False
+
+
 def format_floor_label(floor: Optional[int]) -> str:
     if floor is None or floor < 0:
         return "-"
@@ -231,7 +248,11 @@ def load_active_visitors(
             if has_img:
                 visitors[vid]["_kept_face_trips"] += 1
             visitors[vid]["trips"].append(trip)
-            if trip.get("face_image") and not visitors[vid]["cover_image"]:
+            if (
+                trip.get("face_image")
+                and not visitors[vid]["cover_image"]
+                and is_existing_face_file(trip["face_image"])
+            ):
                 visitors[vid]["cover_image"] = trip["face_image"]
             dscore = trip.get("face_det_score")
             if dscore is not None:
@@ -383,6 +404,7 @@ def ensure_resident_clusters(
             best_trip = max(
                 trips,
                 key=lambda t: (
+                    1 if is_existing_face_file(t.get("face_image")) else 0,
                     float(t.get("face_quality") if t.get("face_quality") is not None else 0.0),
                     float(t.get("face_sharpness") if t.get("face_sharpness") is not None else 0.0),
                     int(t.get("entered_at_ms") or 0),
@@ -1440,7 +1462,7 @@ def compute_merge_suggestions(
 
         def sample_images(mids: Set[int], cover: Optional[str]) -> List[str]:
             imgs: List[str] = []
-            if cover:
+            if cover and is_existing_face_file(cover):
                 imgs.append(cover)
             ordered = sorted(
                 mids,
@@ -1449,11 +1471,24 @@ def compute_merge_suggestions(
             )
             for v in ordered:
                 img = visitors[v]["cover_image"]
-                if img and img not in imgs:
+                if img and is_existing_face_file(img) and img not in imgs:
                     imgs.append(img)
                 if len(imgs) >= 4:
                     break
             return imgs
+
+        samples_a = sample_images(set_a, ca["cover_image"])
+        samples_b = sample_images(set_b, cb["cover_image"])
+        cov_a = (
+            ca["cover_image"]
+            if is_existing_face_file(ca["cover_image"])
+            else (samples_a[0] if samples_a else None)
+        )
+        cov_b = (
+            cb["cover_image"]
+            if is_existing_face_file(cb["cover_image"])
+            else (samples_b[0] if samples_b else None)
+        )
 
         suggestions.append(
             {
@@ -1463,8 +1498,8 @@ def compute_merge_suggestions(
                     "display_name": ca["display_name"],
                     "trip_count": ca["trip_count"],
                     "member_count": ca["member_count"],
-                    "cover_image": ca["cover_image"],
-                    "sample_images": sample_images(set_a, ca["cover_image"]),
+                    "cover_image": cov_a,
+                    "sample_images": samples_a,
                     "top_floor_out": ca["top_floor_out"],
                 },
                 "cluster_b": {
@@ -1472,8 +1507,8 @@ def compute_merge_suggestions(
                     "display_name": cb["display_name"],
                     "trip_count": cb["trip_count"],
                     "member_count": cb["member_count"],
-                    "cover_image": cb["cover_image"],
-                    "sample_images": sample_images(set_b, cb["cover_image"]),
+                    "cover_image": cov_b,
+                    "sample_images": samples_b,
                     "top_floor_out": cb["top_floor_out"],
                 },
             }
@@ -1537,6 +1572,18 @@ def compute_resident_suggestions(
 
         if best_rid >= 0:
             res = res_by_id[best_rid]
+            cov_img = c["cover_image"]
+            if not is_existing_face_file(cov_img):
+                cov_img = None
+                for m in sorted(
+                    mids,
+                    key=lambda v: (visitors[v]["cover_quality"], visitors[v]["trip_count"]),
+                    reverse=True,
+                ):
+                    cand = visitors[m].get("cover_image")
+                    if cand and is_existing_face_file(cand):
+                        cov_img = cand
+                        break
             suggestions.append(
                 {
                     "similarity": round(best_sim, 4),
@@ -1545,7 +1592,7 @@ def compute_resident_suggestions(
                         "display_name": c["display_name"],
                         "trip_count": c["trip_count"],
                         "member_count": c["member_count"],
-                        "cover_image": c["cover_image"],
+                        "cover_image": cov_img,
                         "top_floor_out": c["top_floor_out"],
                     },
                     "resident": {
@@ -1563,3 +1610,160 @@ def compute_resident_suggestions(
 
     suggestions.sort(key=lambda x: (-x["similarity"], -x["cluster"]["trip_count"]))
     return suggestions[:limit]
+
+
+def repair_missing_cluster_covers(
+    traffic_db_path: str | Path,
+    store: PeopleStore,
+    faces_dir: str | Path,
+    cluster_ids: Optional[Iterable[int]] = None,
+    res_trips_map: Optional[Dict[int, List[Dict[str, Any]]]] = None,
+) -> int:
+    """Replace stale cluster cover_image paths whose files were purged on disk.
+
+    Picks the best surviving non-trashed face photo from the cluster's member
+    visitor trips (or linked resident trips), updating clusters.cover_image in
+    people_labels.db without touching traffic.db.
+    """
+    faces_root = Path(faces_dir).resolve()
+    cid_filter = {int(c) for c in cluster_ids} if cluster_ids is not None else None
+    options = store.list_cluster_options()
+    stale: List[Dict[str, Any]] = []
+    for row in options:
+        cid = int(row["cluster_id"])
+        if cid_filter is not None and cid not in cid_filter:
+            continue
+        if is_existing_face_file(row.get("cover_image"), faces_root):
+            continue
+        stale.append(row)
+    if not stale:
+        return 0
+
+    people_map = store.get_people()
+    trashed_keys = store.get_trashed_trip_keys()
+    trashed_imgs = {
+        str(r["face_image"]) for r in store.get_trashed_photos() if r.get("face_image")
+    }
+    members_map = store.get_all_cluster_members()
+
+    repaired = 0
+    need_db: List[Dict[str, Any]] = []
+    for row in stale:
+        cid = int(row["cluster_id"])
+        pid = row.get("person_id")
+        if pid is not None and int(pid) in people_map:
+            ov = str(people_map[int(pid)].get("cover_image_override") or "")
+            if ov and ov not in trashed_imgs and is_existing_face_file(ov, faces_root):
+                store.set_cluster_cover(cid, ov)
+                repaired += 1
+                continue
+        need_db.append(row)
+
+    if not need_db or not Path(traffic_db_path).exists():
+        return repaired
+
+    needed_vids: Set[int] = set()
+    needed_rids: Set[int] = set()
+    for row in need_db:
+        cid = int(row["cluster_id"])
+        needed_vids.update(members_map.get(cid, []))
+        rid = row.get("linked_resident_id")
+        if rid is not None and res_trips_map is None:
+            needed_rids.add(int(rid))
+
+    # Best surviving (face_quality, entered_at_ms, face_image) per visitor_id / resident_id.
+    best_by_vid: Dict[int, Tuple[float, int, str]] = {}
+    best_by_rid: Dict[int, Tuple[float, int, str]] = {}
+
+    if needed_vids or needed_rids:
+        with open_readonly_sqlite(traffic_db_path) as conn:
+            tcols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(passenger_trips);").fetchall()
+            }
+            sel_q = "face_quality" if "face_quality" in tcols else "NULL AS face_quality"
+            if needed_vids:
+                vlist = sorted(needed_vids)
+                for i in range(0, len(vlist), 500):
+                    chunk = vlist[i : i + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    for r in conn.execute(
+                        f"SELECT trip_key, visitor_id, entered_at_ms, face_image, {sel_q} "
+                        f"FROM passenger_trips "
+                        f"WHERE visitor_id IN ({ph}) "
+                        f"AND face_image IS NOT NULL AND face_image != '';",
+                        chunk,
+                    ):
+                        tk = str(r["trip_key"] or "")
+                        fp = str(r["face_image"] or "")
+                        if not fp or tk in trashed_keys or fp in trashed_imgs:
+                            continue
+                        if not is_existing_face_file(fp, faces_root):
+                            continue
+                        vid = int(r["visitor_id"])
+                        score = (
+                            float(r["face_quality"]) if r["face_quality"] is not None else 0.0,
+                            int(r["entered_at_ms"] or 0),
+                        )
+                        prev = best_by_vid.get(vid)
+                        if prev is None or score > (prev[0], prev[1]):
+                            best_by_vid[vid] = (score[0], score[1], fp)
+            if needed_rids and "resident_id" in tcols:
+                rlist = sorted(needed_rids)
+                for i in range(0, len(rlist), 500):
+                    chunk = rlist[i : i + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    for r in conn.execute(
+                        f"SELECT trip_key, resident_id, entered_at_ms, face_image, {sel_q} "
+                        f"FROM passenger_trips "
+                        f"WHERE resident_id IN ({ph}) "
+                        f"AND face_image IS NOT NULL AND face_image != '';",
+                        chunk,
+                    ):
+                        tk = str(r["trip_key"] or "")
+                        fp = str(r["face_image"] or "")
+                        if not fp or tk in trashed_keys or fp in trashed_imgs:
+                            continue
+                        if not is_existing_face_file(fp, faces_root):
+                            continue
+                        rid = int(r["resident_id"])
+                        score = (
+                            float(r["face_quality"]) if r["face_quality"] is not None else 0.0,
+                            int(r["entered_at_ms"] or 0),
+                        )
+                        prev = best_by_rid.get(rid)
+                        if prev is None or score > (prev[0], prev[1]):
+                            best_by_rid[rid] = (score[0], score[1], fp)
+
+    if res_trips_map is not None:
+        for rid, trips in res_trips_map.items():
+            for t in trips:
+                tk = str(t.get("trip_key") or "")
+                fp = str(t.get("face_image") or "")
+                if not fp or tk in trashed_keys or fp in trashed_imgs:
+                    continue
+                if not is_existing_face_file(fp, faces_root):
+                    continue
+                score = (
+                    float(t["face_quality"]) if t.get("face_quality") is not None else 0.0,
+                    int(t.get("entered_at_ms") or 0),
+                )
+                prev = best_by_rid.get(int(rid))
+                if prev is None or score > (prev[0], prev[1]):
+                    best_by_rid[int(rid)] = (score[0], score[1], fp)
+
+    for row in need_db:
+        cid = int(row["cluster_id"])
+        best: Optional[Tuple[float, int, str]] = None
+        for vid in members_map.get(cid, []):
+            cand = best_by_vid.get(vid)
+            if cand is not None and (best is None or (cand[0], cand[1]) > (best[0], best[1])):
+                best = cand
+        if best is None:
+            rid = row.get("linked_resident_id")
+            if rid is not None:
+                best = best_by_rid.get(int(rid))
+        if best is not None:
+            store.set_cluster_cover(cid, best[2])
+            repaired += 1
+
+    return repaired

@@ -33,11 +33,15 @@ def _resolve_under_faces_dir(face_image: str, faces_dir: Path) -> Optional[Path]
         return None
 
 
-def _to_face_url(face_image: Optional[str], faces_dir: Path) -> Optional[str]:
+def _to_face_url(
+    face_image: Optional[str], faces_dir: Path, *, check_exists: bool = True
+) -> Optional[str]:
     if not face_image:
         return None
     target = _resolve_under_faces_dir(face_image, faces_dir)
     if target is None:
+        return None
+    if check_exists and not target.is_file():
         return None
     try:
         rel = target.relative_to(faces_dir.resolve())
@@ -164,6 +168,10 @@ def list_photos(
                         continue
 
             fp = str(row["face_image"])
+            if not trashed_only:
+                target_file = _resolve_under_faces_dir(fp, faces_dir)
+                if target_file is None or not target_file.is_file():
+                    continue
             if ext_clean == "png" and not fp.lower().endswith(".png"):
                 continue
             if ext_clean == "jpg" and not fp.lower().endswith((".jpg", ".jpeg")):

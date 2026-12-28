@@ -553,7 +553,8 @@ bool TrafficDB::delete_chunk_by_key(const char* table, const char* key_col,
 
 bool TrafficDB::purge_expired(std::int64_t now_ms, int traffic_retention_days,
                               int visitor_retention_days, TrafficPurgeResult& result,
-                              std::string* error_out) {
+                              std::string*                            error_out,
+                              const std::unordered_set<std::int64_t>* protected_visitors) {
     result = TrafficPurgeResult{};
     if (!db_) {
         if (error_out) *error_out = "db not open";
@@ -581,10 +582,78 @@ bool TrafficDB::purge_expired(std::int64_t now_ms, int traffic_retention_days,
                              result.rows_deleted, error_out)) {
         return false;
     }
-    if (!delete_chunk_by_key("passenger_trips", "trip_key",
-                             "COALESCE(exited_at_ms, entered_at_ms) < ?", traffic_cutoff,
-                             result.rows_deleted, error_out)) {
-        return false;
+    if (protected_visitors == nullptr) {
+        if (!delete_chunk_by_key("passenger_trips", "trip_key",
+                                 "COALESCE(exited_at_ms, entered_at_ms) < ?", traffic_cutoff,
+                                 result.rows_deleted, error_out)) {
+            return false;
+        }
+    } else {
+        // Keep passenger_trips rows belonging to labeled/verified visitors or recognized residents.
+        std::int64_t last_rowid = 0;
+        while (true) {
+            if (!exec_sql(db_, "BEGIN IMMEDIATE;", error_out)) return false;
+            StmtGuard sel;
+            if (sqlite3_prepare_v2(
+                    db_,
+                    "SELECT rowid, visitor_id, resident_id FROM passenger_trips "
+                    "WHERE COALESCE(exited_at_ms, entered_at_ms) < ? AND rowid > ? "
+                    "ORDER BY rowid ASC LIMIT 500;",
+                    -1, sel.put(), nullptr) != SQLITE_OK) {
+                if (error_out) *error_out = sqlite3_errmsg(db_);
+                exec_sql(db_, "ROLLBACK;");
+                return false;
+            }
+            sqlite3_bind_int64(sel.get(), 1, static_cast<sqlite3_int64>(traffic_cutoff));
+            sqlite3_bind_int64(sel.get(), 2, static_cast<sqlite3_int64>(last_rowid));
+            std::vector<std::int64_t> rowids_to_delete;
+            int                       raw_count = 0;
+            int                       rc        = SQLITE_OK;
+            while ((rc = sqlite3_step(sel.get())) == SQLITE_ROW) {
+                ++raw_count;
+                const std::int64_t rowid = sqlite3_column_int64(sel.get(), 0);
+                last_rowid               = rowid;
+                bool keep                = false;
+                if (sqlite3_column_type(sel.get(), 1) != SQLITE_NULL) {
+                    const std::int64_t vid = sqlite3_column_int64(sel.get(), 1);
+                    if (protected_visitors->count(vid) > 0) keep = true;
+                }
+                if (!keep && sqlite3_column_type(sel.get(), 2) != SQLITE_NULL) {
+                    const std::int64_t rid = sqlite3_column_int64(sel.get(), 2);
+                    if (rid > 0) keep = true;
+                }
+                if (!keep) rowids_to_delete.push_back(rowid);
+            }
+            if (rc != SQLITE_DONE) {
+                if (error_out) *error_out = sqlite3_errmsg(db_);
+                exec_sql(db_, "ROLLBACK;");
+                return false;
+            }
+            if (!rowids_to_delete.empty()) {
+                StmtGuard del;
+                if (sqlite3_prepare_v2(db_, "DELETE FROM passenger_trips WHERE rowid=?;", -1,
+                                       del.put(), nullptr) != SQLITE_OK) {
+                    if (error_out) *error_out = sqlite3_errmsg(db_);
+                    exec_sql(db_, "ROLLBACK;");
+                    return false;
+                }
+                for (std::int64_t rid : rowids_to_delete) {
+                    del.reset();
+                    sqlite3_bind_int64(del.get(), 1, static_cast<sqlite3_int64>(rid));
+                    if (sqlite3_step(del.get()) != SQLITE_DONE) {
+                        if (error_out) *error_out = sqlite3_errmsg(db_);
+                        exec_sql(db_, "ROLLBACK;");
+                        return false;
+                    }
+                }
+            }
+            if (!exec_sql(db_, "COMMIT;", error_out)) {
+                exec_sql(db_, "ROLLBACK;");
+                return false;
+            }
+            result.rows_deleted += static_cast<std::int64_t>(rowids_to_delete.size());
+            if (raw_count < 500) break;
+        }
     }
     if (!delete_chunk_by_key("car_calls", "call_key",
                              "COALESCE(cleared_at_ms, registered_at_ms) < ?", traffic_cutoff,
@@ -598,51 +667,63 @@ bool TrafficDB::purge_expired(std::int64_t now_ms, int traffic_retention_days,
     }
 
     // Expire visitors past visitor_retention_days in batches of 500, deleting their embeddings.
+    // Protected visitors (labeled/verified/resident-linked) are never expired.
+    std::int64_t last_vid = 0;
     while (true) {
         if (!exec_sql(db_, "BEGIN IMMEDIATE;", error_out)) return false;
         StmtGuard sel;
         if (sqlite3_prepare_v2(
                 db_,
-                "SELECT id FROM visitors WHERE status='active' AND last_seen_ms < ? LIMIT 500;", -1,
-                sel.put(), nullptr) != SQLITE_OK) {
+                "SELECT id FROM visitors WHERE status='active' AND last_seen_ms < ? AND id > ? "
+                "ORDER BY id ASC LIMIT 500;",
+                -1, sel.put(), nullptr) != SQLITE_OK) {
             if (error_out) *error_out = sqlite3_errmsg(db_);
             exec_sql(db_, "ROLLBACK;");
             return false;
         }
         sqlite3_bind_int64(sel.get(), 1, static_cast<sqlite3_int64>(visitor_cutoff));
+        sqlite3_bind_int64(sel.get(), 2, static_cast<sqlite3_int64>(last_vid));
         std::vector<std::int64_t> ids;
-        while (sqlite3_step(sel.get()) == SQLITE_ROW) {
-            ids.push_back(sqlite3_column_int64(sel.get(), 0));
+        int                       raw_count = 0;
+        int                       rc        = SQLITE_OK;
+        while ((rc = sqlite3_step(sel.get())) == SQLITE_ROW) {
+            ++raw_count;
+            const std::int64_t vid = sqlite3_column_int64(sel.get(), 0);
+            last_vid               = vid;
+            if (protected_visitors && protected_visitors->count(vid) > 0) continue;
+            ids.push_back(vid);
         }
-        if (ids.empty()) {
-            exec_sql(db_, "COMMIT;");
-            break;
-        }
-
-        StmtGuard upd_vis;
-        StmtGuard del_emb;
-        if (sqlite3_prepare_v2(db_, "UPDATE visitors SET status='expired' WHERE id=?;", -1,
-                               upd_vis.put(), nullptr) != SQLITE_OK ||
-            sqlite3_prepare_v2(db_, "DELETE FROM visitor_embeddings WHERE visitor_id=?;", -1,
-                               del_emb.put(), nullptr) != SQLITE_OK) {
+        if (rc != SQLITE_DONE) {
             if (error_out) *error_out = sqlite3_errmsg(db_);
             exec_sql(db_, "ROLLBACK;");
             return false;
         }
-        for (std::int64_t vid : ids) {
-            upd_vis.reset();
-            sqlite3_bind_int64(upd_vis.get(), 1, static_cast<sqlite3_int64>(vid));
-            if (sqlite3_step(upd_vis.get()) != SQLITE_DONE) {
+        if (!ids.empty()) {
+            StmtGuard upd_vis;
+            StmtGuard del_emb;
+            if (sqlite3_prepare_v2(db_, "UPDATE visitors SET status='expired' WHERE id=?;", -1,
+                                   upd_vis.put(), nullptr) != SQLITE_OK ||
+                sqlite3_prepare_v2(db_, "DELETE FROM visitor_embeddings WHERE visitor_id=?;", -1,
+                                   del_emb.put(), nullptr) != SQLITE_OK) {
                 if (error_out) *error_out = sqlite3_errmsg(db_);
                 exec_sql(db_, "ROLLBACK;");
                 return false;
             }
-            del_emb.reset();
-            sqlite3_bind_int64(del_emb.get(), 1, static_cast<sqlite3_int64>(vid));
-            if (sqlite3_step(del_emb.get()) != SQLITE_DONE) {
-                if (error_out) *error_out = sqlite3_errmsg(db_);
-                exec_sql(db_, "ROLLBACK;");
-                return false;
+            for (std::int64_t vid : ids) {
+                upd_vis.reset();
+                sqlite3_bind_int64(upd_vis.get(), 1, static_cast<sqlite3_int64>(vid));
+                if (sqlite3_step(upd_vis.get()) != SQLITE_DONE) {
+                    if (error_out) *error_out = sqlite3_errmsg(db_);
+                    exec_sql(db_, "ROLLBACK;");
+                    return false;
+                }
+                del_emb.reset();
+                sqlite3_bind_int64(del_emb.get(), 1, static_cast<sqlite3_int64>(vid));
+                if (sqlite3_step(del_emb.get()) != SQLITE_DONE) {
+                    if (error_out) *error_out = sqlite3_errmsg(db_);
+                    exec_sql(db_, "ROLLBACK;");
+                    return false;
+                }
             }
         }
         if (!exec_sql(db_, "COMMIT;", error_out)) {
@@ -650,9 +731,49 @@ bool TrafficDB::purge_expired(std::int64_t now_ms, int traffic_retention_days,
             return false;
         }
         result.visitors_expired += static_cast<std::int64_t>(ids.size());
-        if (ids.size() < 500) break;
+        if (raw_count < 500) break;
     }
 
+    return true;
+}
+
+bool TrafficDB::collect_protected_face_images(
+    const std::unordered_set<std::int64_t>& protected_visitors,
+    const std::unordered_set<std::int64_t>& protected_residents,
+    std::unordered_set<std::string>& out_paths, std::string* error_out) const {
+    if (!db_) {
+        if (error_out) *error_out = "db not open";
+        return false;
+    }
+    StmtGuard st;
+    if (sqlite3_prepare_v2(
+            db_,
+            "SELECT visitor_id, resident_id, face_image FROM passenger_trips "
+            "WHERE face_image IS NOT NULL AND face_image != '';",
+            -1, st.put(), nullptr) != SQLITE_OK) {
+        if (error_out) *error_out = sqlite3_errmsg(db_);
+        return false;
+    }
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(st.get())) == SQLITE_ROW) {
+        bool keep = false;
+        if (sqlite3_column_type(st.get(), 0) != SQLITE_NULL) {
+            const std::int64_t vid = sqlite3_column_int64(st.get(), 0);
+            if (protected_visitors.count(vid) > 0) keep = true;
+        }
+        if (!keep && sqlite3_column_type(st.get(), 1) != SQLITE_NULL) {
+            const std::int64_t rid = sqlite3_column_int64(st.get(), 1);
+            if (protected_residents.count(rid) > 0 || rid > 0) keep = true;
+        }
+        if (keep) {
+            const std::string fp = col_text(st.get(), 2);
+            if (!fp.empty()) out_paths.insert(fp);
+        }
+    }
+    if (rc != SQLITE_DONE) {
+        if (error_out) *error_out = sqlite3_errmsg(db_);
+        return false;
+    }
     return true;
 }
 

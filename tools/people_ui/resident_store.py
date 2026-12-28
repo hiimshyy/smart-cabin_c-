@@ -44,6 +44,8 @@ def _to_face_url(face_image: Optional[str], faces_dir: Optional[str | Path]) -> 
     try:
         candidate = raw.resolve() if raw.is_absolute() else (root / raw).resolve()
         rel = candidate.relative_to(root)
+        if not candidate.is_file():
+            return None
         return "/faces/" + quote(rel.as_posix(), safe="/")
     except (ValueError, OSError):
         return None
@@ -153,6 +155,36 @@ def _find_cabin_face_url(cabin_faces_dir: Path, resident_id: int, emb_id: int) -
         if p.is_file():
             return f"/cabin-faces/{int(resident_id)}/emb_{int(emb_id)}{ext}"
     return None
+
+
+def find_resident_fallback_cover_url(
+    cabin_faces_dir: Optional[str | Path],
+    id_faces_dir: Optional[str | Path],
+    resident_id: int,
+    ext_id: str = "",
+    home_floor_label: str = "",
+) -> Optional[str]:
+    """Return a surviving cabin face or registered ID photo URL for a linked resident."""
+    if cabin_faces_dir:
+        rdir = Path(cabin_faces_dir) / str(int(resident_id))
+        if rdir.is_dir():
+            candidates: List[Tuple[int, str]] = []
+            try:
+                for entry in rdir.iterdir():
+                    if not entry.is_file() or entry.suffix.lower() not in (".png", ".jpg"):
+                        continue
+                    m = re.fullmatch(r"emb_(\d+)\.(png|jpg)", entry.name, re.IGNORECASE)
+                    if m:
+                        candidates.append((int(m.group(1)), entry.name))
+            except OSError:
+                pass
+            if candidates:
+                candidates.sort(key=lambda x: x[0], reverse=True)
+                return f"/cabin-faces/{int(resident_id)}/{candidates[0][1]}"
+    id_urls = find_resident_id_photo_urls(
+        id_faces_dir, ext_id=ext_id, home_floor_label=home_floor_label, max_photos=1
+    )
+    return id_urls[0] if id_urls else None
 
 
 def list_residents_with_cabin_embeddings(

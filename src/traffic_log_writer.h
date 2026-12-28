@@ -16,12 +16,14 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 struct TrafficLogWriterConfig {
     std::string          db_path;
     std::string          schema_sql_path = "db/traffic_schema.sql";
-    std::string          face_dir; // empty => <db_dir>/traffic_faces
+    std::string          face_dir;       // empty => <db_dir>/traffic_faces
+    std::string          labels_db_path; // empty => <db_dir>/people_labels.db (read-only)
     std::string          session_key             = "0000000000000001";
     std::int64_t         session_started_wall_ms = 0;
     int                  cabin_id                = 2;
@@ -101,7 +103,8 @@ private:
     void        refresh_disk_guard(double steady_now, bool force);
     void        run_purge(double steady_now);
     std::string maybe_save_face_jpeg(PassengerTripRecord& trip);
-    void        prune_face_files(std::int64_t wall_now_ms);
+    void        prune_face_files(std::int64_t                           wall_now_ms,
+                                 const std::unordered_set<std::string>& protected_keys);
 
     TrafficLogWriterConfig config_;
     TrafficDB              db_;

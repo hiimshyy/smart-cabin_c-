@@ -2076,6 +2076,100 @@ class TestPeopleHttpApi(unittest.TestCase):
         # traffic.db remained untouched; residents.db was intentionally updated in step 7.
         self.resident_sha = _sha256(self.paths["resident_db"])
 
+    def test_purged_face_files_auto_repair_covers_and_filter_gallery(self):
+        # Find the cluster containing visitors 1 and 2 (both have image files v1.jpg & v2.jpg).
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        self.assertEqual(code, 200)
+        items = json.loads(raw)["items"]
+        cid_a = None
+        cid_b = None
+        for it in items:
+            code, d_raw, _ = self._req(f"/api/clusters/{it['cluster_id']}")
+            self.assertEqual(code, 200)
+            vids = {int(m["visitor_id"]) for m in json.loads(d_raw)["members"]}
+            if {1, 2}.issubset(vids):
+                cid_a = int(it["cluster_id"])
+            if {3, 4}.issubset(vids):
+                cid_b = int(it["cluster_id"])
+        self.assertIsNotNone(cid_a)
+        self.assertIsNotNone(cid_b)
+
+        # Simulate 30-day face_retention purge deleting the cover file of cluster A (v1.jpg),
+        # while v2.jpg in the same cluster still exists on disk.
+        day_dir = self.paths["faces_dir"] / "2026-12-01"
+        v1_path = day_dir / "v1.jpg"
+        v2_path = day_dir / "v2.jpg"
+        self.assertTrue(v1_path.is_file() and v2_path.is_file())
+        self.assertIsNone(to_face_url(str(day_dir / "nonexistent.jpg"), self.paths["faces_dir"]))
+        v1_path.unlink()
+
+        # /api/clusters must auto-repair cid_a's cover to v2.jpg and serve HTTP 200.
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        self.assertEqual(code, 200)
+        c_a = next(c for c in json.loads(raw)["items"] if int(c["cluster_id"]) == cid_a)
+        self.assertIsNotNone(c_a["cover_url"])
+        self.assertTrue(c_a["cover_url"].endswith("/v2.jpg"))
+        img_code, img_bytes, _ = self._req(c_a["cover_url"])
+        self.assertEqual(img_code, 200)
+        self.assertGreater(len(img_bytes), 0)
+
+        # Gallery /api/photos must exclude deleted v1.jpg so no broken 404 cards appear.
+        code, raw, _ = self._req("/api/photos?limit=200")
+        self.assertEqual(code, 200)
+        photo_urls = [p["image_url"] for p in json.loads(raw)["items"]]
+        self.assertFalse(any(u and u.endswith("/v1.jpg") for u in photo_urls))
+        self.assertTrue(any(u and u.endswith("/v2.jpg") for u in photo_urls))
+
+        # Delete ALL traffic_faces of cluster B (v3.png & v4.png):
+        # Unlinked -> cover_url must become None (never a 404 URL).
+        (day_dir / "v3.png").unlink()
+        (day_dir / "v4.png").unlink()
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        self.assertEqual(code, 200)
+        c_b = next(c for c in json.loads(raw)["items"] if int(c["cluster_id"]) == cid_b)
+        self.assertIsNone(c_b["cover_url"])
+
+        # Link cluster B to resident #10 and place a saved cabin face under resident_cabin_faces/10/:
+        # cover_url must fall back to /cabin-faces/10/emb_99.png (HTTP 200).
+        cabin_dir = self.paths["resident_db"].parent / "resident_cabin_faces" / "10"
+        cabin_dir.mkdir(parents=True, exist_ok=True)
+        (cabin_dir / "emb_99.png").write_bytes(v2_path.read_bytes())
+        code, _, _ = self._req(
+            f"/api/clusters/{cid_b}/label",
+            method="POST",
+            body={"display_name": "Resident Alpha", "linked_resident_id": 10},
+        )
+        self.assertEqual(code, 200)
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        self.assertEqual(code, 200)
+        c_b_linked = next(c for c in json.loads(raw)["items"] if int(c["cluster_id"]) == cid_b)
+        self.assertEqual(c_b_linked["cover_url"], "/cabin-faces/10/emb_99.png")
+        img_code, img_bytes, _ = self._req(c_b_linked["cover_url"])
+        self.assertEqual(img_code, 200)
+        self.assertGreater(len(img_bytes), 0)
+
+        # Label + verify cluster A while v2.jpg exists -> snapshots into people_covers/.
+        # Then delete v2.jpg too (ALL traffic_faces gone) -> cluster A must still serve
+        # its persistent /people-covers/person_<pid>.jpg (HTTP 200).
+        code, raw, _ = self._req(
+            f"/api/clusters/{cid_a}/label",
+            method="POST",
+            body={"display_name": "Verified Guest", "verified": True},
+        )
+        self.assertEqual(code, 200)
+        pid_a = int(json.loads(raw)["person_id"])
+        v2_path.unlink()
+        code, raw, _ = self._req("/api/clusters?min_trips=1")
+        self.assertEqual(code, 200)
+        c_a_after = next(c for c in json.loads(raw)["items"] if int(c["cluster_id"]) == cid_a)
+        self.assertEqual(c_a_after["cover_url"], f"/people-covers/person_{pid_a}.jpg")
+        img_code, img_bytes, _ = self._req(c_a_after["cover_url"])
+        self.assertEqual(img_code, 200)
+        self.assertGreater(len(img_bytes), 0)
+        # Path traversal on /people-covers/ must be forbidden.
+        bad_code, _, _ = self._req("/people-covers/../../etc/passwd")
+        self.assertEqual(bad_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

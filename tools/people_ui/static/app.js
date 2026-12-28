@@ -157,7 +157,7 @@
           .filter(Boolean)
           .join(" ");
         const avatar = c.cover_url
-          ? `<img loading="lazy" src="${esc(imgSrc(c.cover_url))}" alt="" />`
+          ? `<img loading="lazy" src="${esc(imgSrc(c.cover_url))}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('span'),{className:'avatar-empty',textContent:'?'}))" />`
           : `<span class="avatar-empty">?</span>`;
         const tags = [];
         if (c.linked_resident_id) {
@@ -267,7 +267,7 @@
         const vMark = c.verified ? " ✓" : "";
         const hidMark = c.hidden ? " [ẩn]" : "";
         const thumb = c.cover_url
-          ? `<img loading="lazy" src="${esc(imgSrc(c.cover_url))}" alt="" />`
+          ? `<img loading="lazy" src="${esc(imgSrc(c.cover_url))}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('span'),{className:'mp-noimg',textContent:'#'}))" />`
           : `<span class="mp-noimg">#</span>`;
         const cls = idx === state.moveHighlightIdx ? "move-picker-item active" : "move-picker-item";
         return `
@@ -320,7 +320,17 @@
     $("#detail-title").textContent = `${title} (Cụm #${detail.cluster_id})`;
     $("#detail-meta").textContent =
       `${detail.trip_count} lượt · ${detail.member_count} visitor gốc · cosine nội cụm TB: ${detail.avg_sim}`;
-    $("#detail-cover").src = imgSrc(detail.cover_url || "");
+    const detailCoverEl = $("#detail-cover");
+    if (detail.cover_url) {
+      detailCoverEl.style.visibility = "";
+      detailCoverEl.src = imgSrc(detail.cover_url);
+      detailCoverEl.onerror = () => {
+        detailCoverEl.style.visibility = "hidden";
+      };
+    } else {
+      detailCoverEl.removeAttribute("src");
+      detailCoverEl.style.visibility = "hidden";
+    }
     $("#f-name").value = detail.display_name || "";
     $("#f-note").value = detail.note || "";
     $("#f-verified").checked = Boolean(detail.verified);
@@ -661,7 +671,7 @@
         const vMark = c.verified ? " ✓" : "";
         const hidMark = c.hidden ? " [ẩn]" : "";
         const thumb = c.cover_url
-          ? `<img loading="lazy" src="${esc(imgSrc(c.cover_url))}" alt="" />`
+          ? `<img loading="lazy" src="${esc(imgSrc(c.cover_url))}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('span'),{className:'mp-noimg',textContent:'#'}))" />`
           : `<span class="mp-noimg">#</span>`;
         const cls = idx === state.galHighlightIdx ? "move-picker-item active" : "move-picker-item";
         return `
@@ -1165,7 +1175,11 @@
       .map(
         (item, idx) => `
         <div class="res-card">
-          <img src="${esc(item.cluster.cover_url || "")}" alt="" />
+          ${
+            item.cluster.cover_url
+              ? `<img src="${esc(imgSrc(item.cluster.cover_url))}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('span'),{className:'avatar-empty',textContent:'?'}))" />`
+              : `<span class="avatar-empty">?</span>`
+          }
           <div class="res-info">
             <div><strong>Cụm #${item.cluster.cluster_id}</strong> (${item.cluster.trip_count} lượt)</div>
             <div class="muted">Giống <strong>${esc(item.resident.name)}</strong> (#${item.resident.id}, F${esc(item.resident.home_floor_label)}/${esc(item.resident.secondary_floor_label)})</div>

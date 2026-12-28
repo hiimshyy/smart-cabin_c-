@@ -35,6 +35,7 @@ db/*.db-shm
 db/traffic.db*
 db/traffic_faces/
 db/resident_cabin_faces/
+db/people_covers/
 db/occupancy_state_cam*.json
 
 # Sensitive resident DB backups (metadata + biometric embeddings)
