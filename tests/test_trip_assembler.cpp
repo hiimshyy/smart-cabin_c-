@@ -412,6 +412,86 @@ void test_visitor_samples_topk_and_crop_selection() {
           "suggested resident preserved for below-threshold candidate");
 }
 
+void test_face_only_trip_independent_of_occupancy_and_empty_flush() {
+    TripAssemblerConfig cfg;
+    cfg.visitor_reid            = true;
+    cfg.save_faces              = TrafficSaveFaces::All;
+    cfg.pending_identity_ttl_ms = 10000.0;
+    cfg.empty_cabin_flush_ms    = 20000.0;
+    cfg.max_trip_ms             = 900000.0; // 15 min
+    TripAssembler ta(cfg);
+
+    auto s1 = make_stop("s1", 1, 1000.0, 1500.0, -1.0, -1.0, false);
+    ta.on_timeline_events({stop_ev(TimelineEventType::StopOpened, s1, 1000.0)}, 14,
+                          OccupancyConfidence::Uncertain, 1000.0);
+
+    // 1. Occupancy jammed at 14 -> ZERO Entry events! Resident #45 is recognized with a Tier-2
+    //    fallback crop. While track 20 stays visible, bucket stays open (no duplicate split).
+    FaceSample fb = make_sample(1.0f, 0.0f, 0.14f, -1, -1.0f, true);
+    fb.tier1_accepted = false;
+    ta.on_face_sample(20, fb, 2000.0);
+    ta.on_resident_confirmed(20, 45, 0.56f, 2000.0);
+
+    auto stay1 = ta.on_cabin_tracks({20}, false, 8000.0);
+    auto stay2 = ta.on_cabin_tracks({20}, false, 15000.0);
+    CHECK(stay1.completed_trips.empty() && stay2.completed_trips.empty(),
+          "unmatched face track stays open while still visible in cabin");
+
+    // Track 20 leaves at t>15000; 11s after last_active_ms=15000 it emits a resident trip with crop.
+    auto out_res = ta.on_cabin_tracks({}, false, 26000.0);
+    CHECK(out_res.completed_trips.size() == 1,
+          "recognized resident without occupancy Entry emits face-only trip after leaving");
+    if (out_res.completed_trips.size() == 1) {
+        const auto& tr = out_res.completed_trips[0];
+        CHECK(tr.identity_kind == "resident" && tr.resident_id == 45,
+              "face-only trip preserves resident identity");
+        CHECK(tr.has_floor_in && tr.floor_in == 1,
+              "face-only trip still resolves entry floor from stop buffer");
+        CHECK((tr.flags & (TrafficFlag::ENTRY_UNOBSERVED | TrafficFlag::EXIT_UNOBSERVED)) ==
+                  (TrafficFlag::ENTRY_UNOBSERVED | TrafficFlag::EXIT_UNOBSERVED),
+              "face-only trip marks entry_unobserved and exit_unobserved");
+        CHECK(!tr.face_samples.empty() && !tr.face_samples[0].crop_bgr_112.empty(),
+              "face-only resident trip keeps Tier-2 fallback portrait crop");
+    }
+
+    // 2. Unknown track with 2 Tier-2 fallback samples stays 'unidentified' (never pollutes visitor
+    //    auto-ReID) while still preserving the best fallback crop.
+    FaceSample u1 = make_sample(0.0f, 1.0f, 0.12f, -1, -1.0f, true);
+    FaceSample u2 = make_sample(0.0f, 1.0f, 0.17f, -1, -1.0f, true);
+    u1.tier1_accepted = false;
+    u2.tier1_accepted = false;
+    ta.on_face_sample(21, u1, 27000.0);
+    ta.on_face_sample(21, u2, 27500.0);
+    auto out_unk = ta.poll(40000.0);
+    CHECK(out_unk.completed_trips.size() == 1, "unmatched unknown track emits face-only trip");
+    if (out_unk.completed_trips.size() == 1) {
+        const auto& tr = out_unk.completed_trips[0];
+        CHECK(tr.identity_kind == "unidentified",
+              "Tier-2 fallback samples do not promote unknown trip to visitor auto-ReID");
+        CHECK(!tr.face_samples.empty() && tr.face_samples[0].quality == 0.17f &&
+                  !tr.face_samples[0].crop_bgr_112.empty(),
+              "best Tier-2 fallback crop is retained for unidentified trip");
+    }
+
+    // 3. Orphaned open_trip without Exit flushes after 20s visually empty (not 15 min).
+    OccupancySnapshot s_in;
+    s_in.count      = 1;
+    s_in.confidence = OccupancyConfidence::Certain;
+    s_in.events.push_back(OccupancyEvent{OccupancyEventDirection::Entry, 30, 50000.0, 300});
+    s_in.track_occupants.push_back({30, 300});
+    ta.on_occupancy(s_in, 50000.0);
+    CHECK(ta.open_trip_count() == 1, "orphaned open trip created");
+
+    auto e1 = ta.on_cabin_tracks({}, true, 60000.0);
+    auto e2 = ta.on_cabin_tracks({}, true, 75000.0);
+    CHECK(e1.completed_trips.empty() && e2.completed_trips.empty() && ta.open_trip_count() == 1,
+          "open trip stays open before 20s visually empty");
+    auto e3 = ta.on_cabin_tracks({}, true, 81000.0);
+    CHECK(ta.open_trip_count() == 0 && e3.completed_trips.size() == 1 &&
+              (e3.completed_trips[0].flags & TrafficFlag::EXIT_UNOBSERVED) != 0,
+          "orphaned open trip flushes immediately after 20s visually empty");
+}
+
 } // namespace
 
 int main() {
@@ -420,6 +500,7 @@ int main() {
     test_identity_conflict_no_ride_load_implausible_and_floor_unknown();
     test_timeouts_reconcile_cap_and_shutdown();
     test_visitor_samples_topk_and_crop_selection();
+    test_face_only_trip_independent_of_occupancy_and_empty_flush();
     std::printf("\n[test_trip_assembler] %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

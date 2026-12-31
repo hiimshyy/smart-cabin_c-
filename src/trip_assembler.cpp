@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <set>
+#include <unordered_set>
 #include <utility>
 
 namespace {
@@ -45,10 +46,50 @@ std::string TripAssembler::next_trip_key() {
     return make_trip_key(config_.session_hex, config_.slave, next_trip_seq_++);
 }
 
+void TripAssembler::promote_pending_bucket(PendingIdentityBucket&& bucket, double now_ms,
+                                           bool is_shutdown) {
+    if (!config_.emit_unmatched_face_trips) return;
+    if (bucket.confirmations.empty() && bucket.samples.empty()) return;
+
+    const double seen_at =
+        bucket.first_seen_ms > 0.0 ? bucket.first_seen_ms : bucket.last_updated_ms;
+
+    ActiveTrip trip;
+    trip.record.trip_key               = next_trip_key();
+    trip.record.cabin_id               = config_.cabin_id;
+    trip.record.entered_at_ms          = seen_at;
+    trip.entry_timestamp_ms            = seen_at;
+    trip.record.exited_at_ms           = -1.0;
+    trip.exit_timestamp_ms             = -1.0;
+    trip.exit_resolved                 = true;
+    trip.active_since_ms               = seen_at;
+    trip.record.flags                  = TrafficFlag::ENTRY_UNOBSERVED | TrafficFlag::EXIT_UNOBSERVED;
+    if (is_shutdown) trip.record.flags |= TrafficFlag::SHUTDOWN;
+    trip.confirmations                 = std::move(bucket.confirmations);
+    trip.record.face_samples           = std::move(bucket.samples);
+    trip.record.suggested_resident_id  = bucket.suggested_resident_id;
+    trip.record.suggested_resident_sim = bucket.suggested_resident_sim;
+
+    std::uint32_t entry_flags = 0;
+    if (try_resolve_endpoint(trip.entry_timestamp_ms, true, now_ms, is_shutdown,
+                             trip.record.floor_in, trip.record.has_floor_in,
+                             trip.record.boarded_stop_key, entry_flags)) {
+        trip.entry_resolved = true;
+        trip.record.flags |= entry_flags;
+    }
+    awaiting_trips_.push_back(std::move(trip));
+}
+
 void TripAssembler::prune_pending(double now_ms) {
     for (auto it = pending_by_track_.begin(); it != pending_by_track_.end();) {
-        if (now_ms - it->second.last_updated_ms > config_.pending_identity_ttl_ms) {
-            it = pending_by_track_.erase(it);
+        const double last_touch = std::max(it->second.last_updated_ms, it->second.last_active_ms);
+        const bool   stale      = (now_ms - last_touch > config_.pending_identity_ttl_ms) ||
+                           (it->second.first_seen_ms > 0.0 &&
+                            now_ms - it->second.first_seen_ms > config_.max_trip_ms);
+        if (stale) {
+            PendingIdentityBucket bucket = std::move(it->second);
+            it                           = pending_by_track_.erase(it);
+            promote_pending_bucket(std::move(bucket), now_ms, false);
         } else {
             ++it;
         }
@@ -60,7 +101,9 @@ void TripAssembler::prune_pending(double now_ms) {
                 oldest = it;
             }
         }
+        PendingIdentityBucket evicted = std::move(oldest->second);
         pending_by_track_.erase(oldest);
+        promote_pending_bucket(std::move(evicted), now_ms, false);
     }
 }
 
@@ -158,8 +201,12 @@ void TripAssembler::on_resident_confirmed(int track_id, std::int64_t resident_id
         }
     }
     PendingIdentityBucket& bucket = pending_by_track_[track_id];
-    bucket.track_id               = track_id;
-    bucket.last_updated_ms        = now_ms;
+    if (bucket.track_id < 0) {
+        bucket.track_id      = track_id;
+        bucket.first_seen_ms = now_ms;
+    }
+    bucket.last_updated_ms = now_ms;
+    bucket.last_active_ms  = std::max(bucket.last_active_ms, now_ms);
     bucket.confirmations.push_back(conf);
     prune_pending(now_ms);
 }
@@ -188,8 +235,12 @@ void TripAssembler::on_face_sample(int track_id, FaceSample sample, double now_m
     }
 
     PendingIdentityBucket& bucket = pending_by_track_[track_id];
-    bucket.track_id               = track_id;
-    bucket.last_updated_ms        = now_ms;
+    if (bucket.track_id < 0) {
+        bucket.track_id      = track_id;
+        bucket.first_seen_ms = now_ms;
+    }
+    bucket.last_updated_ms = now_ms;
+    bucket.last_active_ms  = std::max(bucket.last_active_ms, now_ms);
     update_suggestion(bucket.suggested_resident_id, bucket.suggested_resident_sim);
     add_sample_to_list(bucket.samples, std::move(sample));
     prune_pending(now_ms);
@@ -541,6 +592,44 @@ TripAssemblerOutput TripAssembler::on_occupancy(const OccupancySnapshot& snapsho
     return out;
 }
 
+TripAssemblerOutput TripAssembler::on_cabin_tracks(const std::vector<int>& active_track_ids,
+                                                   bool cabin_visually_empty, double now_ms) {
+    TripAssemblerOutput out;
+
+    if (!active_track_ids.empty() && !pending_by_track_.empty()) {
+        std::unordered_set<int> alive(active_track_ids.begin(), active_track_ids.end());
+        for (auto& kv : pending_by_track_) {
+            if (alive.count(kv.first) > 0) {
+                kv.second.last_active_ms = now_ms;
+            }
+        }
+    }
+    prune_pending(now_ms);
+
+    if (cabin_visually_empty) {
+        if (empty_since_ms_ < 0.0) {
+            empty_since_ms_ = now_ms;
+        } else if (!open_trips_.empty() && config_.empty_cabin_flush_ms > 0.0 &&
+                   (now_ms - empty_since_ms_ >= config_.empty_cabin_flush_ms)) {
+            std::vector<std::uint64_t> ids;
+            ids.reserve(open_trips_.size());
+            for (const auto& kv : open_trips_) ids.push_back(kv.first);
+            for (std::uint64_t id : ids) {
+                ActiveTrip closing =
+                    close_open_trip(id, -1.0, TrafficFlag::EXIT_UNOBSERVED, true);
+                awaiting_trips_.push_back(std::move(closing));
+            }
+            empty_since_ms_ = now_ms;
+        }
+    } else {
+        empty_since_ms_ = -1.0;
+    }
+
+    resolve_waiting_trips(now_ms, false, out);
+    flush_ready_stops(now_ms, false, out);
+    return out;
+}
+
 bool TripAssembler::try_resolve_endpoint(double event_ms, bool is_entry, double now_ms,
                                          bool force_flush, int& out_floor, bool& out_has_floor,
                                          std::string& out_stop_key, std::uint32_t& out_flags) {
@@ -702,10 +791,16 @@ void TripAssembler::finalize_and_emit(ActiveTrip& trip, TripAssemblerOutput& out
             }
         }
         apply_auto_call_links(trip);
-    } else if (config_.visitor_reid && rec.face_samples.size() >= 2) {
-        rec.identity_kind = "visitor"; // VisitorGallery in TrafficLogWriter resolves/downgrades
     } else {
-        rec.identity_kind = "unidentified";
+        int tier1_samples = 0;
+        for (const auto& s : rec.face_samples) {
+            if (s.tier1_accepted) ++tier1_samples;
+        }
+        if (config_.visitor_reid && tier1_samples >= 2) {
+            rec.identity_kind = "visitor"; // VisitorGallery in TrafficLogWriter resolves/downgrades
+        } else {
+            rec.identity_kind = "unidentified";
+        }
     }
 
     // 2. no_ride check (same floor observed in & out without a cabin ride)
@@ -848,7 +943,14 @@ TripAssemblerOutput TripAssembler::poll(double now_ms) {
 }
 
 TripAssemblerOutput TripAssembler::shutdown(double now_ms) {
-    TripAssemblerOutput        out;
+    TripAssemblerOutput out;
+
+    for (auto it = pending_by_track_.begin(); it != pending_by_track_.end();) {
+        PendingIdentityBucket bucket = std::move(it->second);
+        it                           = pending_by_track_.erase(it);
+        promote_pending_bucket(std::move(bucket), now_ms, true);
+    }
+
     std::vector<std::uint64_t> remaining;
     remaining.reserve(open_trips_.size());
     for (const auto& kv : open_trips_)

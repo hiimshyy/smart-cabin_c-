@@ -127,6 +127,17 @@ int main() {
               "stored visitor vector is the quality-weighted normalized centroid");
     }
 
+    // Tier-2 fallback samples (tier1_accepted == false) must be ignored by VisitorGallery.
+    {
+        FaceSample f1    = make_vec_sample(0.0f, 0.0f, 0.0f, 1.0f, 0.15f);
+        FaceSample f2    = make_vec_sample(0.0f, 0.0f, 0.0f, 1.0f, 0.18f);
+        f1.tier1_accepted = false;
+        f2.tier1_accepted = false;
+        auto fres         = gallery.resolve({f1, f2}, 10000, nullptr);
+        CHECK(!fres.resolved && fres.visitor_id < 0,
+              "Tier-2 fallback samples do not create or match visitors");
+    }
+
     std::printf("\n[test_visitor_gallery] %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

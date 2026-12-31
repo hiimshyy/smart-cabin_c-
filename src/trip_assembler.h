@@ -23,9 +23,10 @@ struct FaceSample {
     std::int64_t              best_resident_id  = -1;
     float                     best_resident_sim = -1.0f;
     std::vector<std::uint8_t> crop_bgr_112; // BGR crop buffer (crop_w x crop_h x 3, up to 512x512)
-    int                       crop_w       = 0;
-    int                       crop_h       = 0;
-    double                    timestamp_ms = 0.0;
+    int                       crop_w         = 0;
+    int                       crop_h         = 0;
+    double                    timestamp_ms   = 0.0;
+    bool                      tier1_accepted = true; // false = fallback crop only (excluded from visitor ReID)
 };
 
 struct RunPassengerLink {
@@ -79,6 +80,8 @@ struct TripAssemblerConfig {
     int              cabin_capacity            = 14;
     int              max_face_samples_per_trip = 5;
     double           pending_identity_ttl_ms   = 10000.0;
+    double           empty_cabin_flush_ms      = 20000.0; // flush orphaned open_trips once cabin visually empty
+    bool             emit_unmatched_face_trips = true;    // emit face-only trips even if occupancy misses Entry
     float            suggest_min_sim           = 0.20f;
     std::string      session_hex               = "0000000000000001";
 };
@@ -100,6 +103,12 @@ public:
                                            double                            now_ms);
 
     TripAssemblerOutput on_occupancy(const OccupancySnapshot& snapshot, double now_ms);
+
+    // Notify TripAssembler of live person tracks and visual-empty status so face-only
+    // pending buckets stay alive while a track is visible, flush promptly after it leaves
+    // (independent of OccupancyCounter), and orphaned open_trips flush without a 15-min wait.
+    TripAssemblerOutput on_cabin_tracks(const std::vector<int>& active_track_ids,
+                                        bool cabin_visually_empty, double now_ms);
 
     void on_resident_confirmed(int track_id, std::int64_t resident_id, float similarity,
                                double now_ms);
@@ -140,7 +149,9 @@ private:
 
     struct PendingIdentityBucket {
         int                               track_id        = -1;
+        double                            first_seen_ms   = 0.0;
         double                            last_updated_ms = 0.0;
+        double                            last_active_ms  = 0.0;
         std::vector<ResidentConfirmation> confirmations;
         std::vector<FaceSample>           samples;
         std::int64_t                      suggested_resident_id  = -1;
@@ -165,6 +176,8 @@ private:
     };
 
     std::string next_trip_key();
+    void        promote_pending_bucket(PendingIdentityBucket&& bucket, double now_ms,
+                                       bool is_shutdown);
     void        prune_pending(double now_ms);
     void        add_sample_to_list(std::vector<FaceSample>& list, FaceSample sample) const;
     float       best_crop_quality_in(const std::vector<FaceSample>& list) const;
@@ -193,4 +206,5 @@ private:
     std::deque<HallCallRecord>           recent_hall_calls_;
     std::deque<AutoCallLink>             recent_auto_calls_;
     std::string                          current_open_run_key_;
+    double                               empty_since_ms_ = -1.0;
 };

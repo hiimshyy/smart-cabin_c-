@@ -1015,6 +1015,7 @@ int main(int argc, char** argv) {
     std::uint64_t          last_reason_total        = 0;
     std::uint64_t          last_sos_pushed          = 0;
     bool                   door_state_logged        = false;
+    double                 last_valid_frame_ms      = -1.0;
     double                 next_occupancy_update_ms = occupancy_counter ? now_ms() + 1000.0 : -1.0;
     OccupancySnapshot      occ_update;
     if (occupancy_counter) {
@@ -1347,24 +1348,35 @@ int main(int argc, char** argv) {
 
         if (!have_frame || frame.empty()) {
             const double no_frame_now = now_ms();
+            // Timed wakeups (catalog_reloader, fall_detector, occupancy timer) can return
+            // Timeout between normal 25 fps camera frames. Only treat as a real RTSP outage
+            // once the gap since the last decoded frame actually reaches empty_max_gap_ms.
+            const double outage_gap_ms =
+                occupancy_guard ? sos1_cfg.occupancy.empty_max_gap_ms : 1500.0;
+            const bool real_outage =
+                (last_valid_frame_ms < 0.0) ||
+                (no_frame_now - last_valid_frame_ms >= outage_gap_ms);
             run_fall_tick(nullptr, 0, 0, no_frame_now);
             if (occupancy_counter) {
-                occ_update = occupancy_counter->update({}, 0, 0, no_frame_now, false, false);
-                system_metrics.set_occupancy(occ_update.count, occ_update.confidence ==
-                                                                   OccupancyConfidence::Uncertain);
-                publish_occupancy_diag();
-                if (occupancy_guard) occupancy_guard->on_no_frame(no_frame_now);
-                if (pet_alone_rule) {
-                    PetObservation outage;
-                    outage.ts_ms       = no_frame_now;
-                    outage.frame_valid = false;
-                    pet_alone_rule->update(outage);
+                if (real_outage) {
+                    occ_update = occupancy_counter->update({}, 0, 0, no_frame_now, false, false);
+                    system_metrics.set_occupancy(occ_update.count,
+                                                 occ_update.confidence ==
+                                                     OccupancyConfidence::Uncertain);
+                    publish_occupancy_diag();
+                    if (occupancy_guard) occupancy_guard->on_no_frame(no_frame_now);
+                    if (pet_alone_rule) {
+                        PetObservation outage;
+                        outage.ts_ms       = no_frame_now;
+                        outage.frame_valid = false;
+                        pet_alone_rule->update(outage);
+                    }
+                    if (traffic_enabled) {
+                        traffic_writer->enqueue_assembler_output(
+                            trip_assembler->on_occupancy(occ_update, no_frame_now));
+                    }
                 }
                 next_occupancy_update_ms = no_frame_now + 1000.0;
-                if (traffic_enabled) {
-                    traffic_writer->enqueue_assembler_output(
-                        trip_assembler->on_occupancy(occ_update, no_frame_now));
-                }
             }
             poll_and_publish_traffic(no_frame_now);
             continue;
@@ -1372,7 +1384,8 @@ int main(int argc, char** argv) {
         // Keep stage timing semantically stable: polling affects wall-clock FPS
         // but is not capture or per-frame inference work.
         t0 += reload_overhead_ms;
-        double t1 = now_ms();
+        double t1           = now_ms();
+        last_valid_frame_ms = t1;
 
         // Log the first decoded frame; compute UI scale only when preview is enabled.
         if (!first_frame_ready) {
@@ -1414,7 +1427,8 @@ int main(int argc, char** argv) {
                                                       use_resident_db);
             if (occupancy_counter) {
                 const bool need_idle_yolo =
-                    (pet_alone_rule != nullptr) || occupancy_counter->needs_reconcile();
+                    (pet_alone_rule != nullptr) || occupancy_counter->needs_reconcile() ||
+                    (traffic_enabled && trip_assembler->open_trip_count() > 0);
                 door_scheduler.set_idle_person_interval_ms(
                     need_idle_yolo ? sos1_cfg.occupancy.idle_person_interval_ms : 0.0);
             }
@@ -1641,6 +1655,22 @@ int main(int argc, char** argv) {
                 if (traffic_enabled) {
                     traffic_writer->enqueue_assembler_output(
                         trip_assembler->on_occupancy(occ_update, tracker_frame.timestamp_ms));
+
+                    std::vector<int> alive_tids;
+                    alive_tids.reserve(track_views.size());
+                    for (const TrackView& view : track_views) {
+                        if (view.state == ByteTrackState::Tracked ||
+                            view.state == ByteTrackState::Lost) {
+                            alive_tids.push_back(view.id);
+                        }
+                    }
+                    const bool cabin_empty_now =
+                        (confirmed_tracks == 0 && person_dets == 0 &&
+                         (!adaptive ||
+                          previous_door_state == DoorInferenceState::Idle ||
+                          previous_door_state == DoorInferenceState::EmptyGrace));
+                    traffic_writer->enqueue_assembler_output(trip_assembler->on_cabin_tracks(
+                        alive_tids, cabin_empty_now, tracker_frame.timestamp_ms));
                 }
             }
             next_occupancy_update_ms = tracker_frame.timestamp_ms + 1000.0;
@@ -1717,7 +1747,7 @@ int main(int argc, char** argv) {
                     fq_evaluated = true;
                     const float best_q =
                         trip_assembler->best_sample_quality_for_track(linked_track->id);
-                    if (fq.accepted && (best_q < 0.0f || fq.quality > best_q + 0.08f)) {
+                    if (fq.accepted && (best_q < 0.25f || fq.quality > best_q + 0.08f)) {
                         need_recog          = true;
                         face_labels[f].stat = 'r';
                     }
@@ -1745,7 +1775,7 @@ int main(int argc, char** argv) {
                             const float best_q =
                                 trip_assembler->best_sample_quality_for_track(linked_track->id);
                             trigger_resident_sample =
-                                (best_q < 0.0f || fq.quality > best_q + 0.08f);
+                                (best_q < 0.25f || fq.quality > best_q + 0.08f);
                         }
                         if (trigger_self_enroll || trigger_resident_sample) {
                             self_enroll_probe = true;
@@ -1825,12 +1855,29 @@ int main(int argc, char** argv) {
                         fq           = evaluate_face_quality(frame, fd);
                         fq_evaluated = true;
                     }
-                    if (!fq.accepted) return;
+                    // Tier-1 (fq.accepted): sharp, frontal face >= 70px (quality in [0.25, 1.0]).
+                    // Tier-2 fallback: always guarantee 1 photo for recognized residents, and for
+                    // unknown faces with an extracted embedding above a light floor
+                    // (det >= 0.55 and face >= 50px). Tier-1 crops always override fallback crops.
+                    const bool is_recognized = (matched_rid >= 0);
+                    const bool allow_fallback =
+                        is_recognized || (fd.score >= 0.55f && fq.min_dim_px >= 50.0f);
+                    if (!fq.accepted && !allow_fallback) return;
+
                     FaceSample fs;
-                    fs.embedding = emb;
-                    fs.quality   = fq.quality;
+                    fs.embedding      = emb;
+                    fs.tier1_accepted = fq.accepted;
+                    if (fq.accepted) {
+                        fs.quality = fq.quality;
+                    } else {
+                        const float det_part =
+                            std::max(0.0f, std::min(1.0f, (fd.score - 0.30f) / 0.65f));
+                        const float size_part =
+                            std::max(0.0f, std::min(1.0f, fq.min_dim_px / 180.0f));
+                        fs.quality = 0.02f + 0.18f * (0.60f * det_part + 0.40f * size_part);
+                    }
                     fs.det_score = fd.score;
-                    fs.sharpness = fq.sharpness;
+                    fs.sharpness = fq.sharpness > 0.0f ? fq.sharpness : -1.0f;
                     fs.face_px   = static_cast<int>(std::lround(fq.min_dim_px));
                     if (matched_rid < 0) {
                         fs.best_resident_id  = best_cand_rid;

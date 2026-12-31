@@ -85,6 +85,7 @@ VisitorResolveResult VisitorGallery::resolve(const std::vector<FaceSample>& samp
     std::vector<NormSample> valid;
     valid.reserve(samples.size());
     for (const auto& s : samples) {
+        if (!s.tier1_accepted) continue;
         if (static_cast<int>(s.embedding.size()) != config_.dim) continue;
         NormSample ns;
         ns.vec     = s.embedding;
