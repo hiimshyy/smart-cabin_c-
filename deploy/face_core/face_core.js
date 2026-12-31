@@ -15,7 +15,10 @@
 //   DELETE /api/faces/:id          xoá bản ghi + thư mục ảnh
 //   GET    /api/faces/:id/image    ảnh đầu tiên trong thư mục cư dân
 //   GET    /api/faces/:id/image/:n ảnh thứ n (0-based, xếp theo tên file); số ảnh = imageCount
+//   DELETE /api/faces/:id/image/:n xoá ảnh thứ n (không xoá ảnh cuối cùng) rồi enroll lại
 //   /api/cameras…                   camera thang máy (PostgreSQL embody_devices) — xem cameras.js
+//   /api/auth/login|logout|me|check  đăng nhập giao diện web (một tài khoản trong .env) — xem auth.js
+//   GET /api/faces/events[/options] nhật ký nhận diện match_events (SQLite residents.db) — xem match_events.js
 
 const http = require('http')
 const fs = require('fs')
@@ -24,6 +27,8 @@ require('dotenv').config({ path: path.join(__dirname, '.env'), quiet: true })
 const { MongoClient, ObjectId } = require('mongodb')
 const { enrollFace, deleteResident } = require('./enroll_bridge')
 const { handleCameras, call } = require('./cameras')
+const { handleMatchEvents } = require('./match_events')
+const { handleAuth } = require('./auth')
 
 const PORT = parseInt(process.env.FACE_PORT, 10) || 3010
 const STORAGE_DIR = process.env.FACE_STORAGE_DIR || '/home/orangepi/faces'
@@ -222,8 +227,12 @@ const routes = async (req, res) => {
     res.writeHead(204, corsHeaders(req))
     return res.end()
   }
+  // Đăng nhập web (auth.js) — nginx auth_request hỏi /api/auth/check trước mọi API của giao diện.
+  if (await handleAuth(req, res, url, { ok, fail, readJson })) return undefined
   // Camera (PostgreSQL embody_devices) không cần MongoDB — xử lý trước.
   if (await handleCameras(req, res, url, { ok, fail, readJson })) return undefined
+  // Nhật ký nhận diện (SQLite của face_recog_app, chỉ đọc) — cũng không cần MongoDB.
+  if (await handleMatchEvents(req, res, url, { ok, fail })) return undefined
   if (!faces) return fail(req, res, 503, 'face_core chua noi duoc MongoDB')
 
   if (url === '/api/faces' && req.method === 'GET') {
@@ -261,6 +270,26 @@ const routes = async (req, res) => {
 
   // /image = ảnh đầu tiên; /image/<n> = ảnh thứ n (0-based, theo tên file) — popup xem nhiều ảnh.
   const imageMatch = url.match(/^\/api\/faces\/([a-f0-9]{24})\/image(?:\/(\d+))?$/)
+
+  // Xoá MỘT ảnh (01/12): DELETE /api/faces/:id/image/:n. Còn đúng 1 ảnh thì từ chối (cư dân cần ≥1 ảnh,
+  // muốn bỏ hẳn thì xoá cư dân). Xoá xong enroll lại (--replace) để embedding của ảnh đó rời residents.db.
+  if (imageMatch && imageMatch[2] !== undefined && req.method === 'DELETE') {
+    const id = parseId(imageMatch[1])
+    const existing = await faces.findOne({ _id: id })
+    if (!existing) return fail(req, res, 404, 'Khong tim thay khuon mat')
+    const dir = existing.face_link
+    const files = dir && insideStorage(dir) ? imagesIn(dir) : []
+    const name = files[Number(imageMatch[2])]
+    if (!name) return fail(req, res, 404, 'Khong tim thay anh')
+    if (files.length < 2) return fail(req, res, 400, 'Khong xoa duoc anh cuoi cung, hay xoa ca cu dan')
+
+    fs.unlinkSync(path.join(dir, name))
+    const fields = { image_count: imagesIn(dir).length, has_image: true, updated_at: new Date() }
+    await faces.updateOne({ _id: id }, { $set: fields })
+    console.log(`[FACE] xoa anh ${name} cua ${existing.resident_id}, con ${fields.image_count} anh`)
+    await enroll(id, { ...existing, ...fields })
+    return ok(req, res, toFace(await faces.findOne({ _id: id })))
+  }
   if (imageMatch && (req.method === 'GET' || req.method === 'HEAD')) {
     const doc = await faces.findOne({ _id: parseId(imageMatch[1]) })
     const dir = doc?.face_link
